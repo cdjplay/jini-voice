@@ -23,8 +23,27 @@ import java.io.FileInputStream
  *    사용자가 1단어 호출어만 넣었거나 “지니야 나와”처럼 사전에 있는 토큰이 1개뿐인 구문도
  *    excludedSingles 로 밀어내고 로그에 “1단어 단독 제외: 지니” 로 알린다)
  * 를 만든다. 사전에 없는 단어는 비슷한 사전 단어로 대신할 수 있으면 바꾼다(지니야 → 지니).
+ *
+ * v1.6: TV·일상 대화 잡음을 흡수하도록 모델 사전에 실제로 있는 decoy 단어 45~55개(DECOY_WORDS)를
+ *  검색 그래프(grammar)에 자동으로 추가한다(호출어 자체 토큰과 겹치는 decoy 는 자동 제외).
+ *  decoy 는 검색 그래프에만 들어가고 인정 구문(acceptEntries)에는 절대 들어가지 않으며,
+ *  확정 결과는 인정 구문과 정규화 후 **완전히 같을 때만** 호출어로 인정한다(isAcceptable).
  */
 object VoskGrammar {
+
+    /**
+     * v1.6: TV·일상 대화에서 흔한 한국어 단어 — 호출어 검색 그래프에 넣어 TV 소리를 이 단어들로 흡수한다.
+     * 모델 사전(graph/Gr.fst)에 실제로 있는 단어만 grammar 에 들어가고, 호출어 토큰과 겹치면 제외된다.
+     * (vosk-model-small-ko-0.22 실측: 55개 중 49개가 사전에 있음 — 나도·너도·이게·저게·이제·가고 없음)
+     */
+    val DECOY_WORDS: List<String> = listOf(
+        "안녕", "오늘", "내일", "지금", "여기", "거기", "이거", "저거", "무슨", "어디",
+        "누구", "진짜", "정말", "근데", "그래서", "아니", "맞아", "그래", "알아", "몰라",
+        "사람", "생각", "이야기", "시간", "문제", "좋아", "싫어", "나도", "우리", "너도",
+        "그게", "이게", "저게", "하나", "다시", "그냥", "너무", "조금", "많이", "같이",
+        "빨리", "천천히", "잠깐", "이제", "아직", "벌써", "계속", "항상", "보고", "듣고",
+        "먹고", "가고", "오고", "하고", "되고"
+    )
 
     private const val FST_MAGIC = 0x7eb2fdd6
     private const val SYMTAB_MAGIC = 0x7eb2fb74
@@ -45,11 +64,15 @@ object VoskGrammar {
         val approx: Map<String, String>,  // 사전에 없어 비슷한 사전 단어로 대신한 것 (지니야 → 지니)
         val vocabAvailable: Boolean,
         val excludedSingles: List<String> = emptyList(), // v1.4: 1단어 단독이라 인정 구문에서 뺀 단어 (검색 그래프에는 decoy 로 남음)
+        val decoys: List<String> = emptyList(), // v1.6: TV 잡음 흡수용으로 검색 그래프에 실제로 추가된 단어 (인정 구문 아님)
+        val decoyNorms: Set<String> = emptySet(),
         val reason: String? = null
     ) {
         fun summary(): String {
             val sb = StringBuilder()
-            sb.append("검색 구문 ").append(grammar.size).append("개(인정 ").append(acceptEntries.size).append("개)")
+            sb.append("호출어 ").append(acceptEntries.size).append("개")
+            sb.append(" · 흡수 단어 ").append(decoys.size).append("개")
+            sb.append(" · 검색 구문 ").append(grammar.size).append("개")
             if (droppedTokens.isNotEmpty()) sb.append(" · 사전에 없어 제외: ").append(droppedTokens.joinToString(", "))
             if (excludedSingles.isNotEmpty()) sb.append(" · 1단어 단독 제외: ").append(excludedSingles.joinToString(", "))
             if (approx.isNotEmpty()) sb.append(" · 대체: ").append(approx.entries.joinToString(", ") { it.key + "→" + it.value })
@@ -74,7 +97,8 @@ object VoskGrammar {
 
     fun build(modelDir: File, wakeWords: List<String>): Plan {
         val empty = { reason: String, vocabOk: Boolean ->
-            Plan(emptyList(), "[]", emptyList(), emptySet(), emptySet(), emptyList(), emptyMap(), vocabOk, emptyList(), reason)
+            Plan(emptyList(), "[]", emptyList(), emptySet(), emptySet(), emptyList(), emptyMap(), vocabOk,
+                emptyList(), emptyList(), emptySet(), reason)
         }
         val phrases = wakeWords.map { it.trim().replace(WS, " ") }.filter { it.isNotEmpty() }.distinct()
         val tokenized = phrases.map { it.split(" ") }
@@ -82,7 +106,19 @@ object VoskGrammar {
         for (toks in tokenized) for (t in toks) if (t.length >= 2) wanted.add(t)
         if (wanted.isEmpty()) return empty("호출어가 비어 있어요", false)
 
-        val scanOut = scanVocab(modelDir, wanted)
+        // v1.6: 어떤 호출어를 쓰든 호출어 자체 토큰과 겹치지 않는 decoy 후보만 사전에서 찾는다
+        val wakeTokenNorms = HashSet<String>()
+        for (t in wanted) {
+            val n = WakeMatcher.normalize(t)
+            if (n.isNotEmpty()) wakeTokenNorms.add(n)
+        }
+        val decoyCandidates = LinkedHashSet<String>()
+        for (d in DECOY_WORDS) {
+            val n = WakeMatcher.normalize(d)
+            if (n.length >= 2 && !wakeTokenNorms.contains(n)) decoyCandidates.add(d)
+        }
+
+        val scanOut = scanVocab(modelDir, wanted, decoyCandidates)
         val scan = scanOut.result
             ?: return empty("모델 사전(graph/Gr.fst)을 읽지 못했어요 — " + (scanOut.error ?: "원인 불명"), false)
 
@@ -130,9 +166,21 @@ object VoskGrammar {
         if (grammarEntries.isEmpty()) {
             return Plan(
                 emptyList(), "[]", emptyList(), emptySet(), emptySet(),
-                dropped, approx, true, excludedSingles,
+                dropped, approx, true, excludedSingles, emptyList(), emptySet(),
                 "호출어가 모델 사전에 없어요" + (if (dropped.isNotEmpty()) " (" + dropped.joinToString(", ") + ")" else "")
             )
+        }
+
+        // v1.6: 사전에 실제로 있는 decoy 단어를 검색 그래프에만 추가한다 (호출어 토큰과 겹치면 제외, 인정 구문에는 넣지 않음)
+        val wakeNorms = HashSet(wakeTokenNorms)
+        for (e in grammarEntries) wakeNorms.add(WakeMatcher.normalize(e))
+        for (e in acceptEntries) for (t in e.split(" ")) wakeNorms.add(WakeMatcher.normalize(t))
+        val absorbed = ArrayList<String>()
+        for (d in DECOY_WORDS) {
+            if (!scan.decoyHits.contains(d)) continue
+            val n = WakeMatcher.normalize(d)
+            if (n.length < 2 || wakeNorms.contains(n)) continue
+            if (grammarEntries.add(d)) absorbed.add(d)
         }
         val grammar = grammarEntries.toList() + "[unk]"
         val acceptList = acceptEntries.toList()
@@ -146,6 +194,8 @@ object VoskGrammar {
             approx = approx,
             vocabAvailable = true,
             excludedSingles = excludedSingles,
+            decoys = absorbed,
+            decoyNorms = absorbed.map { WakeMatcher.normalize(it) }.filter { it.isNotEmpty() }.toSet(),
             reason = null
         )
     }
@@ -157,34 +207,24 @@ object VoskGrammar {
     }
 
     /**
-     * 확정 결과가 호출어인지 판정 (v1.4: 2단어 이상 전체 구문만 인정).
-     * - 인정 구문(2단어 이상)과 정확히 같으면 OK
-     * - 인정 구문 뒤에 다른 단어 1개까지 붙은 경우 허용 (예: "뚱이 대답" + 한 단어)
-     *   단, 뒤에 붙은 말이 다른 호출어 핵심어면 거부 (예: "뚱이 대답 둥이" → 거부)
-     * - "둥이" 같은 1단어 단독은 절대 인정하지 않는다.
+     * 확정 결과가 호출어인지 판정 (v1.6: 인정 구문과 완전히 같을 때만 인정).
+     * - 인정 구문(2단어 이상)과 정규화 후 정확히 같으면 OK (예: "뚱이 대답")
+     * - decoy 단어가 앞뒤에 붙은 TV 문장은 거부 (예: "아니 뚱이 대답", "뚱이 대답 근데", "뚱이 대답 지금")
+     * - "둥이"·"지니" 같은 1단어 호출어 단독과 decoy 단독("오늘", "사람")은 절대 인정하지 않는다.
      */
     fun isAcceptable(plan: Plan, candidate: String): Boolean {
         val candNorm = WakeMatcher.normalize(candidate)
         if (candNorm.length < 2) return false
-        val candTokCount = candidate.trim().split(WS).size
-        for (entry in plan.acceptEntries) {
-            val eNorm = WakeMatcher.normalize(entry)
-            if (eNorm.isEmpty()) continue
-            if (candNorm == eNorm) return true
-            if (!candNorm.startsWith(eNorm)) continue
-            val eTokCount = entry.trim().split(WS).size
-            if (candTokCount > eTokCount + 1) continue
-            val rest = candNorm.substring(eNorm.length)
-            if (rest.isEmpty()) continue
-            if (plan.headNorms.contains(rest) || plan.acceptNorms.contains(rest)) continue
-            return true
-        }
-        return false
+        return plan.acceptNorms.contains(candNorm)
     }
 
     // ───────────────────────── 모델 사전 읽기 (Gr.fst 출력 심볼 테이블) ─────────────────────────
 
-    private class ScanResult(val exact: Set<String>, val approx: Map<String, String>)
+    private class ScanResult(
+        val exact: Set<String>,
+        val approx: Map<String, String>,
+        val decoyHits: Set<String> = emptySet()
+    )
 
     private class ScanOutcome(val result: ScanResult?, val error: String?)
 
@@ -196,13 +236,14 @@ object VoskGrammar {
     private fun DataInputStream.readIntLE(): Int = Integer.reverseBytes(readInt())
     private fun DataInputStream.readLongLE(): Long = java.lang.Long.reverseBytes(readLong())
 
-    private fun scanVocab(modelDir: File, wanted: Set<String>): ScanOutcome {
+    private fun scanVocab(modelDir: File, wanted: Set<String>, decoys: Set<String>): ScanOutcome {
         val hclr = listOf(File(modelDir, "graph/HCLr.fst"), File(modelDir, "HCLr.fst")).firstOrNull { it.exists() }
             ?: return ScanOutcome(null, "hclr missing (" + File(modelDir, "graph/HCLr.fst").absolutePath + ")")
         val gr = listOf(File(modelDir, "graph/Gr.fst"), File(modelDir, "Gr.fst")).firstOrNull { it.exists() }
             ?: return ScanOutcome(null, "gr missing (" + File(modelDir, "graph/Gr.fst").absolutePath + ")")
         val exact = HashSet<String>()
         val approx = HashMap<String, String>()
+        val decoyHits = HashSet<String>()
         try {
             DataInputStream(BufferedInputStream(FileInputStream(gr), 64 * 1024)).use { ins ->
                 val magicRaw = ins.readInt()
@@ -222,12 +263,12 @@ object VoskGrammar {
                 ins.readLongLE() // numstates
                 ins.readLongLE() // numarcs
                 if ((flags and HAS_ISYMBOLS) != 0) {
-                    readSymTab(ins, "gr isymbols", null, null, null)
+                    readSymTab(ins, "gr isymbols", null, null, null, null, null)
                 }
                 if ((flags and HAS_OSYMBOLS) == 0) {
                     throw ScanFailure("gr has no output symbols (flags=0x" + Integer.toHexString(flags) + ")")
                 }
-                readSymTab(ins, "gr osymbols", wanted, exact, approx)
+                readSymTab(ins, "gr osymbols", wanted, exact, approx, decoys, decoyHits)
             }
         } catch (f: ScanFailure) {
             return ScanOutcome(null, f.message ?: "scan failed")
@@ -238,7 +279,7 @@ object VoskGrammar {
         for ((tok, cand) in approx) {
             if (!exact.contains(tok)) approxOnly[tok] = cand
         }
-        return ScanOutcome(ScanResult(exact, approxOnly), null)
+        return ScanOutcome(ScanResult(exact, approxOnly, decoyHits), null)
     }
 
     private fun readSymTab(
@@ -246,7 +287,9 @@ object VoskGrammar {
         stage: String,
         wanted: Set<String>?,
         exactOut: MutableSet<String>?,
-        approxOut: MutableMap<String, String>?
+        approxOut: MutableMap<String, String>?,
+        decoys: Set<String>?,
+        decoyOut: MutableSet<String>?
     ) {
         val magRaw = ins.readInt()
         val magLE = Integer.reverseBytes(magRaw)
@@ -264,15 +307,19 @@ object VoskGrammar {
         while (i < size) {
             val sym = readFstString(ins)
             ins.readLongLE() // key
-            if (wanted != null && sym.length >= 2) {
-                if (wanted.contains(sym)) {
-                    exactOut?.add(sym)
-                } else if (approxOut != null) {
-                    // 사전에 없는 토큰의 앞부분과 사전 단어가 같으면 대체 후보 (지니야 → 지니)
-                    for (t in wanted) {
-                        if (t.length > sym.length && t.startsWith(sym)) {
-                            val prev = approxOut[t]
-                            if (prev == null || sym.length > prev.length) approxOut[t] = sym
+            if (sym.length >= 2) {
+                // v1.6: TV 흡수용 decoy 단어가 사전에 실제로 있는지
+                if (decoys != null && decoyOut != null && decoys.contains(sym)) decoyOut.add(sym)
+                if (wanted != null) {
+                    if (wanted.contains(sym)) {
+                        exactOut?.add(sym)
+                    } else if (approxOut != null) {
+                        // 사전에 없는 토큰의 앞부분과 사전 단어가 같으면 대체 후보 (지니야 → 지니)
+                        for (t in wanted) {
+                            if (t.length > sym.length && t.startsWith(sym)) {
+                                val prev = approxOut[t]
+                                if (prev == null || sym.length > prev.length) approxOut[t] = sym
+                            }
                         }
                     }
                 }

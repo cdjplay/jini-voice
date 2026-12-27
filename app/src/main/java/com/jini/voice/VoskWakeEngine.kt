@@ -14,6 +14,25 @@ import java.util.Locale
 import kotlin.math.roundToInt
 
 /**
+ * v1.6: Vosk 확정 결과(JSON) 해석 결과.
+ * - maxAlternatives(0) + setWords(true) 이면 result[].conf (0.0~1.0 진짜 단어 확률)가 온다 → avgWordConfPct 가 주 판정 점수
+ * - alternatives[0].confidence 는 0~1 확률이 아니라 비정규화 누적값(146, 206…)이라 폴백으로만 쓰고 원값을 로그에 남긴다
+ */
+data class GrammarResult(
+    val text: String,
+    val wordConfs: List<Double>,
+    val altConfidence: Double,
+    val wordCount: Int
+) {
+    val hasWordConf: Boolean get() = wordConfs.isNotEmpty()
+    val avgWordConfPct: Double? get() = if (wordConfs.isEmpty()) null else wordConfs.sum() / wordConfs.size * 100.0
+    val minWordConfPct: Double? get() = if (wordConfs.isEmpty()) null else wordConfs.minOrNull()!! * 100.0
+    val fallbackScore: Double? get() =
+        if (wordConfs.isEmpty() && !altConfidence.isNaN()) altConfidence / Math.max(1, wordCount) else null
+    val score: Double get() = avgWordConfPct ?: fallbackScore ?: Double.NaN
+}
+
+/**
  * Vosk 오프라인 한국어 인식으로 호출어를 기다리는 엔진.
  * - AudioRecord(16kHz·모노·PCM16) → Recognizer.acceptWaveForm
  * - partial / text 결과를 콜백(onText)으로 올려보낸다 (Vosk 스레드에서 호출됨)
@@ -26,6 +45,11 @@ import kotlin.math.roundToInt
  *   생성이 실패하면 [호출어] "Grammar 모드 실패 → 일반 모드로 전환: ..." 로그를 남기고 일반 모드로 폴백한다.
  *   이 모델은 [unk] 거부가 동작하지 않아(사전에 [unk] 없음) 다른 말도 호출어 단어로 바뀌므로,
  *   Grammar 모드에서는 확정(final) 결과만, 호출어 구문과 맞고 + 신뢰 점수가 기준 이상일 때만 감지한다.
+ * - v1.6 TV 오탐 근본 차단:
+ *   · VoskGrammar 가 TV 흡수용 decoy 단어 45~55개를 검색 그래프에 함께 넣고, 확정 결과는 인정 구문과
+ *     완전히 같을 때만 통과시킨다(decoy 가 섞인 TV 문장 거부).
+ *   · Recognizer 는 setMaxAlternatives(0) + setWords(true) — MBR 결과의 words[].conf(0.0~1.0)를 받아
+ *     평균을 0~100 점수로 쓴다. (alternatives[0].confidence 는 0~1 확률이 아닌 비정규화 누적값 146·206…)
  */
 class VoskWakeEngine(
     private val context: Context,
@@ -49,18 +73,72 @@ class VoskWakeEngine(
         private const val MIC_REOPEN_PAUSE_MS = 300L       // release 후 다시 열기 전 잠깐 쉬는 시간
 
         /**
-         * v1.4: 민감도(0.55 기본) → 기준 점수 연동. Vosk alternatives[0].confidence(0~100) 와 비교한다.
-         * 기준 = 75 + ((0.55 - 민감도) * 60) → 0.55→75, 0.40→84, 0.70→66, 0.75→63 (v1.5 기본값)
+         * v1.6: 민감도 → 기준 점수 연동. Vosk MBR 단어별 확률(words[].conf, 0.0~1.0)의 평균을
+         * 0~100 으로 환산한 점수(avgWordConfPct)와 비교한다.
+         * 기준 = 70 + ((0.55 - 민감도) * 50) → 0.45→75, 0.55→70, 0.75→60 (v1.5 기본값 0.75)
          * (민감도를 올리면 기준이 낮아져 잘 잡고, 내리면 기준이 높아져 TV 잡음을 철저히 막는다)
          */
         fun grammarMinScore(sensitivity: Float): Int =
-            (75f + ((0.55f - sensitivity.coerceIn(0.1f, 0.9f)) * 60f)).roundToInt().coerceIn(45, 95)
+            (70f + ((0.55f - sensitivity.coerceIn(0.1f, 0.9f)) * 50f)).roundToInt().coerceIn(40, 95)
 
         /** v1.4: 발화 구간 최대 피크(음량) 최소 기준 — 이보다 작으면 무음/초저소음으로 거부 */
         const val GRAMMAR_MIN_PEAK = 800
 
-        private fun scoreText(score: Double): String =
-            if (score.isNaN()) "?" else String.format(Locale.US, "%.0f", score)
+        private const val WS_REGEX = "\\s+"
+
+        /** v1.6: Vosk 확정 결과 JSON 에서 텍스트와 단어별 확률(result[].conf), alternatives confidence 를 읽는다. */
+        fun parseGrammarResult(resultJson: String): GrammarResult {
+            val obj = try {
+                JSONObject(resultJson)
+            } catch (t: Throwable) {
+                return GrammarResult("", emptyList(), Double.NaN, 0)
+            }
+            var text = obj.optString("text", "")
+            var altConf = Double.NaN
+            val alts = obj.optJSONArray("alternatives")
+            if (alts != null && alts.length() > 0) {
+                val a = alts.optJSONObject(0)
+                if (a != null) {
+                    if (text.isBlank()) text = a.optString("text", "")
+                    if (a.has("confidence")) altConf = a.optDouble("confidence", Double.NaN)
+                }
+            }
+            val confs = ArrayList<Double>()
+            val res = obj.optJSONArray("result")
+            if (res != null) {
+                for (i in 0 until res.length()) {
+                    val w = res.optJSONObject(i) ?: continue
+                    if (!w.has("conf")) continue
+                    val c = w.optDouble("conf", Double.NaN)
+                    if (!c.isNaN()) confs.add(c)
+                }
+            }
+            val wc = if (res != null && res.length() > 0) res.length() else text.trim().split(Regex(WS_REGEX)).count { it.isNotEmpty() }
+            return GrammarResult(text, confs, altConf, wc)
+        }
+
+        private fun fmt(v: Double, digits: Int): String =
+            if (v.isNaN()) "?" else String.format(Locale.US, "%." + digits + "f", v)
+
+        /** v1.6: 로그용 점수 상세 — 평균·최솟값(0~100%)과 단어별 raw conf(0.0~1.0)를 함께 표기 */
+        fun scoreDetail(r: GrammarResult): String {
+            val avg = r.avgWordConfPct
+            val min = r.minWordConfPct
+            val sb = StringBuilder()
+            if (avg != null && min != null) {
+                sb.append("단어 확률 평균 ").append(fmt(avg, 0)).append("% · 최소 ").append(fmt(min, 0)).append("%")
+                sb.append(" · 단어 ").append(r.wordConfs.size).append("개")
+                sb.append(" · raw conf ").append(r.wordConfs.joinToString(", ") { fmt(it, 2) })
+                if (!r.altConfidence.isNaN()) sb.append(" · alternatives confidence ").append(fmt(r.altConfidence, 1))
+            } else if (r.fallbackScore != null) {
+                sb.append("단어 확률 없음 → 폴백 점수 ").append(fmt(r.fallbackScore, 0))
+                sb.append(" (alternatives confidence ").append(fmt(r.altConfidence, 1))
+                sb.append(" / 단어 ").append(r.wordCount).append("개 · 비정규화 누적값)")
+            } else {
+                sb.append("점수 정보 없음")
+            }
+            return sb.toString()
+        }
     }
 
     private var model: Model? = null
@@ -128,14 +206,17 @@ class VoskWakeEngine(
                     } else {
                         try {
                             val g = Recognizer(m, SAMPLE_RATE.toFloat(), plan.grammarJson)
-                            g.setMaxAlternatives(1) // 확정 결과에 confidence(신뢰 점수)를 받기 위해
+                            // v1.6: maxAlternatives(0) 이면 MBR 결과에 단어별 확률(result[].conf, 0.0~1.0)이 온다.
+                            // (maxAlternatives > 0 의 alternatives[0].confidence 는 0~1 확률이 아니라 비정규화 누적값 146·206…)
+                            g.setMaxAlternatives(0)
+                            g.setWords(true)
                             grammarRec = g
                             planHolder = plan
                             LogBus.add(
                                 "호출어",
                                 "호출어 전용 모드(Grammar) 시작 — " + plan.summary() +
                                     " · 기준 점수 " + minScore +
-                                    " (민감도 " + String.format(Locale.US, "%.2f", sensitivity) + " 연동)" +
+                                    " (민감도 " + String.format(Locale.US, "%.2f", sensitivity) + " 연동 · 단어별 확률 평균 0~100)" +
                                     " · 확정 결과만 감지"
                             )
                             if (plan.acceptEntries.isEmpty()) {
@@ -245,20 +326,21 @@ class VoskWakeEngine(
                 }
 
                 // Grammar 모드 로그: [unk] 는 cleanCandidate 에서 사라지므로 도배되지 않고, 실제 후보만 남긴다
-                fun logGrammar(raw: String, isFinal: Boolean) {
+                // v1.6: decoy 가 섞인 TV 문장이 [Vosk] 진단 로그를 도배하지 않게 확정·부분 모두 최소 600ms 간격으로만 남긴다.
+                fun logGrammar(raw: String, isFinal: Boolean, parsed: GrammarResult? = null) {
                     if (!Settings.voskLog(context)) return
                     val now = SystemClock.elapsedRealtime()
-                    if (isFinal) {
-                        lastGrammarLogged = ""
-                        lastGrammarLoggedAt = now
-                        LogBus.add("Vosk", "[전용] \"" + raw + "\" (확정)")
-                        return
-                    }
-                    if (raw == lastGrammarLogged) return
                     if (now - lastGrammarLoggedAt < HEARD_LOG_MIN_INTERVAL_MS) return
+                    if (!isFinal && raw == lastGrammarLogged) return
                     lastGrammarLogged = raw
                     lastGrammarLoggedAt = now
-                    LogBus.add("Vosk", "[전용] \"" + raw + "\"")
+                    if (isFinal) {
+                        var line = "[전용] \"" + raw + "\" (확정)"
+                        if (parsed != null) line += " · " + scoreDetail(parsed)
+                        LogBus.add("Vosk", line)
+                    } else {
+                        LogBus.add("Vosk", "[전용] \"" + raw + "\"")
+                    }
                 }
 
                 fun handleGrammarPartial(rawPartial: String, plan: VoskGrammar.Plan) {
@@ -272,53 +354,54 @@ class VoskWakeEngine(
 
                 fun handleGrammarFinal(resultJson: String, plan: VoskGrammar.Plan, minScore: Int, peak: Int) {
                     lastGrammarSeen = ""
-                    val obj = JSONObject(resultJson)
-                    var text = ""
-                    var score = Double.NaN
-                    val alts = obj.optJSONArray("alternatives")
-                    if (alts != null && alts.length() > 0) {
-                        val a = alts.optJSONObject(0)
-                        if (a != null) {
-                            text = a.optString("text", "")
-                            if (a.has("confidence")) score = a.optDouble("confidence", Double.NaN)
-                        }
-                    }
-                    if (text.isBlank()) text = obj.optString("text", "")
-                    val cand = VoskGrammar.cleanCandidate(text)
+                    val parsed = parseGrammarResult(resultJson)
+                    val cand = VoskGrammar.cleanCandidate(parsed.text)
                     if (cand.isEmpty()) return
-                    logGrammar(cand, true)
+                    logGrammar(cand, true, parsed)
                     if (!running || session != mySession) return
                     val okEntry = VoskGrammar.isAcceptable(plan, cand)
-                    val st = scoreText(score)
+                    val score = parsed.score
+                    val hasScore = !score.isNaN()
+                    val scoreInt = if (hasScore) score.roundToInt() else -1
+                    val detail = scoreDetail(parsed)
                     if (okEntry && peak < GRAMMAR_MIN_PEAK) {
                         // v1.4: 무음·초저소음에서 잡힌 것 → 거부
                         LogBus.add(
                             "호출어",
-                            "[전용] 후보 무시 \"" + cand + "\" — 소리 너무 작음(피크=" + peak + ")"
+                            "[전용] 후보 무시 \"" + cand + "\" — 소리 너무 작음(피크=" + peak + ") · " + detail
                         )
                         return
                     }
-                    val scoreOk = score.isNaN() || score >= minScore
+                    val scoreOk = !hasScore || score >= minScore
                     if (okEntry && scoreOk) {
-                        onText(cand, true, if (score.isNaN()) -1 else score.roundToInt())
-                    } else if (okEntry) {
-                        // 호출어 모양이지만 신뢰 점수가 낮음 (TV·먼 소리) → 무시
+                        // v1.6: 단어별 확률 평균(0~100)이 기준 이상 + 인정 구문과 정확히 일치 → 감지 (raw conf 도 로그)
                         LogBus.add(
                             "호출어",
-                            "[전용] 후보 무시 \"" + cand + "\" — 점수 " + st +
-                                " < 기준 " + minScore
+                            "[전용] 통과 \"" + cand + "\" — " + detail + " ≥ 기준 " + minScore
                         )
-                    } else if (plan.excludedSingles.any { WakeMatcher.normalize(it) == WakeMatcher.normalize(cand) }) {
-                        // v1.4: 1단어 단독은 깨우지 않는다 — 왜 무시됐는지 가끔만 남긴다
-                        val now = SystemClock.elapsedRealtime()
-                        if (cand != lastSingleIgnoreText || now - lastSingleIgnoreAt >= 5000L) {
-                            lastSingleIgnoreText = cand
-                            lastSingleIgnoreAt = now
-                            LogBus.add(
-                                "호출어",
-                                "[전용] 후보 무시 \"" + cand + "\" — 1단어 단독(2단어 구문만 인정) · 점수 " + st +
-                                    " / 기준 " + minScore
-                            )
+                        onText(cand, true, scoreInt)
+                    } else if (okEntry) {
+                        // 호출어 구문과 정확히 일치하지만 단어 확률이 기준 미만 (TV·먼 소리) → 무시
+                        LogBus.add(
+                            "호출어",
+                            "[전용] 후보 무시 \"" + cand + "\" — 점수 " + scoreInt + " < 기준 " + minScore + " · " + detail
+                        )
+                    } else {
+                        // v1.6: decoy 단어만 나온 TV 문장, 호출어에 decoy 가 섞인 문장("아니 뚱이 대답", "뚱이 대답 근데")은
+                        //      [호출어] 감지/무시 로그를 아예 찍지 않는다 (voskLog=true 면 [Vosk] 진단 로그로만 남는다).
+                        //      1단어 호출어 단독(예: "지니")만 예전처럼 5초에 1번 이유를 알려 준다.
+                        val candNorm = WakeMatcher.normalize(cand)
+                        if (plan.excludedSingles.any { WakeMatcher.normalize(it) == candNorm }) {
+                            val now = SystemClock.elapsedRealtime()
+                            if (cand != lastSingleIgnoreText || now - lastSingleIgnoreAt >= 5000L) {
+                                lastSingleIgnoreText = cand
+                                lastSingleIgnoreAt = now
+                                LogBus.add(
+                                    "호출어",
+                                    "[전용] 후보 무시 \"" + cand + "\" — 1단어 단독(2단어 구문만 인정) · " + detail +
+                                        " / 기준 " + minScore
+                                )
+                            }
                         }
                     }
                 }
