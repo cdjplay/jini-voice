@@ -28,7 +28,6 @@ class SettingsActivity : AppCompatActivity() {
     private lateinit var etBaseUrl: EditText
     private lateinit var etToken: EditText
     private lateinit var etWakeWords: EditText
-    private lateinit var cbGrammarOnly: CheckBox
     private lateinit var tvSensitivity: TextView
     private lateinit var sbSensitivity: SeekBar
     private lateinit var tvCooldown: TextView
@@ -36,7 +35,7 @@ class SettingsActivity : AppCompatActivity() {
     private lateinit var tvModelStatus: TextView
     private lateinit var pbModel: ProgressBar
     private lateinit var btnModelDownload: Button
-    private lateinit var btnModelPickZip: Button
+    private lateinit var btnModelPickFiles: Button
     private lateinit var etEndRegex: EditText
     private lateinit var tvTtsRate: TextView
     private lateinit var sbTtsRate: SeekBar
@@ -50,7 +49,7 @@ class SettingsActivity : AppCompatActivity() {
     private lateinit var rgMicSource: RadioGroup
     private lateinit var rbMicNormal: RadioButton
     private lateinit var rbMicVoice: RadioButton
-    private lateinit var cbVoskLog: CheckBox
+    private lateinit var cbSherpaLog: CheckBox
     private lateinit var cbDbGate: CheckBox
     private lateinit var tvDbGateDelta: TextView
     private lateinit var sbDbGateDelta: SeekBar
@@ -61,8 +60,8 @@ class SettingsActivity : AppCompatActivity() {
     private var configDirty = false
     private var previewPlayer: MediaPlayer? = null
 
-    private val zipPicker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
-        if (uri != null) installZipFromUri(uri)
+    private val modelFilePicker = registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris: List<Uri> ->
+        if (uris.isNotEmpty()) installFilesFromUris(uris)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -73,7 +72,6 @@ class SettingsActivity : AppCompatActivity() {
         etBaseUrl = findViewById(R.id.etBaseUrl)
         etToken = findViewById(R.id.etToken)
         etWakeWords = findViewById(R.id.etWakeWords)
-        cbGrammarOnly = findViewById(R.id.cbGrammarOnly)
         tvSensitivity = findViewById(R.id.tvSensitivity)
         sbSensitivity = findViewById(R.id.sbSensitivity)
         tvCooldown = findViewById(R.id.tvCooldown)
@@ -81,7 +79,7 @@ class SettingsActivity : AppCompatActivity() {
         tvModelStatus = findViewById(R.id.tvModelStatus)
         pbModel = findViewById(R.id.pbModel)
         btnModelDownload = findViewById(R.id.btnModelDownload)
-        btnModelPickZip = findViewById(R.id.btnModelPickZip)
+        btnModelPickFiles = findViewById(R.id.btnModelPickFiles)
         etEndRegex = findViewById(R.id.etEndRegex)
         tvTtsRate = findViewById(R.id.tvTtsRate)
         sbTtsRate = findViewById(R.id.sbTtsRate)
@@ -95,7 +93,7 @@ class SettingsActivity : AppCompatActivity() {
         rgMicSource = findViewById(R.id.rgMicSource)
         rbMicNormal = findViewById(R.id.rbMicNormal)
         rbMicVoice = findViewById(R.id.rbMicVoice)
-        cbVoskLog = findViewById(R.id.cbVoskLog)
+        cbSherpaLog = findViewById(R.id.cbSherpaLog)
         cbDbGate = findViewById(R.id.cbDbGate)
         tvDbGateDelta = findViewById(R.id.tvDbGateDelta)
         sbDbGateDelta = findViewById(R.id.sbDbGateDelta)
@@ -110,7 +108,6 @@ class SettingsActivity : AppCompatActivity() {
         etBaseUrl.setText(Settings.baseUrl(this))
         etToken.setText(Settings.token(this))
         etWakeWords.setText(Settings.wakeWordsText(this))
-        cbGrammarOnly.isChecked = Settings.grammarOnly(this)
 
         sbSensitivity.max = 80
         sbSensitivity.progress = Math.round((Settings.sensitivity(this) - 0.1f) * 100f).coerceIn(0, 80)
@@ -127,7 +124,7 @@ class SettingsActivity : AppCompatActivity() {
         // 마이크 입력 방식 (기본: 일반 마이크 MIC)
         val micSource = Settings.micSource(this)
         if (micSource == Settings.MIC_SOURCE_VOICE) rbMicVoice.isChecked = true else rbMicNormal.isChecked = true
-        cbVoskLog.isChecked = Settings.voskLog(this)
+        cbSherpaLog.isChecked = Settings.sherpaLog(this)
         cbDbGate.isChecked = Settings.dbGateEnabled(this)
         // v1.8: TV 대비 데시벨 기준 슬라이더 — 2.0dB ~ 15.0dB, 0.5dB 단위 (max=26, value = 2.0f + progress * 0.5f)
         sbDbGateDelta.max = 26
@@ -152,12 +149,6 @@ class SettingsActivity : AppCompatActivity() {
             if (!loading) {
                 Settings.setWakeWordsText(this, it?.toString().orEmpty())
                 configDirty = true
-            }
-        }
-        cbGrammarOnly.setOnCheckedChangeListener { _, checked ->
-            if (!loading) {
-                Settings.setGrammarOnly(this, checked)
-                configDirty = true // 닫을 때 VoiceService.reload → 호출어 엔진이 Grammar/일반 모드로 다시 시작
             }
         }
         etEndRegex.doAfterTextChanged {
@@ -223,8 +214,8 @@ class SettingsActivity : AppCompatActivity() {
                 configDirty = true // 닫을 때 VoiceService.reload → 호출어 엔진이 새 입력 소스로 다시 시작
             }
         }
-        cbVoskLog.setOnCheckedChangeListener { _, checked ->
-            if (!loading) Settings.setVoskLog(this, checked)
+        cbSherpaLog.setOnCheckedChangeListener { _, checked ->
+            if (!loading) Settings.setSherpaLog(this, checked)
         }
         cbDbGate.setOnCheckedChangeListener { _, checked ->
             if (!loading) {
@@ -251,7 +242,7 @@ class SettingsActivity : AppCompatActivity() {
         btnBattery.setOnClickListener { openBatteryOptimization() }
         btnPreviewEnd.setOnClickListener { previewEndSound() }
         btnModelDownload.setOnClickListener { confirmDownloadModel() }
-        btnModelPickZip.setOnClickListener { pickZip() }
+        btnModelPickFiles.setOnClickListener { pickModelFiles() }
         btnDone.setOnClickListener { finish() }
     }
 
@@ -290,26 +281,43 @@ class SettingsActivity : AppCompatActivity() {
         super.onDestroy()
     }
 
-    // ───────────────────────────── 모델 ─────────────────────────────
+    // ───────────────────────────── 모델 (v3.0 sherpa-onnx) ─────────────────────────────
+
+    private fun modelReadyLabel(): String =
+        "✅ 한국어 모델 준비 완료 (" + SherpaModelManager.MODEL_NAME + " int8 · 약 126MB)"
 
     private fun refreshModelStatus() {
-        tvModelStatus.text = if (ModelManager.isReady(this)) {
-            "✅ 한국어 모델 준비 완료 (vosk-model-small-ko-0.22)"
+        tvModelStatus.text = if (SherpaModelManager.isReady(this)) {
+            modelReadyLabel()
         } else {
-            "모델이 아직 없어요 — '한국어 모델 받기'를 눌러 주세요 (약 83MB, 1회)"
+            val have = SherpaModelManager.installedBytes(this)
+            if (have > 0L) {
+                "모델이 아직 덜 받아졌어요 — 지금까지 " + (have / (1024 * 1024)) +
+                    "MB / 약 126MB · '한국어 모델 다운로드'를 누르면 이어서 받아요"
+            } else {
+                "모델이 아직 없어요 — '한국어 모델 다운로드'를 눌러 주세요 (약 126MB, 1회)"
+            }
         }
+        btnModelDownload.text = if (modelBusy) "다운로드 중… (끝날 때까지 기다려 주세요)" else "한국어 모델 다운로드 (약 126MB · Wi-Fi 권장)"
     }
 
     private fun confirmDownloadModel() {
-        if (modelBusy || ModelManager.isDownloading()) {
+        if (modelBusy || SherpaModelManager.isDownloading()) {
             Toast.makeText(this, "이미 다운로드 중이에요 — 끝날 때까지 기다려 주세요.", Toast.LENGTH_SHORT).show()
             return
         }
+        val have = SherpaModelManager.installedBytes(this)
+        val resumeNote = if (have > 0L) {
+            "\n\n지금까지 " + (have / (1024 * 1024)) + "MB 를 이미 받아 두었어요 — 그곳부터 이어서 받습니다."
+        } else {
+            ""
+        }
         AlertDialog.Builder(this)
-            .setTitle("한국어 모델 받기")
+            .setTitle("한국어 모델 다운로드")
             .setMessage(
-                "공식 서버(alphacephei.com)에서 약 83MB를 내려받아 압축을 풉니다.\n" +
-                    "압축을 풀면 약 250MB의 저장 공간을 사용해요. Wi-Fi에서 받는 걸 권장합니다.\n\n지금 받을까요?"
+                "Hugging Face 에서 sherpa-onnx 한국어 스트리밍 모델(int8) 파일 4개를 순차 다운로드합니다 (총 약 126MB).\n" +
+                    "압축을 풀지 않아 바로 쓸 수 있고, Wi-Fi에서 받는 걸 권장합니다." + resumeNote +
+                    "\n\n지금 받을까요?"
             )
             .setPositiveButton("받기") { _, _ -> startModelDownload() }
             .setNegativeButton("취소", null)
@@ -319,26 +327,28 @@ class SettingsActivity : AppCompatActivity() {
     private fun setModelBusy(busy: Boolean) {
         modelBusy = busy
         btnModelDownload.isEnabled = !busy
-        btnModelPickZip.isEnabled = !busy
-        btnModelDownload.text = if (busy) "다운로드 중… (끝날 때까지 기다려 주세요)" else "한국어 모델 받기 (약 83MB · Wi-Fi 권장)"
+        btnModelPickFiles.isEnabled = !busy
+        btnModelDownload.text = if (busy) "다운로드 중… (끝날 때까지 기다려 주세요)" else "한국어 모델 다운로드 (약 126MB · Wi-Fi 권장)"
     }
 
     private fun startModelDownload() {
-        if (modelBusy || ModelManager.isDownloading()) return
+        if (modelBusy || SherpaModelManager.isDownloading()) return
         setModelBusy(true)
         pbModel.isIndeterminate = false
         pbModel.progress = 0
         tvModelStatus.text = "다운로드 준비 중…"
         Thread {
             try {
-                ModelManager.downloadAndInstall(applicationContext) { pct, done ->
+                SherpaModelManager.downloadAndInstall(applicationContext) { p ->
                     runOnUiThread {
-                        if (pct >= 0) pbModel.progress = pct
-                        val mb = done / (1024 * 1024)
-                        tvModelStatus.text = when {
-                            pct >= 100 -> "다운로드 완료 — 압축을 푸는 중… (잠시만요)"
-                            pct >= 0 -> "다운로드 " + pct + "% (" + mb + "MB / 83MB)"
-                            else -> "다운로드 중… (" + mb + "MB)"
+                        pbModel.progress = p.overallPct
+                        val doneMb = p.doneBytes / (1024 * 1024)
+                        val totalMb = p.totalBytes / (1024 * 1024)
+                        tvModelStatus.text = if (p.skipped) {
+                            "이미 받은 파일 건너뜀 (" + p.fileIndex + "/" + p.fileCount + ") · 전체 " + p.overallPct + "%"
+                        } else {
+                            "다운로드 " + p.fileIndex + "/" + p.fileCount + " · " + p.fileName + " " + p.filePct +
+                                "% — 전체 " + p.overallPct + "% (" + doneMb + "MB / " + totalMb + "MB)"
                         }
                     }
                 }
@@ -351,37 +361,27 @@ class SettingsActivity : AppCompatActivity() {
         }.start()
     }
 
-    private fun pickZip() {
+    private fun pickModelFiles() {
         if (modelBusy) return
         try {
-            zipPicker.launch(arrayOf("*/*"))
+            modelFilePicker.launch(arrayOf("*/*"))
         } catch (t: Throwable) {
             Toast.makeText(this, "파일 선택 화면을 열지 못했어요: " + (t.message ?: ""), Toast.LENGTH_LONG).show()
         }
     }
 
-    private fun installZipFromUri(uri: Uri) {
+    private fun installFilesFromUris(uris: List<Uri>) {
         if (modelBusy) return
         setModelBusy(true)
         pbModel.isIndeterminate = true
-        tvModelStatus.text = "선택한 ZIP 복사 중…"
+        tvModelStatus.text = "선택한 파일 확인 중…"
         Thread {
-            val tmp = File(cacheDir, "vosk_upload.zip")
             try {
-                val input = contentResolver.openInputStream(uri)
-                    ?: throw RuntimeException("선택한 파일을 열 수 없어요")
-                input.use { ins ->
-                    tmp.outputStream().use { out ->
-                        ins.copyTo(out, 64 * 1024)
-                    }
-                }
-                ModelManager.installFromZip(applicationContext, tmp) { step ->
+                SherpaModelManager.installFromUris(applicationContext, uris) { step ->
                     runOnUiThread { tvModelStatus.text = step }
                 }
-                tmp.delete()
                 runOnUiThread { onModelInstalled() }
             } catch (t: Throwable) {
-                tmp.delete()
                 runOnUiThread { onModelFailed(t.message ?: t.javaClass.simpleName) }
             } finally {
                 runOnUiThread {
@@ -393,15 +393,15 @@ class SettingsActivity : AppCompatActivity() {
     }
 
     private fun onModelInstalled() {
-        tvModelStatus.text = "✅ 한국어 모델 준비 완료 (vosk-model-small-ko-0.22)"
+        tvModelStatus.text = modelReadyLabel()
         pbModel.progress = 100
-        LogBus.add("모델", "한국어 Vosk 모델 준비 완료")
+        LogBus.add("모델", "한국어 sherpa-onnx 모델 준비 완료 (" + SherpaModelManager.MODEL_NAME + ")")
         Toast.makeText(this, "모델 준비 완료! 이제 호출어로 부를 수 있어요.", Toast.LENGTH_LONG).show()
         if (AppState.serviceRunning) VoiceService.reload(this)
     }
 
     private fun onModelFailed(message: String) {
-        tvModelStatus.text = "❌ 실패: " + message + " — 다시 시도하거나 ZIP 직접 선택을 눌러 주세요"
+        tvModelStatus.text = "❌ 실패: " + message + " — 다시 시도하거나 '모델 파일 직접 선택'을 눌러 주세요"
         LogBus.add("모델", "설치 실패: " + message)
         Toast.makeText(this, "모델 설치 실패: " + message, Toast.LENGTH_LONG).show()
     }

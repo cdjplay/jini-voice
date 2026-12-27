@@ -27,9 +27,9 @@ import java.util.concurrent.Executors
 /**
  * AI음성비서 상시 대기 서비스
  *
- * 흐름: Vosk 호출어 대기 → 감지 → TTS("네") → SpeechRecognizer(ko-KR)
+ * 흐름: Sherpa 호출어 대기 → 감지 → TTS("네") → SpeechRecognizer(ko-KR)
  *      → 8095 POST /voice → TTS 답변 → 다시 SpeechRecognizer (연속 대화)
- *      → 종료어/무음 초과 → 종료음(lamp_end.mp3) → Vosk 호출어 대기
+ *      → 종료어/무음 초과 → 종료음(lamp_end.mp3) → Sherpa 호출어 대기
  */
 class VoiceService : Service() {
 
@@ -90,7 +90,7 @@ class VoiceService : Service() {
 
     private val main = Handler(Looper.getMainLooper())
     private var speaker: Speaker? = null
-    private var wakeEngine: VoskWakeEngine? = null
+    private var wakeEngine: SherpaWakeEngine? = null
     private var recognizer: SpeechRecognizer? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var executor: ExecutorService? = null
@@ -125,7 +125,7 @@ class VoiceService : Service() {
         speaker = Speaker(this)
         executor = Executors.newSingleThreadExecutor()
         config = Settings.get(this)
-        wakeEngine = VoskWakeEngine(
+        wakeEngine = SherpaWakeEngine(
             applicationContext,
             { text, isFinal, score -> main.post { handleWakeText(text, isFinal, score) } },
             { message -> main.post { handleWakeError(message) } }
@@ -331,10 +331,10 @@ class VoiceService : Service() {
             return
         }
         config = Settings.get(this)
-        if (!ModelManager.isReady(this)) {
+        if (!SherpaModelManager.isReady(this)) {
             stopWakeForIdle()
-            setPhase(VoicePhase.IDLE, "모델 없음 — 설정에서 '한국어 모델 받기'를 눌러 주세요 ('지금 바로 말하기'는 바로 가능)")
-            LogBus.add("서비스", "Vosk 한국어 모델이 아직 없어요. 설정 → '한국어 모델 받기'(약 83MB)를 눌러 주세요.")
+            setPhase(VoicePhase.IDLE, "모델 없음 — 설정에서 '한국어 모델 다운로드'를 눌러 주세요 (약 132MB · '지금 바로 말하기'는 바로 가능)")
+            LogBus.add("서비스", "sherpa-onnx 한국어 모델이 아직 없어요. 설정 → '한국어 모델 다운로드'(약 132MB)를 눌러 주세요.")
             return
         }
         if (config.wakeWords.isEmpty()) {
@@ -350,7 +350,7 @@ class VoiceService : Service() {
         if (!running || paused || conversation) return
         val cfg = Settings.get(this)
         config = cfg
-        if (!ModelManager.isReady(this) || cfg.wakeWords.isEmpty()) {
+        if (!SherpaModelManager.isReady(this) || cfg.wakeWords.isEmpty()) {
             startWakeOrIdle()
             return
         }
@@ -365,9 +365,9 @@ class VoiceService : Service() {
         wakeEngine?.start()
         LogBus.add(
             "호출어",
-            "Vosk 호출어 대기 시작 — 호출어 " + cfg.wakeWords.size + "개, 민감도 " + fmt(cfg.sensitivity, 2) +
+            "Sherpa 호출어 대기 시작 — 호출어 " + cfg.wakeWords.size + "개, 민감도 " + fmt(cfg.sensitivity, 2) +
                 ", 쿨다운 " + fmt(cfg.cooldownSec, 1) + "초, 마이크 " + Settings.micSourceLabel(cfg.micSource) +
-                ", 모드 " + (if (cfg.grammarOnly) "전용(Grammar)" else "일반(오픈 어휘)")
+                ", 엔진 sherpa-onnx(streaming-zipformer-korean int8)"
         )
         main.removeCallbacks(wakeStableCheck)
         main.postDelayed(wakeStableCheck, 10000L)
@@ -384,27 +384,11 @@ class VoiceService : Service() {
         val cfg = config
         val now = SystemClock.elapsedRealtime()
         if (now - lastWakeAt < (cfg.cooldownSec * 1000f).toLong()) return
-        // v1.2 전용(Grammar) 모드: 엔진이 호출어 구문·신뢰 점수로 이미 검증한 후보만 올려보낸다
-        // (같은 텍스트를 WakeMatcher 로 한 번 더 대면 "지니 대답" 같은 문법 결과가 걸러지므로 건너뛴다)
-        val grammarActive = wakeEngine?.isGrammarActive() == true
-        val matched: String? = if (grammarActive) {
-            if (WakeMatcher.normalize(text).length >= 2) "전용 Grammar" else null
-        } else {
-            WakeMatcher.match(text, cfg.wakeWords, cfg.sensitivity)
-        }
-        if (matched == null) return
+        // v3.0: SherpaWakeEngine 이 실시간 전사에서 호출어를 확인한 순간에만 onText 를 올려보낸다
+        // (엔진이 이미 WakeMatcher 로 검증했으므로 여기서 다시 거르지 않고 대화를 시작한다)
+        if (WakeMatcher.normalize(text).isEmpty()) return
         lastWakeAt = now
-        if (grammarActive) {
-            // v1.4: 감지 성공 로그에 점수·기준 점수 표시 (기준은 민감도 연동)
-            val base = VoskWakeEngine.grammarMinScore(cfg.sensitivity)
-            LogBus.add(
-                "호출어",
-                "감지! \"" + text + "\" (점수 " + (if (score < 0) "?" else score.toString()) +
-                    " / 기준 " + base + ") → [" + matched + "]"
-            )
-        } else {
-            LogBus.add("호출어", "감지! \"" + text + "\" → [" + matched + "]")
-        }
+        LogBus.add("호출어", "감지! \"" + text + "\" (일치도 " + score + "%) → 대화 시작")
         beginConversation()
     }
 
@@ -419,7 +403,7 @@ class VoiceService : Service() {
         if (paused) return
         val lower = message.lowercase(Locale.US)
         if (lower.contains("model") || message.contains("모델")) {
-            setPhase(VoicePhase.IDLE, "모델을 읽지 못했어요 — 설정에서 '한국어 모델 받기'를 다시 눌러 주세요")
+            setPhase(VoicePhase.IDLE, "모델을 읽지 못했어요 — 설정에서 '한국어 모델 다운로드'를 다시 눌러 주세요")
             return
         }
         scheduleWakeRetry()

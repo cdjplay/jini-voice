@@ -17,8 +17,7 @@ data class AppConfig(
     val wakeLock: Boolean,
     val autoStart: Boolean,
     val micSource: String,
-    val voskLog: Boolean,
-    val grammarOnly: Boolean,
+    val sherpaLog: Boolean,
     val dbGateEnabled: Boolean,
     val dbGateDeltaDb: Float
 )
@@ -138,18 +137,15 @@ object Settings {
     fun micSourceLabel(value: String): String =
         if (value == MIC_SOURCE_VOICE) "음성 인식용(VOICE_RECOGNITION)" else "일반 마이크(MIC)"
 
-    /** Vosk 가 들은 말을 [Vosk] 로그로 표시 (기본 ON) */
-    fun voskLog(context: Context): Boolean = sp(context).getBoolean("vosk_log", true)
-
-    fun setVoskLog(context: Context, value: Boolean) {
-        sp(context).edit().putBoolean("vosk_log", value).apply()
+    /** v3.0: Sherpa 가 들은 문장을 [Sherpa] 로그로 표시 (기본 ON — v2.x 의 'Vosk 들은 말 로그' 설정값을 그대로 이어받음) */
+    fun sherpaLog(context: Context): Boolean {
+        val s = sp(context)
+        if (s.contains("sherpa_log")) return s.getBoolean("sherpa_log", true)
+        return s.getBoolean("vosk_log", true)
     }
 
-    /** 호출어 전용 모드 (Vosk Grammar — 검색 범위를 호출어로 제한, 기본 ON · v1.2) */
-    fun grammarOnly(context: Context): Boolean = sp(context).getBoolean("grammar_only", true)
-
-    fun setGrammarOnly(context: Context, value: Boolean) {
-        sp(context).edit().putBoolean("grammar_only", value).apply()
+    fun setSherpaLog(context: Context, value: Boolean) {
+        sp(context).edit().putBoolean("sherpa_log", value).apply()
     }
 
     /** 배경(TV) 대비 상대 데시벨 게이트 (v1.7 · 기본 ON) — 기준 dB 는 v1.8 dbGateDeltaDb() */
@@ -194,8 +190,7 @@ object Settings {
         wakeLock = wakeLock(context),
         autoStart = autoStart(context),
         micSource = micSource(context),
-        voskLog = voskLog(context),
-        grammarOnly = grammarOnly(context),
+        sherpaLog = sherpaLog(context),
         dbGateEnabled = dbGateEnabled(context),
         dbGateDeltaDb = dbGateDeltaDb(context)
     )

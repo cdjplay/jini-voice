@@ -27,8 +27,8 @@ class BootReceiver : BroadcastReceiver() {
             LogBus.add("부팅", "자동 시작이 꺼져 있어 건너뜁니다")
             return
         }
-        if (!ModelManager.isReady(context)) {
-            LogBus.add("부팅", "한국어 모델이 없어 자동 시작을 건너뜁니다 — 앱을 열어 모델을 받아 주세요")
+        if (!SherpaModelManager.isReady(context)) {
+            LogBus.add("부팅", "한국어 모델이 없어 자동 시작을 건너뜁니다 — 앱을 열어 '한국어 모델 다운로드'를 눌러 주세요")
             return
         }
         try {

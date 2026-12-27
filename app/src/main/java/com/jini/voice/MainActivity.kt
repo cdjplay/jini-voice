@@ -177,13 +177,13 @@ class MainActivity : AppCompatActivity() {
 
     private fun renderConfigSummary() {
         val cfg = Settings.get(this)
-        val model = if (ModelManager.isReady(this)) "준비됨" else "없음 (설정에서 '한국어 모델 받기')"
+        val model = if (SherpaModelManager.isReady(this)) "준비됨" else "없음 (설정에서 '한국어 모델 다운로드')"
         val token = if (cfg.token.isBlank()) "없음" else "설정됨"
         val words = if (cfg.wakeWords.isEmpty()) "없음" else cfg.wakeWords.joinToString(", ")
         configSummary.text = "8095: " + cfg.baseUrl +
             "\n토큰: " + token +
             "\n호출어: " + words +
-            "\n호출어 모드: " + (if (cfg.grammarOnly) "전용(Grammar)" else "일반(오픈 어휘)") +
+            "\n엔진: sherpa-onnx streaming-zipformer-korean (int8)" +
             "\n모델: " + model
     }
 

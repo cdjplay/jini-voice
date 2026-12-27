@@ -66,7 +66,7 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="22dp"
-            android:text="2. 호출어 (오프라인 Vosk)"
+            android:text="2. 호출어 (오프라인 sherpa-onnx 한국어)"
             android:textColor="@color/section_title"
             android:textSize="16sp"
             android:textStyle="bold" />
@@ -75,7 +75,7 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="8dp"
-            android:text="호출어 목록 — 쉼표(,)로 구분해 여러 개·비슷한 발음을 넣을 수 있어요. v1.4 부터는 '뚱이 대답'·'둥이 대답'·'비서 대답'처럼 사전에 있는 2단어 호출어만 깨워요(1단어 단독은 오탐 방지로 제외)"
+            android:text="호출어 목록 — 쉼표(,)로 구분해 여러 개를 넣을 수 있어요. 실시간 한국어 전사에서 공백을 지우고 정확히 같으면 즉시 깨우고, 발음이 비슷해도(예: 둥이 대답·동의대답) 민감도 기준 안이면 깨워요"
             android:textColor="@color/text_muted"
             android:textSize="13sp" />
 
@@ -87,20 +87,6 @@
             android:inputType="textMultiLine"
             android:minLines="2"
             android:textSize="16sp" />
-
-        <CheckBox
-            android:id="@+id/cbGrammarOnly"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="10dp"
-            android:text="호출어 전용 모드 (Grammar, 권장 · 기본 ON)" />
-
-        <TextView
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:text="켜면 Vosk가 호출어 후보 단어만 듣도록 검색 범위를 좁혀 오인식을 줄여요. TV 소리처럼 다른 말은 확정 결과의 신뢰 점수로 걸러요. 끄면 전체 단어로 듣는 일반 모드(오픈 어휘)와 비교할 수 있어요."
-            android:textColor="@color/text_muted"
-            android:textSize="12sp" />
 
         <TextView
             android:id="@+id/tvSensitivity"
@@ -148,12 +134,12 @@
             android:textColor="@color/text_muted"
             android:textSize="12sp" />
 
-        <!-- 3. 한국어 모델 -->
+        <!-- 3. 한국어 모델 (v3.0 sherpa-onnx) -->
         <TextView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="22dp"
-            android:text="3. 한국어 음성 모델 (vosk-model-small-ko-0.22 · 무료 · 가입 없음)"
+            android:text="3. 한국어 음성 모델 (sherpa-onnx streaming-zipformer-korean-2024-06-16 · 무료 · 가입 없음)"
             android:textColor="@color/section_title"
             android:textSize="16sp"
             android:textStyle="bold" />
@@ -163,7 +149,7 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="8dp"
-            android:text="모델이 아직 없어요 — '한국어 모델 받기'를 눌러 주세요 (약 83MB, 1회)"
+            android:text="모델이 아직 없어요 — '한국어 모델 다운로드'를 눌러 주세요 (약 126MB, 1회)"
             android:textColor="@color/text_main"
             android:textSize="14sp" />
 
@@ -180,20 +166,20 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="8dp"
-            android:text="한국어 모델 받기 (약 83MB · Wi-Fi 권장)" />
+            android:text="한국어 모델 다운로드 (약 126MB · Wi-Fi 권장)" />
 
         <Button
-            android:id="@+id/btnModelPickZip"
+            android:id="@+id/btnModelPickFiles"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="6dp"
-            android:text="모델 ZIP 파일 직접 선택 (vosk-model-small-ko-0.22.zip)" />
+            android:text="모델 파일 직접 선택 (4개 파일 또는 tar.bz2)" />
 
         <TextView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="4dp"
-            android:text="공식 주소: alphacephei.com/vosk/models/vosk-model-small-ko-0.22.zip — 다운로드가 안 되면 PC에서 받아 폰에 복사한 뒤 'ZIP 직접 선택'을 눌러 주세요."
+            android:text="공식 주소: huggingface.co/k2-fsa/sherpa-onnx-streaming-zipformer-korean-2024-06-16 — 파일 4개(encoder / decoder / joiner .int8.onnx, tokens.txt)를 순차 다운로드해요. 실패 후 다시 누르면 이미 받은 파일은 건너뛰고 받다 만 파일은 이어서 받아요. 다운로드가 안 되면 PC에서 받아 폰에 복사한 뒤 '모델 파일 직접 선택'으로 골라 주세요 (공식 GitHub 배포본 sherpa-onnx-streaming-zipformer-korean-2024-06-16.tar.bz2 도 가능)."
             android:textColor="@color/text_muted"
             android:textSize="12sp" />
 
@@ -359,11 +345,11 @@
             android:textSize="12sp" />
 
         <CheckBox
-            android:id="@+id/cbVoskLog"
+            android:id="@+id/cbSherpaLog"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="10dp"
-            android:text="Vosk 들은 말 로그 표시 (들은 말 · 마이크 볼륨 진단 · 기본 켜짐)" />
+            android:text="Sherpa 들은 문장 로그 표시 ([Sherpa] 전사 · 마이크 볼륨 진단 · 기본 켜짐)" />
 
         <CheckBox
             android:id="@+id/cbDbGate"
