@@ -40,6 +40,9 @@ class VoiceService : Service() {
         const val ACTION_TOGGLE_PAUSE = "com.jini.voice.action.TOGGLE_PAUSE"
         const val ACTION_RELOAD = "com.jini.voice.action.RELOAD"
 
+        /** v1.5: 부팅 직후 마이크 안정화를 위해 호출어 대기(마이크 열기)를 미룰 시간(ms) */
+        const val EXTRA_BOOT_DELAY_MS = "com.jini.voice.extra.BOOT_DELAY_MS"
+
         const val CHANNEL_ID = "jini_voice_status"
         const val NOTIF_ID = 1001
 
@@ -52,8 +55,9 @@ class VoiceService : Service() {
         private const val BACKOFF_MAX_MS = 120000L
         private const val WAKE_LOCK_TIMEOUT_MS = 30 * 60 * 1000L
 
-        fun start(context: Context) {
+        fun start(context: Context, bootDelayMs: Long = 0L) {
             val i = Intent(context.applicationContext, VoiceService::class.java).setAction(ACTION_START)
+            if (bootDelayMs > 0L) i.putExtra(EXTRA_BOOT_DELAY_MS, bootDelayMs)
             ContextCompat.startForegroundService(context.applicationContext, i)
         }
 
@@ -107,6 +111,7 @@ class VoiceService : Service() {
     private lateinit var config: AppConfig
 
     private var wakeRetryRunnable: Runnable? = null
+    private var bootDelayRunnable: Runnable? = null
     private var recognitionTimeout: Runnable? = null
     private var thinkingStartedAt = 0L
     private var endSoundStartedAt = 0L
@@ -132,7 +137,7 @@ class VoiceService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action ?: ACTION_START) {
-            ACTION_START -> handleStart(talkNow = false)
+            ACTION_START -> handleStart(talkNow = false, bootDelayMs = intent?.getLongExtra(EXTRA_BOOT_DELAY_MS, 0L) ?: 0L)
             ACTION_TALK_NOW -> handleStart(talkNow = true)
             ACTION_STOP -> stopEverything()
             ACTION_TOGGLE_PAUSE -> togglePause()
@@ -171,7 +176,7 @@ class VoiceService : Service() {
 
     // ───────────────────────────── 시작/정지/일시중지 ─────────────────────────────
 
-    private fun handleStart(talkNow: Boolean) {
+    private fun handleStart(talkNow: Boolean, bootDelayMs: Long = 0L) {
         config = Settings.get(this)
         if (!running) {
             val notif = buildNotification("준비 중…", VoicePhase.IDLE)
@@ -193,9 +198,15 @@ class VoiceService : Service() {
             LogBus.add("서비스", "지니 음성비서 시작" + (if (talkNow) " (지금 바로 말하기)" else ""))
         }
         if (talkNow) {
+            cancelBootDelay()
             paused = false
             beginConversation()
+        } else if (bootDelayMs > 0L) {
+            // v1.5: 부팅 직후 — 포그라운드는 지금 띄우고, 마이크는 bootDelayMs 뒤에 연다
+            paused = false
+            scheduleBootDelayedStart(bootDelayMs)
         } else if (paused) {
+            cancelBootDelay()
             paused = false
             LogBus.add("서비스", "다시 듣기 시작")
             startWakeOrIdle()
@@ -206,8 +217,39 @@ class VoiceService : Service() {
         }
     }
 
+    // ───────────────────────────── v1.5 부팅 후 마이크 안정화 대기 ─────────────────────────────
+
+    private fun cancelBootDelay() {
+        bootDelayRunnable?.let { main.removeCallbacks(it) }
+        bootDelayRunnable = null
+    }
+
+    private fun scheduleBootDelayedStart(delayMs: Long) {
+        cancelBootDelay()
+        cancelWakeRetry()
+        main.removeCallbacks(wakeStableCheck)
+        try {
+            wakeEngine?.stop()
+        } catch (t: Throwable) {
+            // 무시
+        }
+        val secs = delayMs / 1000L
+        setPhase(VoicePhase.IDLE, "부팅 후 마이크 안정화 대기 중… " + secs + "초 뒤 호출어 대기를 시작합니다")
+        LogBus.add("서비스", "부팅 후 마이크 안정화를 위해 " + secs + "초 뒤에 호출어 대기를 시작합니다")
+        val r = Runnable {
+            bootDelayRunnable = null
+            if (running && !paused && !conversation) {
+                LogBus.add("서비스", "부팅 안정화 대기 끝 — 호출어 대기 시작")
+                startWakeOrIdle()
+            }
+        }
+        bootDelayRunnable = r
+        main.postDelayed(r, delayMs)
+    }
+
     private fun stopEverything() {
         LogBus.add("서비스", "정지")
+        cancelBootDelay()
         turnGen++
         running = false
         paused = false
@@ -233,6 +275,7 @@ class VoiceService : Service() {
 
     private fun togglePause() {
         if (!running) return
+        cancelBootDelay()
         if (!paused) {
             paused = true
             turnGen++
@@ -263,6 +306,7 @@ class VoiceService : Service() {
         if (!running) return
         if (Settings.wakeLock(this)) acquireWakeLockIfNeeded() else releaseWakeLock()
         if (paused || conversation) return
+        cancelBootDelay()
         cancelWakeRetry()
         backoffMs = BACKOFF_MIN_MS
         startWakeOrIdle()
@@ -309,6 +353,7 @@ class VoiceService : Service() {
             startWakeOrIdle()
             return
         }
+        cancelBootDelay()
         cancelWakeRetry()
         try {
             wakeEngine?.stop()
@@ -405,6 +450,7 @@ class VoiceService : Service() {
 
     private fun beginConversation() {
         if (!running) return
+        cancelBootDelay()
         config = Settings.get(this)
         val cfg = config
         turnGen++

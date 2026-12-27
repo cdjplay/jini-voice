@@ -28,7 +28,8 @@ object Settings {
     const val DEFAULT_BASE_URL = "https://myhome8095.duckdns.org"
     const val DEFAULT_WAKE_WORDS = "뚱이 대답, 지니야 나와, 둥이 대답, 지니 나와"
     const val DEFAULT_END_REGEX = "^(끝|그만|종료|대화 끝|대화 종료|)$"
-    const val DEFAULT_SENSITIVITY = 0.55f
+    // v1.5: 실기기 로그(점수 66 < 기준 75) 기준으로 기본 민감도를 0.75 로 올림 → 기준 점수 63
+    const val DEFAULT_SENSITIVITY = 0.75f
     const val DEFAULT_COOLDOWN = 2.5f
     const val DEFAULT_TTS_RATE = 1.0f
 

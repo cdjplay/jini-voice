@@ -6,6 +6,15 @@ import android.content.Intent
 
 /** 재부팅·앱 업데이트 후 서비스를 자동으로 다시 켠다. */
 class BootReceiver : BroadcastReceiver() {
+    companion object {
+        /**
+         * v1.5: 부팅 직후에는 마이크가 아직 다른 앱/시스템에 점유돼 있어 "소리 입력 0" 이 생긴다.
+         * BroadcastReceiver 안에서 10초를 기다리면 ANR 이 나므로, 포그라운드 서비스를 먼저 띄우고
+         * 서비스 내부 Handler 가 이 시간만큼 기다린 뒤에 마이크(호출어 대기)를 연다.
+         */
+        const val BOOT_MIC_DELAY_MS = 10_000L
+    }
+
     override fun onReceive(context: Context, intent: Intent) {
         val action = intent.action ?: return
         if (action != Intent.ACTION_BOOT_COMPLETED &&
@@ -23,8 +32,15 @@ class BootReceiver : BroadcastReceiver() {
             return
         }
         try {
-            VoiceService.start(context)
-            LogBus.add("부팅", "자동 시작 요청 (" + action + ")")
+            // v1.5: 부팅(콜드부팅·퀵부팅)일 때만 마이크를 10초 뒤에 연다. 앱 업데이트 직후는 바로 시작.
+            val isBoot = action == Intent.ACTION_BOOT_COMPLETED || action == "android.intent.action.QUICKBOOT_POWERON"
+            val delayMs = if (isBoot) BOOT_MIC_DELAY_MS else 0L
+            VoiceService.start(context, delayMs)
+            if (delayMs > 0L) {
+                LogBus.add("부팅", "자동 시작 요청 (" + action + ", 마이크 " + (delayMs / 1000L) + "초 대기 후 시작)")
+            } else {
+                LogBus.add("부팅", "자동 시작 요청 (" + action + ")")
+            }
         } catch (t: Throwable) {
             LogBus.add("부팅", "자동 시작 실패: " + t.javaClass.simpleName + " " + (t.message ?: ""))
         }

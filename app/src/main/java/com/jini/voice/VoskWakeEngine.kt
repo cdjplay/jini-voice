@@ -39,9 +39,18 @@ class VoskWakeEngine(
         private const val MIC_HEALTH_FIRST_DELAY_MS = 2000L // 녹음 시작 후 첫 점검
         private const val MIC_HEALTH_INTERVAL_MS = 15000L // 이후 점검 간격
 
+        // ── v1.5: 소리 입력 0 자동 재연결 ──
+        // 피크가 0 인 상태가 연속으로 지속되면 AudioRecord 를 stop/release 후 다시 연다.
+        // 재연결까지 기다리는 무음 지속 시간(백오프): 6초 → 10초 → 15초(이후 동일), 무음 구간당 최대 5회.
+        private const val ZERO_MIC_WAIT_FIRST_MS = 6000L   // 첫 감지: 연속 6초(첫 건강 점검 2초 + 추가 4초)
+        private const val ZERO_MIC_WAIT_SECOND_MS = 10000L // 두 번째: 10초
+        private const val ZERO_MIC_WAIT_MAX_MS = 15000L    // 세 번째부터: 15초
+        private const val ZERO_MIC_MAX_ATTEMPTS = 5        // 한 번의 무음 구간당 최대 재연결 횟수
+        private const val MIC_REOPEN_PAUSE_MS = 300L       // release 후 다시 열기 전 잠깐 쉬는 시간
+
         /**
          * v1.4: 민감도(0.55 기본) → 기준 점수 연동. Vosk alternatives[0].confidence(0~100) 와 비교한다.
-         * 기준 = 75 + ((0.55 - 민감도) * 60) → 0.55→75, 0.40→84, 0.70→66
+         * 기준 = 75 + ((0.55 - 민감도) * 60) → 0.55→75, 0.40→84, 0.70→66, 0.75→63 (v1.5 기본값)
          * (민감도를 올리면 기준이 낮아져 잘 잡고, 내리면 기준이 높아져 TV 잡음을 철저히 막는다)
          */
         fun grammarMinScore(sensitivity: Float): Int =
@@ -159,24 +168,35 @@ class VoskWakeEngine(
                     AudioFormat.ENCODING_PCM_16BIT
                 )
                 val bufBytes = Math.max(minBuf, FRAME_SAMPLES * 2 * 4)
-                val ar = AudioRecord(
-                    source,
-                    SAMPLE_RATE,
-                    AudioFormat.CHANNEL_IN_MONO,
-                    AudioFormat.ENCODING_PCM_16BIT,
-                    bufBytes
-                )
-                if (ar.state != AudioRecord.STATE_INITIALIZED) {
-                    try {
-                        ar.release()
-                    } catch (t2: Throwable) {
-                        // 무시
+
+                // v1.5: AudioRecord 열기를 함수로 빼서 자동 재연결에서도 같은 설정으로 다시 열 수 있게 함
+                fun openMic(): AudioRecord? {
+                    val a = AudioRecord(
+                        source,
+                        SAMPLE_RATE,
+                        AudioFormat.CHANNEL_IN_MONO,
+                        AudioFormat.ENCODING_PCM_16BIT,
+                        bufBytes
+                    )
+                    if (a.state != AudioRecord.STATE_INITIALIZED) {
+                        try {
+                            a.release()
+                        } catch (t2: Throwable) {
+                            // 무시
+                        }
+                        return null
                     }
+                    return a
+                }
+
+                val firstAr = openMic()
+                if (firstAr == null) {
                     reported = true
                     running = false
                     onError("마이크를 열 수 없어요 (다른 앱이 마이크를 쓰고 있거나 권한이 없어요)")
                     return@Thread
                 }
+                var ar: AudioRecord = firstAr
                 record = ar
                 LogBus.add("마이크", "입력 시작 — " + audioSourceLabel() + " 16kHz 모노")
                 ar.startRecording()
@@ -202,6 +222,11 @@ class VoskWakeEngine(
                 var nextMicCheckAt = startedAt + MIC_HEALTH_FIRST_DELAY_MS
                 var windowPeak = 0
                 var lastMicState = -1 // -1 아직 모름, 0 무음, 1 정상
+
+                // ── v1.5: 소리 입력 0 자동 재연결 상태 ──
+                var zeroSinceAt = 0L        // 이번 무음 구간이 시작된 시각 (피크>0 이 들어오면 0 으로 리셋)
+                var zeroRetryAttempts = 0   // 이번 무음 구간에서 시도한 재연결 횟수 (정상 소리 들어오면 0 으로 리셋)
+                var zeroGaveUp = false      // 이번 무음 구간에서 5회를 다 써서 재연결을 멈춘 상태
 
                 fun logHeard(text: String, isFinal: Boolean) {
                     if (!Settings.voskLog(context)) return
@@ -350,8 +375,80 @@ class VoskWakeEngine(
                         }
                     }
 
-                    // 마이크 입력 볼륨 헬스: 첫 2초 뒤 1회 + 이후 15초마다, 상태가 바뀔 때만 로그
+                    // ── v1.5: 소리 입력 0 자동 재연결 ──
+                    // 정상 피크(>0)가 한 번이라도 들어오면 카운터 리셋, 0 인 상태가 계속되면
+                    // 6초 → 10초 → 15초 간격으로 AudioRecord 를 번거롭게 닫고 다시 연다 (최대 5회).
                     val now = SystemClock.elapsedRealtime()
+                    if (framePeak > 0) {
+                        zeroSinceAt = 0L
+                        if (zeroRetryAttempts > 0) {
+                            LogBus.add("마이크", "소리 입력 회복 (피크=" + framePeak + ") — 자동 재연결 카운터 초기화")
+                            zeroRetryAttempts = 0
+                        }
+                        zeroGaveUp = false
+                    } else {
+                        if (zeroSinceAt == 0L) zeroSinceAt = now
+                        if (!zeroGaveUp) {
+                            val zeroFor = now - zeroSinceAt
+                            val waitMs = when (zeroRetryAttempts) {
+                                0 -> ZERO_MIC_WAIT_FIRST_MS
+                                1 -> ZERO_MIC_WAIT_SECOND_MS
+                                else -> ZERO_MIC_WAIT_MAX_MS
+                            }
+                            if (zeroFor >= waitMs) {
+                                if (zeroRetryAttempts >= ZERO_MIC_MAX_ATTEMPTS) {
+                                    zeroGaveUp = true
+                                    LogBus.add(
+                                        "마이크",
+                                        "소리 입력 0 계속 — 자동 재연결 " + ZERO_MIC_MAX_ATTEMPTS +
+                                            "회 뒤 잠시 멈춥니다 (소리가 들어오면 다시 재시도)"
+                                    )
+                                } else {
+                                    zeroRetryAttempts++
+                                    LogBus.add(
+                                        "마이크",
+                                        "소리 입력 0 지속 → 자동 재연결 시도 (" + zeroRetryAttempts + "/" + ZERO_MIC_MAX_ATTEMPTS + ")"
+                                    )
+                                    record = null
+                                    try {
+                                        ar.stop()
+                                    } catch (t: Throwable) {
+                                        // 무시
+                                    }
+                                    try {
+                                        ar.release()
+                                    } catch (t: Throwable) {
+                                        // 무시
+                                    }
+                                    try {
+                                        Thread.sleep(MIC_REOPEN_PAUSE_MS)
+                                    } catch (e: InterruptedException) {
+                                        Thread.currentThread().interrupt()
+                                    }
+                                    if (!running || session != mySession) break
+                                    val fresh = openMic()
+                                    if (fresh == null) {
+                                        reported = true
+                                        onError("마이크를 다시 열 수 없어요 (다른 앱이 마이크를 쓰고 있거나 권한이 없어요)")
+                                        break
+                                    }
+                                    ar = fresh
+                                    record = fresh
+                                    fresh.startRecording()
+                                    // 다시 열었으니 새 프레임부터 새로 잽니다
+                                    utterPeak = 0
+                                    windowPeak = 0
+                                    lastMicState = -1
+                                    zeroSinceAt = SystemClock.elapsedRealtime()
+                                    nextMicCheckAt = zeroSinceAt + MIC_HEALTH_FIRST_DELAY_MS
+                                    LogBus.add("마이크", "입력 다시 시작 — " + audioSourceLabel() + " 16kHz 모노 (자동 재연결 " + zeroRetryAttempts + "/" + ZERO_MIC_MAX_ATTEMPTS + ")")
+                                    continue
+                                }
+                            }
+                        }
+                    }
+
+                    // 마이크 입력 볼륨 헬스: 첫 2초 뒤 1회 + 이후 15초마다, 상태가 바뀔 때만 로그
                     if (now >= nextMicCheckAt) {
                         val state = if (windowPeak <= 0) 0 else 1
                         if (state != lastMicState) {
