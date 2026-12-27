@@ -18,7 +18,8 @@ data class AppConfig(
     val autoStart: Boolean,
     val micSource: String,
     val voskLog: Boolean,
-    val grammarOnly: Boolean
+    val grammarOnly: Boolean,
+    val dbGateEnabled: Boolean
 )
 
 /** SharedPreferences 저장소 — 비밀값(토큰)은 이 폰 앱 내부에만 저장된다. */
@@ -144,6 +145,13 @@ object Settings {
         sp(context).edit().putBoolean("grammar_only", value).apply()
     }
 
+    /** 배경(TV) 대비 상대 데시벨(+4dB) 게이트 (v1.7 · 기본 ON) */
+    fun dbGateEnabled(context: Context): Boolean = sp(context).getBoolean("db_gate_enabled", true)
+
+    fun setDbGateEnabled(context: Context, value: Boolean) {
+        sp(context).edit().putBoolean("db_gate_enabled", value).apply()
+    }
+
     /** 8095 대화 문맥 유지용 세션 ID (설치 후 한 번 만들어 계속 사용) */
     fun sessionId(context: Context): String {
         val s = sp(context)
@@ -167,6 +175,7 @@ object Settings {
         autoStart = autoStart(context),
         micSource = micSource(context),
         voskLog = voskLog(context),
-        grammarOnly = grammarOnly(context)
+        grammarOnly = grammarOnly(context),
+        dbGateEnabled = dbGateEnabled(context)
     )
 }

@@ -51,6 +51,7 @@ class SettingsActivity : AppCompatActivity() {
     private lateinit var rbMicNormal: RadioButton
     private lateinit var rbMicVoice: RadioButton
     private lateinit var cbVoskLog: CheckBox
+    private lateinit var cbDbGate: CheckBox
     private lateinit var btnDone: Button
 
     private var loading = true
@@ -93,6 +94,7 @@ class SettingsActivity : AppCompatActivity() {
         rbMicNormal = findViewById(R.id.rbMicNormal)
         rbMicVoice = findViewById(R.id.rbMicVoice)
         cbVoskLog = findViewById(R.id.cbVoskLog)
+        cbDbGate = findViewById(R.id.cbDbGate)
         btnDone = findViewById(R.id.btnDone)
 
         loadValues()
@@ -122,6 +124,7 @@ class SettingsActivity : AppCompatActivity() {
         val micSource = Settings.micSource(this)
         if (micSource == Settings.MIC_SOURCE_VOICE) rbMicVoice.isChecked = true else rbMicNormal.isChecked = true
         cbVoskLog.isChecked = Settings.voskLog(this)
+        cbDbGate.isChecked = Settings.dbGateEnabled(this)
         updateSliderLabels()
     }
 
@@ -215,6 +218,12 @@ class SettingsActivity : AppCompatActivity() {
         }
         cbVoskLog.setOnCheckedChangeListener { _, checked ->
             if (!loading) Settings.setVoskLog(this, checked)
+        }
+        cbDbGate.setOnCheckedChangeListener { _, checked ->
+            if (!loading) {
+                Settings.setDbGateEnabled(this, checked)
+                configDirty = true // 닫을 때 VoiceService.reload → 호출어 엔진이 새 dB 게이트 설정으로 다시 시작
+            }
         }
 
         btnTtsSettings.setOnClickListener { openTtsSettings() }

@@ -11,18 +11,35 @@ import org.vosk.LogLevel
 import org.vosk.Model
 import org.vosk.Recognizer
 import java.util.Locale
+import kotlin.math.log10
 import kotlin.math.roundToInt
+import kotlin.math.sqrt
+
+/** v1.7: Vosk result[] 단어 하나 — 단어 원문과 확률(0.0~1.0) */
+data class GrammarWord(val word: String, val conf: Double)
+
+/** v1.7: 인정 구문(호출어 토큰 시퀀스)이 result[] 단어 배열 안에서 연속으로 등장한 구간 */
+data class PhraseMatch(
+    val phrase: String,           // 설정 호출어 구문 (예: "지니 대답")
+    val tokenIndex: Int,          // 단어 배열에서 시작 위치
+    val tokenCount: Int,          // 구문 토큰 수
+    val avgConfPct: Double?,      // 구간 단어 확률 평균 (0~100)
+    val minConfPct: Double?,      // 구간 단어 확률 최솟값 (0~100)
+    val wholeTextMatch: Boolean   // 앞뒤에 다른 단어가 하나도 없는 전체 일치
+)
 
 /**
  * v1.6: Vosk 확정 결과(JSON) 해석 결과.
  * - maxAlternatives(0) + setWords(true) 이면 result[].conf (0.0~1.0 진짜 단어 확률)가 온다 → avgWordConfPct 가 주 판정 점수
  * - alternatives[0].confidence 는 0~1 확률이 아니라 비정규화 누적값(146, 206…)이라 폴백으로만 쓰고 원값을 로그에 남긴다
+ * - v1.7: result[].word 목록(words)도 함께 담아 연속 부분 구문 매칭에 쓴다
  */
 data class GrammarResult(
     val text: String,
     val wordConfs: List<Double>,
     val altConfidence: Double,
-    val wordCount: Int
+    val wordCount: Int,
+    val words: List<GrammarWord> = emptyList()
 ) {
     val hasWordConf: Boolean get() = wordConfs.isNotEmpty()
     val avgWordConfPct: Double? get() = if (wordConfs.isEmpty()) null else wordConfs.sum() / wordConfs.size * 100.0
@@ -50,6 +67,14 @@ data class GrammarResult(
  *     완전히 같을 때만 통과시킨다(decoy 가 섞인 TV 문장 거부).
  *   · Recognizer 는 setMaxAlternatives(0) + setWords(true) — MBR 결과의 words[].conf(0.0~1.0)를 받아
  *     평균을 0~100 점수로 쓴다. (alternatives[0].confidence 는 0~1 확률이 아닌 비정규화 누적값 146·206…)
+ * - v1.7 앞뒤 잡음 허용 + TV 대비 dB 게이트:
+ *   · v1.6 의 "전체 문장 완전 일치" 대신 result[] 단어 시퀀스에서 인정 구문 토큰이 연속으로 등장하는
+ *     구간(예: "아니 지니 대답 그래" 속 "지니 대답")을 찾아, 그 구간의 평균 확률 ≥ 기준(minScore) +
+ *     최소 단어 확률 ≥ 45% 이면 통과시킨다.
+ *   · 최근 5초 프레임 RMS 의 25th percentile 을 배경(TV) 추정치로 두고, 발화 구간 최대 RMS 와의
+ *     상대 데시벨 deltaDb = 20·log10(발화 / max(배경, 100)) 이 +4dB 이상이어야 통과한다
+ *     (배경 RMS < 300 인 조용한 방은 자동 통과). 로그에는 항상 "+X.XdB (배경=AAA / 발화=BBB)"를 붙인다.
+ *   · utterPeak < 1200 인 무음·저음량 구간에서는 [Vosk] [전용] 진단 로그를 찍지 않는다.
  */
 class VoskWakeEngine(
     private val context: Context,
@@ -84,9 +109,22 @@ class VoskWakeEngine(
         /** v1.4: 발화 구간 최대 피크(음량) 최소 기준 — 이보다 작으면 무음/초저소음으로 거부 */
         const val GRAMMAR_MIN_PEAK = 800
 
+        // ── v1.7: TV 대비 상대 음량(dB) 게이트 + 연속 부분 구문 매칭 ──
+        /** +4dB ≈ 음량 1.6배 상승 — 배경(TV)보다 이만큼 커야 호출어로 인정 */
+        const val DB_GATE_MIN_DELTA_DB = 4.0
+        /** 배경 RMS 가 이보다 작으면 TV 없는 조용한 방으로 보고 dB 게이트 자동 통과 */
+        const val DB_GATE_QUIET_AMBIENT_RMS = 300.0
+        /** 구간 단어 최소 확률 가드(%) — 평균이 기준 이상이어도 한 단어가 이보다 낮으면 거부 */
+        const val MIN_WORD_CONF_PCT = 45.0
+        /** 최근 5초 배경 추적 창 (0.1초 프레임 50개) */
+        const val AMBIENT_WINDOW_FRAMES = 50
+        /** utterPeak 이 이보다 작으면 [Vosk] [전용] 진단 로그를 찍지 않는다 (무음 헛소리 억제) */
+        const val QUIET_LOG_SUPPRESS_PEAK = 1200
+
         private const val WS_REGEX = "\\s+"
 
-        /** v1.6: Vosk 확정 결과 JSON 에서 텍스트와 단어별 확률(result[].conf), alternatives confidence 를 읽는다. */
+        /** v1.6: Vosk 확정 결과 JSON 에서 텍스트와 단어별 확률(result[].conf), alternatives confidence 를 읽는다.
+         *  v1.7: result[].word 목록(words, GrammarWord)도 함께 읽는다. */
         fun parseGrammarResult(resultJson: String): GrammarResult {
             val obj = try {
                 JSONObject(resultJson)
@@ -104,17 +142,23 @@ class VoskWakeEngine(
                 }
             }
             val confs = ArrayList<Double>()
+            val words = ArrayList<GrammarWord>()
             val res = obj.optJSONArray("result")
             if (res != null) {
                 for (i in 0 until res.length()) {
                     val w = res.optJSONObject(i) ?: continue
-                    if (!w.has("conf")) continue
-                    val c = w.optDouble("conf", Double.NaN)
+                    val word = w.optString("word", "")
+                    val c = if (w.has("conf")) w.optDouble("conf", Double.NaN) else Double.NaN
                     if (!c.isNaN()) confs.add(c)
+                    // v1.7: 연속 부분 구문 매칭용 단어 목록 ([unk]·문장부호만 있는 토큰은 뺀다)
+                    val cleanedWord = VoskGrammar.cleanCandidate(word)
+                    if (cleanedWord.isNotEmpty() && WakeMatcher.normalize(cleanedWord).isNotEmpty()) {
+                        words.add(GrammarWord(cleanedWord, c))
+                    }
                 }
             }
             val wc = if (res != null && res.length() > 0) res.length() else text.trim().split(Regex(WS_REGEX)).count { it.isNotEmpty() }
-            return GrammarResult(text, confs, altConf, wc)
+            return GrammarResult(text, confs, altConf, wc, words)
         }
 
         private fun fmt(v: Double, digits: Int): String =
@@ -139,6 +183,83 @@ class VoskWakeEngine(
                 sb.append("점수 정보 없음")
             }
             return sb.toString()
+        }
+
+        // ───────────────────────── v1.7: 연속 부분 구문 매칭 + 상대 dB 게이트 ─────────────────────────
+
+        /**
+         * v1.7: result[] 단어 배열에서 인정 구문(호출어 토큰 시퀀스, 예: ["지니","대답"])이
+         * 연속으로 등장하는 구간을 찾는다. 앞뒤에 다른 TV/decoy 단어가 붙어 있어도 구간만 맞으면 찾는다.
+         * 반환값의 avgConfPct / minConfPct 는 그 구간 단어들만의 확률(0~100)이다.
+         */
+        fun findContiguousPhrase(plan: VoskGrammar.Plan, r: GrammarResult): PhraseMatch? {
+            val words: List<GrammarWord> = if (r.words.isNotEmpty()) {
+                r.words.filter { WakeMatcher.normalize(it.word).isNotEmpty() }
+            } else {
+                // result[] 단어가 없으면 text 토큰으로 대체 (확률은 순서가 맞으면 wordConfs 에서 가져온다)
+                r.text.trim().split(Regex(WS_REGEX)).filter { it.isNotEmpty() }
+                    .mapIndexed { i, w -> GrammarWord(w, r.wordConfs.getOrElse(i) { Double.NaN }) }
+                    .filter { WakeMatcher.normalize(it.word).isNotEmpty() }
+            }
+            if (words.isEmpty()) return null
+            val norms = words.map { WakeMatcher.normalize(it.word) }
+            val candNorm = WakeMatcher.normalize(r.text)
+            var best: PhraseMatch? = null
+            for (entry in plan.acceptEntries) {
+                val toks = entry.trim().split(Regex(WS_REGEX)).map { WakeMatcher.normalize(it) }.filter { it.isNotEmpty() }
+                if (toks.size < 2 || norms.size < toks.size) continue
+                for (start in 0..(norms.size - toks.size)) {
+                    var same = true
+                    for (j in toks.indices) {
+                        if (norms[start + j] != toks[j]) {
+                            same = false
+                            break
+                        }
+                    }
+                    if (!same) continue
+                    val confs = (start until start + toks.size).map { words[it].conf }.filter { !it.isNaN() }
+                    val avg = if (confs.isEmpty()) null else confs.sum() / confs.size * 100.0
+                    val min = if (confs.isEmpty()) null else (confs.minOrNull() ?: 0.0) * 100.0
+                    val whole = (start == 0 && toks.size == norms.size) || candNorm == WakeMatcher.normalize(entry)
+                    val m = PhraseMatch(entry, start, toks.size, avg, min, whole)
+                    if (betterPhraseMatch(m, best)) best = m
+                }
+            }
+            return best
+        }
+
+        /** 같은 결과에서 여러 구간·구문이 맞으면 확률 평균 → 최솟값 → 토큰 수 → 앞선 위치 순으로 고른다 */
+        private fun betterPhraseMatch(a: PhraseMatch, b: PhraseMatch?): Boolean {
+            if (b == null) return true
+            val ac = a.avgConfPct ?: -1.0
+            val bc = b.avgConfPct ?: -1.0
+            if (ac != bc) return ac > bc
+            val am = a.minConfPct ?: -1.0
+            val bm = b.minConfPct ?: -1.0
+            if (am != bm) return am > bm
+            if (a.tokenCount != b.tokenCount) return a.tokenCount > b.tokenCount
+            return a.tokenIndex < b.tokenIndex
+        }
+
+        /** v1.7: 발화 구간 RMS 가 배경 RMS 보다 얼마나 큰지(dB) — 20·log10(발화 / max(배경, 100)) */
+        fun relativeDb(utterRms: Double, ambientRms: Double): Double {
+            val ambient = Math.max(ambientRms, 100.0)
+            val utter = Math.max(utterRms, 1.0)
+            return 20.0 * log10(utter / ambient)
+        }
+
+        /** v1.7: 로그용 dB 표기 — 항상 "+X.XdB (배경=AAA / 발화=BBB)" 형태 */
+        fun dbDetail(deltaDb: Double, ambientRms: Double, utterRms: Double): String =
+            String.format(Locale.US, "%+.1fdB (배경=%.0f / 발화=%.0f)", deltaDb, ambientRms, utterRms)
+
+        /** v1.7: 최근 5초 프레임 RMS 배열에서 25th percentile(배경 소음 추정)을 구한다 */
+        fun ambientPercentile(samples: DoubleArray, count: Int): Double {
+            val n = count.coerceIn(0, samples.size)
+            if (n <= 0) return 0.0
+            val arr = samples.copyOfRange(0, n)
+            arr.sort()
+            val idx = (n / 4).coerceIn(0, n - 1)
+            return arr[idx]
         }
     }
 
@@ -196,6 +317,7 @@ class VoskWakeEngine(
                 // v1.4: 기준 점수를 민감도 슬라이더와 연동 (0.55→75, 0.40→84, 0.70→66)
                 val sensitivity = Settings.sensitivity(context)
                 val minScore = grammarMinScore(sensitivity)
+                val dbGateEnabled = Settings.dbGateEnabled(context) // v1.7: 배경(TV) 대비 +4dB 게이트
                 var grammarRec: Recognizer? = null
                 var planHolder: VoskGrammar.Plan? = null
                 if (Settings.grammarOnly(context)) {
@@ -218,7 +340,14 @@ class VoskWakeEngine(
                                 "호출어 전용 모드(Grammar) 시작 — " + plan.summary() +
                                     " · 기준 점수 " + minScore +
                                     " (민감도 " + String.format(Locale.US, "%.2f", sensitivity) + " 연동 · 단어별 확률 평균 0~100)" +
-                                    " · 확정 결과만 감지"
+                                    " · 확정 결과만 감지(연속 부분일치)" +
+                                    " · 최소 단어 확률 " + MIN_WORD_CONF_PCT.roundToInt() + "%" +
+                                    " · dB 게이트 " + (if (dbGateEnabled) {
+                                        "ON(+" + String.format(Locale.US, "%.1f", DB_GATE_MIN_DELTA_DB) + "dB, 배경<" +
+                                            DB_GATE_QUIET_AMBIENT_RMS.roundToInt() + " 자동통과)"
+                                    } else {
+                                        "OFF"
+                                    })
                             )
                             if (plan.acceptEntries.isEmpty()) {
                                 LogBus.add(
@@ -299,6 +428,21 @@ class VoskWakeEngine(
                 // v1.4: 현재 발화 구간 최대 피크 (확정 결과 때 소리 크기 문턱 검사에 사용)
                 var utterPeak = 0
 
+                // ── v1.7: 최근 5초 배경(TV) RMS 추적 + 발화 구간 최대 RMS ──
+                var utterRmsMax = 0.0
+                val rmsWindow = DoubleArray(AMBIENT_WINDOW_FRAMES)
+                var rmsWindowPos = 0
+                var rmsWindowCount = 0
+
+                fun pushFrameRms(r: Double) {
+                    rmsWindow[rmsWindowPos] = r
+                    rmsWindowPos = (rmsWindowPos + 1) % AMBIENT_WINDOW_FRAMES
+                    if (rmsWindowCount < AMBIENT_WINDOW_FRAMES) rmsWindowCount++
+                }
+
+                // 최근 5초 프레임 RMS 의 25th percentile — TV·공기 소음의 '바닥' 추정치
+                fun currentAmbientRms(): Double = ambientPercentile(rmsWindow, rmsWindowCount)
+
                 // ── [마이크] 볼륨 헬스 상태 ──
                 val startedAt = SystemClock.elapsedRealtime()
                 var nextMicCheckAt = startedAt + MIC_HEALTH_FIRST_DELAY_MS
@@ -328,7 +472,9 @@ class VoskWakeEngine(
 
                 // Grammar 모드 로그: [unk] 는 cleanCandidate 에서 사라지므로 도배되지 않고, 실제 후보만 남긴다
                 // v1.6: decoy 가 섞인 TV 문장이 [Vosk] 진단 로그를 도배하지 않게 확정·부분 모두 최소 600ms 간격으로만 남긴다.
-                fun logGrammar(raw: String, isFinal: Boolean, parsed: GrammarResult? = null) {
+                // v1.7: utterPeak < 1200(무음·저음량)이면 [Vosk] [전용] 헛소리 로그를 찍지 않는다.
+                fun logGrammar(raw: String, isFinal: Boolean, peak: Int, parsed: GrammarResult? = null) {
+                    if (peak < QUIET_LOG_SUPPRESS_PEAK) return
                     if (!Settings.voskLog(context)) return
                     val now = SystemClock.elapsedRealtime()
                     if (now - lastGrammarLoggedAt < HEARD_LOG_MIN_INTERVAL_MS) return
@@ -344,52 +490,40 @@ class VoskWakeEngine(
                     }
                 }
 
-                fun handleGrammarPartial(rawPartial: String, plan: VoskGrammar.Plan) {
+                fun handleGrammarPartial(rawPartial: String, plan: VoskGrammar.Plan, peak: Int) {
                     val cand = VoskGrammar.cleanCandidate(rawPartial)
                     if (cand.isEmpty() || cand == lastGrammarSeen) return
                     lastGrammarSeen = cand
-                    logGrammar(cand, false)
+                    logGrammar(cand, false, peak)
                     // Grammar 모드에서는 partial 로 감지하지 않는다 (이 모델은 다른 말도 호출어 단어로 바뀌어
                     // partial 오탐이 잦음 — 확정 결과 + 신뢰 점수로만 감지)
                 }
 
-                fun handleGrammarFinal(resultJson: String, plan: VoskGrammar.Plan, minScore: Int, peak: Int) {
+                fun handleGrammarFinal(
+                    resultJson: String,
+                    plan: VoskGrammar.Plan,
+                    minScore: Int,
+                    peak: Int,
+                    utterRms: Double,
+                    ambientRms: Double
+                ) {
                     lastGrammarSeen = ""
                     val parsed = parseGrammarResult(resultJson)
                     val cand = VoskGrammar.cleanCandidate(parsed.text)
                     if (cand.isEmpty()) return
-                    logGrammar(cand, true, parsed)
+                    logGrammar(cand, true, peak, parsed)
                     if (!running || session != mySession) return
-                    val okEntry = VoskGrammar.isAcceptable(plan, cand)
-                    val score = parsed.score
-                    val hasScore = !score.isNaN()
-                    val scoreInt = if (hasScore) score.roundToInt() else -1
-                    val detail = scoreDetail(parsed)
-                    if (okEntry && peak < GRAMMAR_MIN_PEAK) {
-                        // v1.4: 무음·초저소음에서 잡힌 것 → 거부
-                        LogBus.add(
-                            "호출어",
-                            "[전용] 후보 무시 \"" + cand + "\" — 소리 너무 작음(피크=" + peak + ") · " + detail
-                        )
-                        return
-                    }
-                    val scoreOk = !hasScore || score >= minScore
-                    if (okEntry && scoreOk) {
-                        // v1.6: 단어별 확률 평균(0~100)이 기준 이상 + 인정 구문과 정확히 일치 → 감지 (raw conf 도 로그)
-                        LogBus.add(
-                            "호출어",
-                            "[전용] 통과 \"" + cand + "\" — " + detail + " ≥ 기준 " + minScore
-                        )
-                        onText(cand, true, scoreInt)
-                    } else if (okEntry) {
-                        // 호출어 구문과 정확히 일치하지만 단어 확률이 기준 미만 (TV·먼 소리) → 무시
-                        LogBus.add(
-                            "호출어",
-                            "[전용] 후보 무시 \"" + cand + "\" — 점수 " + scoreInt + " < 기준 " + minScore + " · " + detail
-                        )
-                    } else {
-                        // v1.6: decoy 단어만 나온 TV 문장, 호출어에 decoy 가 섞인 문장("아니 뚱이 대답", "뚱이 대답 근데")은
-                        //      [호출어] 감지/무시 로그를 아예 찍지 않는다 (voskLog=true 면 [Vosk] 진단 로그로만 남는다).
+
+                    // v1.7: 배경(TV) 대비 상대 데시벨 — 항상 로그에 "+X.XdB (배경=AAA / 발화=BBB)"
+                    val deltaDb = relativeDb(utterRms, ambientRms)
+                    val dbText = dbDetail(deltaDb, ambientRms, utterRms)
+                    val quietRoom = ambientRms < DB_GATE_QUIET_AMBIENT_RMS
+
+                    // v1.7: result[] 단어 시퀀스에서 호출어 토큰이 연속으로 등장하는 구간 찾기
+                    val match = findContiguousPhrase(plan, parsed)
+                    if (match == null) {
+                        // v1.6: decoy 단어만 나온 TV 문장, 호출어가 연속으로 없는 문장은 [호출어] 감지/무시 로그를
+                        //      아예 찍지 않는다 (voskLog=true 면 [Vosk] 진단 로그로만 남는다).
                         //      1단어 호출어 단독(예: "지니")만 예전처럼 5초에 1번 이유를 알려 준다.
                         val candNorm = WakeMatcher.normalize(cand)
                         if (plan.excludedSingles.any { WakeMatcher.normalize(it) == candNorm }) {
@@ -399,12 +533,88 @@ class VoskWakeEngine(
                                 lastSingleIgnoreAt = now
                                 LogBus.add(
                                     "호출어",
-                                    "[전용] 후보 무시 \"" + cand + "\" — 1단어 단독(2단어 구문만 인정) · " + detail +
-                                        " / 기준 " + minScore
+                                    "[전용] 후보 무시 \"" + cand + "\" — 1단어 단독(2단어 구문만 인정) · " +
+                                        scoreDetail(parsed) + " · " + dbText + " / 기준 " + minScore
                                 )
                             }
                         }
+                        return
                     }
+
+                    // v1.7: 판정 점수는 연속 구간 단어들의 평균 확률(0~100), 최솟값(minWordConfPct)도 가드
+                    val avgPct: Double? = match.avgConfPct ?: parsed.avgWordConfPct
+                    val minPct: Double? = match.minConfPct ?: parsed.minWordConfPct
+                    val hasWordConf = avgPct != null && minPct != null
+                    val scoreValue: Double = when {
+                        hasWordConf -> avgPct!!
+                        !parsed.score.isNaN() -> parsed.score
+                        else -> Double.NaN
+                    }
+                    val scoreInt = if (scoreValue.isNaN()) -1 else scoreValue.roundToInt()
+                    val pctText: String = if (hasWordConf) {
+                        "확률 " + fmt(avgPct!!, 0) + "%(최소 " + fmt(minPct!!, 0) + "%)"
+                    } else if (!scoreValue.isNaN()) {
+                        "폴백 점수 " + fmt(scoreValue, 0)
+                    } else {
+                        "확률 ?"
+                    }
+                    val label: String = if (match.wholeTextMatch) {
+                        "\"" + match.phrase + "\""
+                    } else {
+                        "\"" + match.phrase + "\" (전체: \"" + cand + "\")"
+                    }
+
+                    // 1) 최소 음량 (v1.4)
+                    if (peak < GRAMMAR_MIN_PEAK) {
+                        LogBus.add(
+                            "호출어",
+                            "[전용] 후보 무시 " + label + " — 소리 너무 작음(피크=" + peak + ") · " + pctText + " · " + dbText
+                        )
+                        return
+                    }
+
+                    // 2) 확률 점수: 구간 평균 ≥ 기준(minScore) + 최소 단어 확률 ≥ 45% (v1.7)
+                    val scoreOk: Boolean = when {
+                        !scoreValue.isNaN() && hasWordConf -> avgPct!! >= minScore && minPct!! >= MIN_WORD_CONF_PCT
+                        !scoreValue.isNaN() -> scoreValue >= minScore
+                        else -> true
+                    }
+                    if (!scoreOk) {
+                        val why: String = when {
+                            hasWordConf && avgPct!! < minScore ->
+                                pctText + " < 기준 " + minScore
+                            hasWordConf ->
+                                "최소 단어 확률 " + fmt(minPct!!, 0) + "% < 45% (평균 " + fmt(avgPct!!, 0) + "% ≥ 기준 " + minScore + ")"
+                            else ->
+                                "점수 " + scoreInt + " < 기준 " + minScore
+                        }
+                        LogBus.add("호출어", "[전용] 후보 무시 " + label + " — " + why + " · " + dbText)
+                        return
+                    }
+
+                    // 3) v1.7: 배경(TV) 대비 상대 dB 게이트 — 조용한 방(배경 RMS<300)은 자동 통과
+                    if (dbGateEnabled && !quietRoom && deltaDb < DB_GATE_MIN_DELTA_DB) {
+                        LogBus.add(
+                            "호출어",
+                            "[전용] 후보 무시 " + label + " — TV 대비 음량 부족 (" +
+                                String.format(Locale.US, "%+.1f", deltaDb) + "dB < +4.0dB) · " + pctText +
+                                " ≥ 기준 " + minScore + " · " + dbText
+                        )
+                        return
+                    }
+
+                    val gateNote = when {
+                        !dbGateEnabled -> " · dB 게이트 꺼짐"
+                        quietRoom -> " · 조용한 방 자동 통과"
+                        else -> ""
+                    }
+                    val passKind = if (match.wholeTextMatch) "통과" else "부분일치 통과"
+                    LogBus.add(
+                        "호출어",
+                        "[전용] " + passKind + " " + label + " — " + pctText + " ≥ 기준 " + minScore +
+                            " · " + dbText + gateNote
+                    )
+                    onText(match.phrase, true, scoreInt)
                 }
 
                 while (running && session == mySession) {
@@ -416,22 +626,29 @@ class VoskWakeEngine(
                     }
                     if (n == 0) continue
 
-                    // 이번 프레임의 피크(절댓값 최대) 누적
+                    // 이번 프레임의 피크(절댓값 최대)와 RMS 계산 (v1.7)
                     var framePeak = 0
+                    var sumSq = 0.0
                     for (i in 0 until n) {
                         val v = frame[i].toInt()
                         val a = if (v < 0) -v else v
                         if (a > framePeak) framePeak = a
+                        sumSq += v.toDouble() * v.toDouble()
                     }
                     if (framePeak > windowPeak) windowPeak = framePeak
 
                     if (framePeak > utterPeak) utterPeak = framePeak
 
+                    // v1.7: 프레임 RMS → 최근 5초 배경 창(25th percentile)과 발화 구간 최대 RMS 추적
+                    val frameRms = sqrt(sumSq / n.coerceAtLeast(1))
+                    pushFrameRms(frameRms)
+                    if (frameRms > utterRmsMax) utterRmsMax = frameRms
+
                     val accepted = rec.acceptWaveForm(frame, n)
                     if (accepted) {
                         lastPartial = ""
                         if (usedGrammar && grammarPlan != null) {
-                            handleGrammarFinal(rec.getResult(), grammarPlan, minScore, utterPeak)
+                            handleGrammarFinal(rec.getResult(), grammarPlan, minScore, utterPeak, utterRmsMax, currentAmbientRms())
                         } else {
                             val text = JSONObject(rec.getResult()).optString("text", "")
                             if (text.isNotBlank() && running && session == mySession) {
@@ -440,11 +657,12 @@ class VoskWakeEngine(
                             }
                         }
                         utterPeak = 0 // v1.4: 다음 발화 구간은 새로 잰다
+                        utterRmsMax = 0.0 // v1.7: 다음 발화 구간 RMS 도 새로 잰다
                     } else {
                         if (usedGrammar && grammarPlan != null) {
                             val partial = JSONObject(rec.getPartialResult()).optString("partial", "")
                             if (partial.isNotBlank() && running && session == mySession) {
-                                handleGrammarPartial(partial, grammarPlan)
+                                handleGrammarPartial(partial, grammarPlan, utterPeak)
                             }
                         } else {
                             val partial = JSONObject(rec.getPartialResult()).optString("partial", "")
@@ -521,6 +739,7 @@ class VoskWakeEngine(
                                     fresh.startRecording()
                                     // 다시 열었으니 새 프레임부터 새로 잽니다
                                     utterPeak = 0
+                                    utterRmsMax = 0.0
                                     windowPeak = 0
                                     lastMicState = -1
                                     zeroSinceAt = SystemClock.elapsedRealtime()

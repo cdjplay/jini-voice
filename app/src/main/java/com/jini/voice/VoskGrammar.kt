@@ -26,8 +26,10 @@ import java.io.FileInputStream
  *
  * v1.6: TV·일상 대화 잡음을 흡수하도록 모델 사전에 실제로 있는 decoy 단어 45~55개(DECOY_WORDS)를
  *  검색 그래프(grammar)에 자동으로 추가한다(호출어 자체 토큰과 겹치는 decoy 는 자동 제외).
- *  decoy 는 검색 그래프에만 들어가고 인정 구문(acceptEntries)에는 절대 들어가지 않으며,
- *  확정 결과는 인정 구문과 정규화 후 **완전히 같을 때만** 호출어로 인정한다(isAcceptable).
+ *  decoy 는 검색 그래프에만 들어가고 인정 구문(acceptEntries)에는 절대 들어가지 않는다.
+ * v1.7: VoskWakeEngine 이 확정 결과의 result[] 단어 시퀀스에서 인정 구문 토큰이 **연속으로 등장하는
+ *  구간**(예: "아니 지니 대답 그래" 속 "지니 대답")을 찾아 앞뒤에 decoy 가 붙어도 통과시킨다.
+ *  isAcceptable 은 전체 문장 완전 일치 판정용으로 남겨 둔다.
  */
 object VoskGrammar {
 
