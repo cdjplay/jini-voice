@@ -325,6 +325,7 @@ class VoiceService : Service() {
 
     private fun startWakeOrIdle() {
         if (!running) return
+        cancelBootDelay()
         if (paused) {
             setPhase(VoicePhase.PAUSED, "일시 중지됨 — 알림의 '다시 듣기'를 누르면 재개")
             return
