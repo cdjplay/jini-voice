@@ -78,6 +78,12 @@ data class GrammarResult(
  * - v1.8 조절 가능한 dB 기준:
  *   · v1.7 하드코딩(+4.0dB)을 없애고 설정값(Settings.dbGateDeltaDb, 설정 화면 슬라이더 2.0~15.0dB · 0.5 단위,
  *     기본 +6.5dB)을 쓴다. 시작 로그와 무시 로그에 실제 설정값(+6.5dB)을 표기한다.
+ * - v1.9 실측 로그 기반 TV 오탐 2줄 차단:
+ *   · 장문 속 부분일치 차단(MAX_PARTIAL_WORDS = 5): 전체 문장(result[]) 단어 수가 5개를 넘으면
+ *     (예: TV 14단어 문장 속 "뚱이 대답") 부분일치를 즉시 거부한다. 완전 일치(단어 수 == 호출어 구문,
+ *     예: 2단어 "뚱이 대답")는 그대로 통과한다.
+ *   · 최소 발화 음량 가드(MIN_UTTERANCE_RMS = 2500): dB 게이트 ON 일 때는 조용한 방(배경<300 자동통과)
+ *     이라도 발화 RMS 가 2500 미만이면 즉시 거부한다. (TV 1,419 차단 · 진짜 호출 5,070·7,543 통과)
  */
 class VoskWakeEngine(
     private val context: Context,
@@ -122,6 +128,12 @@ class VoskWakeEngine(
         const val AMBIENT_WINDOW_FRAMES = 50
         /** utterPeak 이 이보다 작으면 [Vosk] [전용] 진단 로그를 찍지 않는다 (무음 헛소리 억제) */
         const val QUIET_LOG_SUPPRESS_PEAK = 1200
+
+        // ── v1.9: 실측 로그 기반 TV 오탐 차단 ──
+        /** v1.9: 부분일치를 인정하는 최대 전체 단어 수 — 이보다 긴 문장(예: TV 14단어 속 "뚱이 대답")은 즉시 거부 */
+        const val MAX_PARTIAL_WORDS = 5
+        /** v1.9: dB 게이트 ON 일 때 최소 발화 RMS — 조용한 방(배경<300 자동통과)이라도 이보다 작으면 거부 */
+        const val MIN_UTTERANCE_RMS = 2500
 
         private const val WS_REGEX = "\\s+"
 
@@ -254,6 +266,15 @@ class VoskWakeEngine(
         fun dbDetail(deltaDb: Double, ambientRms: Double, utterRms: Double): String =
             String.format(Locale.US, "%+.1fdB (배경=%.0f / 발화=%.0f)", deltaDb, ambientRms, utterRms)
 
+        /**
+         * v1.9: 판정 대상 전체 문장의 단어 수 — findContiguousPhrase 와 같은 단어 목록 기준.
+         * result[] 단어가 있으면 정규화 가능한 단어 수, 없으면 text 토큰 수.
+         */
+        fun totalWordCount(r: GrammarResult): Int {
+            if (r.words.isNotEmpty()) return r.words.count { WakeMatcher.normalize(it.word).isNotEmpty() }
+            return r.text.trim().split(Regex(WS_REGEX)).count { it.isNotEmpty() && WakeMatcher.normalize(it).isNotEmpty() }
+        }
+
         /** v1.7: 최근 5초 프레임 RMS 배열에서 25th percentile(배경 소음 추정)을 구한다 */
         fun ambientPercentile(samples: DoubleArray, count: Int): Double {
             val n = count.coerceIn(0, samples.size)
@@ -351,7 +372,8 @@ class VoskWakeEngine(
                                             DB_GATE_QUIET_AMBIENT_RMS.roundToInt() + " 자동통과)"
                                     } else {
                                         "OFF"
-                                    })
+                                    }) +
+                                    " · 최소 발화 " + MIN_UTTERANCE_RMS + " · 부분일치 최대 " + MAX_PARTIAL_WORDS + "단어"
                             )
                             if (plan.acceptEntries.isEmpty()) {
                                 LogBus.add(
@@ -545,6 +567,18 @@ class VoskWakeEngine(
                         return
                     }
 
+                    // v1.9: TV 장문 오탐 차단 — 전체 문장(result[])이 최대 5단어를 넘으면 '장문 속 부분일치'로 즉시 거부.
+                    //       완전 일치(단어 수 == 호출어 구문 단어 수, 예: "뚱이 대답" 2단어)는 그대로 통과한다.
+                    val totalWords = totalWordCount(parsed)
+                    if (totalWords > MAX_PARTIAL_WORDS && totalWords > match.tokenCount) {
+                        LogBus.add(
+                            "호출어",
+                            "[전용] 후보 무시 \"" + match.phrase + "\" — 장문 속 부분일치 (단어 " + totalWords +
+                                "개 > 최대 " + MAX_PARTIAL_WORDS + "개) · " + scoreDetail(parsed) + " · " + dbText
+                        )
+                        return
+                    }
+
                     // v1.7: 판정 점수는 연속 구간 단어들의 평균 확률(0~100), 최솟값(minWordConfPct)도 가드
                     val avgPct: Double? = match.avgConfPct ?: parsed.avgWordConfPct
                     val minPct: Double? = match.minConfPct ?: parsed.minWordConfPct
@@ -605,6 +639,19 @@ class VoskWakeEngine(
                                 String.format(Locale.US, "%+.1f", deltaDb) + "dB < +" +
                                 String.format(Locale.US, "%.1f", dbGateDeltaDb) + "dB) · " + pctText +
                                 " ≥ 기준 " + minScore + " · " + dbText
+                        )
+                        return
+                    }
+
+                    // 4) v1.9: 최소 발화 음량 가드 — dB 게이트 ON 일 때는 조용한 방(배경<300 자동통과)이라도
+                    //    발화 RMS 가 2500 미만이면 거부 (TV 1,419 차단 / 진짜 호출 5,070·7,543 여유 있게 통과)
+                    if (dbGateEnabled && utterRms < MIN_UTTERANCE_RMS.toDouble()) {
+                        LogBus.add(
+                            "호출어",
+                            "[전용] 후보 무시 " + label + " — 발화 음량 부족 (발화=" +
+                                String.format(Locale.US, "%.0f", utterRms) + " < 최소 " + MIN_UTTERANCE_RMS +
+                                ", 배경=" + String.format(Locale.US, "%.0f", ambientRms) + ") · " + pctText +
+                                " ≥ 기준 " + minScore
                         )
                         return
                     }
