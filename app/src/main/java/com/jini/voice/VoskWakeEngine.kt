@@ -687,7 +687,7 @@ class VoskWakeEngine(
                     LogBus.add(
                         "호출어",
                         "[전용] 중간인식 즉시 통과 \"" + match.phrase + "\" (전체: \"" + cand + "\") — 발화=" +
-                            uttText + " · " + deltaText + "dB (배경=" + bgText + ")"
+                            uttText + " · " + deltaText + "dB (배경=" + bgText + ") · 기준 발화 " + minRms
                     )
                     onText(match.phrase, true, -1)
                 }
@@ -765,13 +765,22 @@ class VoskWakeEngine(
                                 "[전용] 장문 예외 통과 \"" + match.phrase + "\" — 단어 " + totalWords +
                                     "개 · 발화=" + String.format(Locale.US, "%.0f", utterRms) +
                                     " · " + String.format(Locale.US, "%+.1f", deltaDb) + "dB (배경=" +
-                                    String.format(Locale.US, "%.0f", ambientRms) + ")"
+                                    String.format(Locale.US, "%.0f", ambientRms) + ") · 기준 발화 " + minRms
                             )
                         } else {
+                            // v2.6: 거부 사유에 현재 동적 기준값(currentMinRms)을 그대로 찍는다 (예: 발화=2665 < 3000)
+                            val longWhy = when {
+                                !dbGateEnabled -> "dB 게이트 꺼짐"
+                                utterRms < minRms.toDouble() ->
+                                    "발화=" + String.format(Locale.US, "%.0f", utterRms) + " < " + minRms
+                                else ->
+                                    "배경 대비 음량 부족 (" + String.format(Locale.US, "%+.1f", deltaDb) + "dB < +" +
+                                        String.format(Locale.US, "%.1f", LONG_PARTIAL_OVERRIDE_MIN_DELTA_DB) + "dB)"
+                            }
                             LogBus.add(
                                 "호출어",
                                 "[전용] 후보 무시 \"" + match.phrase + "\" — 장문 속 부분일치 (단어 " + totalWords +
-                                    "개 > 최대 " + MAX_PARTIAL_WORDS + "개) · " + scoreDetail(parsed) + " · " + dbText
+                                    "개 > 최대 " + MAX_PARTIAL_WORDS + "개 · " + longWhy + ") · " + scoreDetail(parsed) + " · " + dbText
                             )
                             return
                         }
