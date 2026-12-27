@@ -25,7 +25,7 @@ import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 
 /**
- * 지니 음성비서 상시 대기 서비스
+ * AI음성비서 상시 대기 서비스
  *
  * 흐름: Vosk 호출어 대기 → 감지 → TTS("네") → SpeechRecognizer(ko-KR)
  *      → 8095 POST /voice → TTS 답변 → 다시 SpeechRecognizer (연속 대화)
@@ -195,7 +195,7 @@ class VoiceService : Service() {
             acquireWakeLockIfNeeded()
             main.removeCallbacks(watchdog)
             main.postDelayed(watchdog, WATCHDOG_MS)
-            LogBus.add("서비스", "지니 음성비서 시작" + (if (talkNow) " (지금 바로 말하기)" else ""))
+            LogBus.add("서비스", "AI음성비서 시작" + (if (talkNow) " (지금 바로 말하기)" else ""))
         }
         if (talkNow) {
             cancelBootDelay()
@@ -833,12 +833,11 @@ class VoiceService : Service() {
     private fun createNotificationChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            if (nm.getNotificationChannel(CHANNEL_ID) == null) {
-                val ch = NotificationChannel(CHANNEL_ID, "지니 음성비서 상태", NotificationManager.IMPORTANCE_LOW)
-                ch.description = "호출어 대기·대화 상태 표시"
-                ch.setShowBadge(false)
-                nm.createNotificationChannel(ch)
-            }
+            // v2.0: 앱 이름을 'AI음성비서'로 바꿈 — 이미 만든 알림 채널도 이름이 갱신되도록 매번 createNotificationChannel 호출
+            val ch = NotificationChannel(CHANNEL_ID, "AI음성비서 상태", NotificationManager.IMPORTANCE_LOW)
+            ch.description = "호출어 대기·대화 상태 표시"
+            ch.setShowBadge(false)
+            nm.createNotificationChannel(ch)
         }
     }
 
@@ -858,7 +857,7 @@ class VoiceService : Service() {
         val pauseLabel = if (p == VoicePhase.PAUSED) "다시 듣기" else "일시 중지"
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_mic)
-            .setContentTitle("지니 음성비서 · " + p.badge)
+            .setContentTitle("AI음성비서 · " + p.badge)
             .setContentText(text)
             .setStyle(NotificationCompat.BigTextStyle().bigText(text))
             .setContentIntent(contentPi)

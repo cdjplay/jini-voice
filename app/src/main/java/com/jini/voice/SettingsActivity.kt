@@ -445,7 +445,7 @@ class SettingsActivity : AppCompatActivity() {
             } catch (t2: Throwable) {
                 Toast.makeText(
                     this,
-                    "설정 → 배터리 → 백그라운드 사용 제한에서 '지니 음성비서'를 예외로 추가해 주세요.",
+                    "설정 → 배터리 → 백그라운드 사용 제한에서 'AI음성비서'를 예외로 추가해 주세요.",
                     Toast.LENGTH_LONG
                 ).show()
             }

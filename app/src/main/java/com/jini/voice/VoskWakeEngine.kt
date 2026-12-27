@@ -84,6 +84,14 @@ data class GrammarResult(
  *     예: 2단어 "뚱이 대답")는 그대로 통과한다.
  *   · 최소 발화 음량 가드(MIN_UTTERANCE_RMS = 2500): dB 게이트 ON 일 때는 조용한 방(배경<300 자동통과)
  *     이라도 발화 RMS 가 2500 미만이면 즉시 거부한다. (TV 1,419 차단 · 진짜 호출 5,070·7,543 통과)
+ * - v2.0 장문 속 강한 진짜 호출 예외 통과:
+ *   · TV 가 앞에서 떠들던 직후에는 진짜 호출어도 앞쪽 TV 단어가 붙어 19~25단어 장문이 된다
+ *     (실측 15:37:13 25단어 · 발화 6,862 · +25.8dB / 15:39:05 19단어 · 발화 9,416 · +29.4dB).
+ *   · 장문 속 부분일치라도 dB 게이트 ON 이고 utterRms >= LONG_PARTIAL_OVERRIDE_MIN_RMS(4000) +
+ *     deltaDb >= LONG_PARTIAL_OVERRIDE_MIN_DELTA_DB(+15.0dB) 이면 '장문 강한 호출 예외 통과'로 허용한다.
+ *     (로그: [호출어] [전용] 장문 예외 통과 "{phrase}" — 단어 {N}개 · 발화={utt} · +{delta}dB (배경={bg}))
+ *   · 그 외(발화 < 4000 또는 +15dB 미만 또는 dB 게이트 OFF)는 기존대로 장문 속 부분일치 거부
+ *     (TV 오탐 15:25:51 14단어 · 발화 1,419 는 100% 차단 유지).
  */
 class VoskWakeEngine(
     private val context: Context,
@@ -134,6 +142,12 @@ class VoskWakeEngine(
         const val MAX_PARTIAL_WORDS = 5
         /** v1.9: dB 게이트 ON 일 때 최소 발화 RMS — 조용한 방(배경<300 자동통과)이라도 이보다 작으면 거부 */
         const val MIN_UTTERANCE_RMS = 2500
+
+        // ── v2.0: 장문 속 강한 진짜 호출 예외 통과 ──
+        /** v2.0: 장문 속 부분일치라도 이 발화 RMS 이상이면 강한 진짜 호출로 보고 예외 허용 (실측 진짜 호출 5,070~12,974 vs TV 1,419) */
+        const val LONG_PARTIAL_OVERRIDE_MIN_RMS = 4000
+        /** v2.0: 장문 예외에 필요한 배경 대비 최소 상대 음량 dB (실측 진짜 호출 +25.8~+38.9dB vs TV +21.0dB) */
+        const val LONG_PARTIAL_OVERRIDE_MIN_DELTA_DB = 15.0
 
         private const val WS_REGEX = "\\s+"
 
@@ -373,7 +387,9 @@ class VoskWakeEngine(
                                     } else {
                                         "OFF"
                                     }) +
-                                    " · 최소 발화 " + MIN_UTTERANCE_RMS + " · 부분일치 최대 " + MAX_PARTIAL_WORDS + "단어"
+                                    " · 최소 발화 " + MIN_UTTERANCE_RMS + " · 부분일치 최대 " + MAX_PARTIAL_WORDS + "단어" +
+                                    " · 장문 예외 발화≥" + LONG_PARTIAL_OVERRIDE_MIN_RMS + "·+" +
+                                    String.format(Locale.US, "%.1f", LONG_PARTIAL_OVERRIDE_MIN_DELTA_DB) + "dB"
                             )
                             if (plan.acceptEntries.isEmpty()) {
                                 LogBus.add(
@@ -569,14 +585,30 @@ class VoskWakeEngine(
 
                     // v1.9: TV 장문 오탐 차단 — 전체 문장(result[])이 최대 5단어를 넘으면 '장문 속 부분일치'로 즉시 거부.
                     //       완전 일치(단어 수 == 호출어 구문 단어 수, 예: "뚱이 대답" 2단어)는 그대로 통과한다.
+                    // v2.0: 다만 dB 게이트 ON 이고 발화가 충분히 크며(≥4000) 배경 대비 +15.0dB 이상이면
+                    //       TV 단어가 앞에 붙은 진짜 호출로 보고 '장문 예외 통과'로 허용한다.
+                    //       (실측 25단어 6,862 · +25.8dB / 19단어 9,416 · +29.4dB 통과 · TV 14단어 1,419 차단)
                     val totalWords = totalWordCount(parsed)
                     if (totalWords > MAX_PARTIAL_WORDS && totalWords > match.tokenCount) {
-                        LogBus.add(
-                            "호출어",
-                            "[전용] 후보 무시 \"" + match.phrase + "\" — 장문 속 부분일치 (단어 " + totalWords +
-                                "개 > 최대 " + MAX_PARTIAL_WORDS + "개) · " + scoreDetail(parsed) + " · " + dbText
-                        )
-                        return
+                        val strongLongCall = dbGateEnabled &&
+                            utterRms >= LONG_PARTIAL_OVERRIDE_MIN_RMS.toDouble() &&
+                            deltaDb >= LONG_PARTIAL_OVERRIDE_MIN_DELTA_DB
+                        if (strongLongCall) {
+                            LogBus.add(
+                                "호출어",
+                                "[전용] 장문 예외 통과 \"" + match.phrase + "\" — 단어 " + totalWords +
+                                    "개 · 발화=" + String.format(Locale.US, "%.0f", utterRms) +
+                                    " · " + String.format(Locale.US, "%+.1f", deltaDb) + "dB (배경=" +
+                                    String.format(Locale.US, "%.0f", ambientRms) + ")"
+                            )
+                        } else {
+                            LogBus.add(
+                                "호출어",
+                                "[전용] 후보 무시 \"" + match.phrase + "\" — 장문 속 부분일치 (단어 " + totalWords +
+                                    "개 > 최대 " + MAX_PARTIAL_WORDS + "개) · " + scoreDetail(parsed) + " · " + dbText
+                            )
+                            return
+                        }
                     }
 
                     // v1.7: 판정 점수는 연속 구간 단어들의 평균 확률(0~100), 최솟값(minWordConfPct)도 가드

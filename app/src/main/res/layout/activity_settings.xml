@@ -297,7 +297,7 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="4dp"
-            android:text="삼성 폰: 설정 → 배터리 → 백그라운드 사용 제한 → 절전 예외 앱에 '지니 음성비서' 추가"
+            android:text="삼성 폰: 설정 → 배터리 → 백그라운드 사용 제한 → 절전 예외 앱에 'AI음성비서' 추가"
             android:textColor="@color/text_muted"
             android:textSize="12sp" />
 

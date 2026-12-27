@@ -21,7 +21,7 @@
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
                 android:layout_weight="1"
-                android:text="지니 음성비서"
+                android:text="AI음성비서"
                 android:textColor="@color/text_main"
                 android:textSize="24sp"
                 android:textStyle="bold" />
