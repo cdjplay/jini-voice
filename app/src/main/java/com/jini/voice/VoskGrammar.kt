@@ -77,8 +77,9 @@ object VoskGrammar {
         for (toks in tokenized) for (t in toks) if (t.length >= 2) wanted.add(t)
         if (wanted.isEmpty()) return empty("호출어가 비어 있어요", false)
 
-        val scan = scanVocab(modelDir, wanted)
-            ?: return empty("모델 사전(graph/Gr.fst)이나 Grammar용 그래프(graph/HCLr.fst)를 읽지 못했어요", false)
+        val scanOut = scanVocab(modelDir, wanted)
+        val scan = scanOut.result
+            ?: return empty("모델 사전(graph/Gr.fst)을 읽지 못했어요 — " + (scanOut.error ?: "원인 불명"), false)
 
         val grammarEntries = LinkedHashSet<String>()
         val acceptEntries = LinkedHashSet<String>()
@@ -172,54 +173,84 @@ object VoskGrammar {
 
     private class ScanResult(val exact: Set<String>, val approx: Map<String, String>)
 
-    private fun scanVocab(modelDir: File, wanted: Set<String>): ScanResult? {
-        val hclr = listOf(File(modelDir, "graph/HCLr.fst"), File(modelDir, "HCLr.fst")).firstOrNull { it.exists() } ?: return null
-        val gr = listOf(File(modelDir, "graph/Gr.fst"), File(modelDir, "Gr.fst")).firstOrNull { it.exists() } ?: return null
-        if (!hclr.exists() || !gr.exists()) return null
+    private class ScanOutcome(val result: ScanResult?, val error: String?)
+
+    private class ScanFailure(message: String) : Exception(message)
+
+    // v1.3: OpenFST 바이너리(Gr.fst·심볼 테이블)는 모두 little-endian 이다.
+    //       DataInputStream.readInt()/readLong() 은 big-endian 이라 그대로 쓰면 magic 이 어긋나
+    //       scanVocab 이 항상 실패했었다(→ Grammar 모드가 한 번도 켜지지 않음).
+    private fun DataInputStream.readIntLE(): Int = Integer.reverseBytes(readInt())
+    private fun DataInputStream.readLongLE(): Long = java.lang.Long.reverseBytes(readLong())
+
+    private fun scanVocab(modelDir: File, wanted: Set<String>): ScanOutcome {
+        val hclr = listOf(File(modelDir, "graph/HCLr.fst"), File(modelDir, "HCLr.fst")).firstOrNull { it.exists() }
+            ?: return ScanOutcome(null, "hclr missing (" + File(modelDir, "graph/HCLr.fst").absolutePath + ")")
+        val gr = listOf(File(modelDir, "graph/Gr.fst"), File(modelDir, "Gr.fst")).firstOrNull { it.exists() }
+            ?: return ScanOutcome(null, "gr missing (" + File(modelDir, "graph/Gr.fst").absolutePath + ")")
         val exact = HashSet<String>()
         val approx = HashMap<String, String>()
         try {
             DataInputStream(BufferedInputStream(FileInputStream(gr), 64 * 1024)).use { ins ->
-                if (ins.readInt() != FST_MAGIC) return null
+                val magicRaw = ins.readInt()
+                val magicLE = Integer.reverseBytes(magicRaw)
+                if (magicLE != FST_MAGIC) {
+                    throw ScanFailure(
+                        "gr bad magic: 0x" + Integer.toHexString(magicLE) +
+                            " (expected 0x" + Integer.toHexString(FST_MAGIC) + ", be=0x" + Integer.toHexString(magicRaw) + ")"
+                    )
+                }
                 readFstString(ins) // fsttype
                 readFstString(ins) // arctype
-                ins.readInt() // version
-                val flags = ins.readInt()
-                ins.readLong() // properties
-                ins.readLong() // start
-                ins.readLong() // numstates
-                ins.readLong() // numarcs
+                ins.readIntLE() // version
+                val flags = ins.readIntLE()
+                ins.readLongLE() // properties
+                ins.readLongLE() // start
+                ins.readLongLE() // numstates
+                ins.readLongLE() // numarcs
                 if ((flags and HAS_ISYMBOLS) != 0) {
-                    if (!readSymTab(ins, null, null, null)) return null
+                    readSymTab(ins, "gr isymbols", null, null, null)
                 }
-                if ((flags and HAS_OSYMBOLS) == 0) return null
-                if (!readSymTab(ins, wanted, exact, approx)) return null
+                if ((flags and HAS_OSYMBOLS) == 0) {
+                    throw ScanFailure("gr has no output symbols (flags=0x" + Integer.toHexString(flags) + ")")
+                }
+                readSymTab(ins, "gr osymbols", wanted, exact, approx)
             }
+        } catch (f: ScanFailure) {
+            return ScanOutcome(null, f.message ?: "scan failed")
         } catch (t: Throwable) {
-            return null
+            return ScanOutcome(null, "exception: " + t.javaClass.simpleName + ": " + (t.message ?: ""))
         }
         val approxOnly = HashMap<String, String>()
         for ((tok, cand) in approx) {
             if (!exact.contains(tok)) approxOnly[tok] = cand
         }
-        return ScanResult(exact, approxOnly)
+        return ScanOutcome(ScanResult(exact, approxOnly), null)
     }
 
     private fun readSymTab(
         ins: DataInputStream,
+        stage: String,
         wanted: Set<String>?,
         exactOut: MutableSet<String>?,
         approxOut: MutableMap<String, String>?
-    ): Boolean {
-        if (ins.readInt() != SYMTAB_MAGIC) return false
+    ) {
+        val magRaw = ins.readInt()
+        val magLE = Integer.reverseBytes(magRaw)
+        if (magLE != SYMTAB_MAGIC) {
+            throw ScanFailure(
+                stage + " symtab bad magic: 0x" + Integer.toHexString(magLE) +
+                    " (expected 0x" + Integer.toHexString(SYMTAB_MAGIC) + ", be=0x" + Integer.toHexString(magRaw) + ")"
+            )
+        }
         readFstString(ins) // name
-        ins.readLong() // available key
-        val size = ins.readLong()
-        if (size < 0 || size > MAX_SYMTAB) return false
+        ins.readLongLE() // available key
+        val size = ins.readLongLE()
+        if (size < 0 || size > MAX_SYMTAB) throw ScanFailure(stage + " symtab bad size: " + size)
         var i = 0L
         while (i < size) {
             val sym = readFstString(ins)
-            ins.readLong() // key
+            ins.readLongLE() // key
             if (wanted != null && sym.length >= 2) {
                 if (wanted.contains(sym)) {
                     exactOut?.add(sym)
@@ -235,12 +266,11 @@ object VoskGrammar {
             }
             i++
         }
-        return true
     }
 
     private fun readFstString(ins: DataInputStream): String {
-        val len = ins.readInt()
-        if (len < 0 || len > 1_000_000) throw java.io.IOException("bad FST string length: " + len)
+        val len = ins.readIntLE()
+        if (len < 0 || len > 1_000_000) throw ScanFailure("bad fst string length: " + len)
         val buf = ByteArray(len)
         ins.readFully(buf)
         return String(buf, Charsets.UTF_8)
