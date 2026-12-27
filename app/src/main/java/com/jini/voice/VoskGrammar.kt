@@ -17,8 +17,11 @@ import java.io.FileInputStream
  *
  * 그래서 모델의 실제 사전(graph/Gr.fst 안의 출력 심볼 테이블)을 읽어
  *  - 문법(grammar): 사전에 있는 호출어 원문 구문 + 개별 단어(공백 변형) + "[unk]"
- *  - 인정 구문(acceptEntries): 원문 구문 + 첫 단어(핵심어: 지니·뚱이·둥이·비서 …)
- *    ("대답" 같은 뒤 단어는 검색에는 쓰되, 단독으로는 호출어로 인정하지 않는다)
+ *    (개별 단어는 TV 잡음을 다른 단어로 흡수하는 decoy 용도로만 남긴다)
+ *  - 인정 구문(acceptEntries): v1.4 부터 **2단어 이상 전체 구문만**.
+ *    (“둥이” 같은 1단어 단독 결과는 아무 말 없이도 잡히는 오탐이 잦아 깨우지 않는다.
+ *    사용자가 1단어 호출어만 넣었거나 “지니야 나와”처럼 사전에 있는 토큰이 1개뿐인 구문도
+ *    excludedSingles 로 밀어내고 로그에 “1단어 단독 제외: 지니” 로 알린다)
  * 를 만든다. 사전에 없는 단어는 비슷한 사전 단어로 대신할 수 있으면 바꾼다(지니야 → 지니).
  */
 object VoskGrammar {
@@ -41,12 +44,14 @@ object VoskGrammar {
         val droppedTokens: List<String>,  // 사전에 없어 뺀 토큰
         val approx: Map<String, String>,  // 사전에 없어 비슷한 사전 단어로 대신한 것 (지니야 → 지니)
         val vocabAvailable: Boolean,
+        val excludedSingles: List<String> = emptyList(), // v1.4: 1단어 단독이라 인정 구문에서 뺀 단어 (검색 그래프에는 decoy 로 남음)
         val reason: String? = null
     ) {
         fun summary(): String {
             val sb = StringBuilder()
             sb.append("검색 구문 ").append(grammar.size).append("개(인정 ").append(acceptEntries.size).append("개)")
             if (droppedTokens.isNotEmpty()) sb.append(" · 사전에 없어 제외: ").append(droppedTokens.joinToString(", "))
+            if (excludedSingles.isNotEmpty()) sb.append(" · 1단어 단독 제외: ").append(excludedSingles.joinToString(", "))
             if (approx.isNotEmpty()) sb.append(" · 대체: ").append(approx.entries.joinToString(", ") { it.key + "→" + it.value })
             return sb.toString()
         }
@@ -69,7 +74,7 @@ object VoskGrammar {
 
     fun build(modelDir: File, wakeWords: List<String>): Plan {
         val empty = { reason: String, vocabOk: Boolean ->
-            Plan(emptyList(), "[]", emptyList(), emptySet(), emptySet(), emptyList(), emptyMap(), vocabOk, reason)
+            Plan(emptyList(), "[]", emptyList(), emptySet(), emptySet(), emptyList(), emptyMap(), vocabOk, emptyList(), reason)
         }
         val phrases = wakeWords.map { it.trim().replace(WS, " ") }.filter { it.isNotEmpty() }.distinct()
         val tokenized = phrases.map { it.split(" ") }
@@ -84,6 +89,7 @@ object VoskGrammar {
         val grammarEntries = LinkedHashSet<String>()
         val acceptEntries = LinkedHashSet<String>()
         val headTokens = LinkedHashSet<String>()
+        val excludedSingles = ArrayList<String>() // v1.4: 1단어 단독 제외 목록
         val dropped = ArrayList<String>()
         val approx = LinkedHashMap<String, String>()
         for (t in wanted) {
@@ -97,7 +103,9 @@ object VoskGrammar {
 
         for (toks in tokenized) {
             val resolved = toks.map { resolve(it) }
-            if (toks.size > 1 && resolved.all { it != null }) {
+            val resolvedCount = resolved.count { it != null }
+            if (toks.size > 1 && resolvedCount == toks.size) {
+                // v1.4: 2단어 이상 전체 구문만 인정(깨우는 구문)
                 val phrase = resolved.joinToString(" ")
                 grammarEntries.add(phrase)
                 acceptEntries.add(phrase)
@@ -109,17 +117,20 @@ object VoskGrammar {
                     if (!dropped.contains(t)) dropped.add(t)
                     continue
                 }
+                // v1.4: 개별 단어는 검색 그래프에만 남긴다(잡음 흡수용 decoy). acceptEntries 에는 넣지 않는다.
                 grammarEntries.add(w)
-                if (idx == 0) {
-                    headTokens.add(w)
-                    acceptEntries.add(w)
-                }
+                if (idx == 0) headTokens.add(w)
+            }
+            // v1.4: 1단어 호출어만 입력했거나 사전에 있는 토큰이 1개뿐인 구문은 오탐 방지를 위해 인정 구문에서 뺀다
+            if (resolvedCount == 1) {
+                val only = resolved.filterNotNull().first()
+                if (only.length >= 2 && !excludedSingles.contains(only)) excludedSingles.add(only)
             }
         }
         if (grammarEntries.isEmpty()) {
             return Plan(
                 emptyList(), "[]", emptyList(), emptySet(), emptySet(),
-                dropped, approx, true,
+                dropped, approx, true, excludedSingles,
                 "호출어가 모델 사전에 없어요" + (if (dropped.isNotEmpty()) " (" + dropped.joinToString(", ") + ")" else "")
             )
         }
@@ -134,6 +145,7 @@ object VoskGrammar {
             droppedTokens = dropped,
             approx = approx,
             vocabAvailable = true,
+            excludedSingles = excludedSingles,
             reason = null
         )
     }
@@ -145,10 +157,11 @@ object VoskGrammar {
     }
 
     /**
-     * 확정 결과가 호출어인지 판정.
-     * - 인정 구문과 정확히 같으면 OK
-     * - 인정 구문 뒤에 다른 단어 1개까지 붙은 경우 허용 (예: "지니야 나와" → "지니 대답")
-     *   단, 뒤에 붙은 말이 다른 호출어 핵심어면 거부 (예: "지니 둥이" → 거부)
+     * 확정 결과가 호출어인지 판정 (v1.4: 2단어 이상 전체 구문만 인정).
+     * - 인정 구문(2단어 이상)과 정확히 같으면 OK
+     * - 인정 구문 뒤에 다른 단어 1개까지 붙은 경우 허용 (예: "뚱이 대답" + 한 단어)
+     *   단, 뒤에 붙은 말이 다른 호출어 핵심어면 거부 (예: "뚱이 대답 둥이" → 거부)
+     * - "둥이" 같은 1단어 단독은 절대 인정하지 않는다.
      */
     fun isAcceptable(plan: Plan, candidate: String): Boolean {
         val candNorm = WakeMatcher.normalize(candidate)

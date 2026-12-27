@@ -75,7 +75,7 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="8dp"
-            android:text="호출어 목록 — 쉼표(,)로 구분해 여러 개·비슷한 발음을 넣을 수 있어요"
+            android:text="호출어 목록 — 쉼표(,)로 구분해 여러 개·비슷한 발음을 넣을 수 있어요. v1.4 부터는 '뚱이 대답'·'둥이 대답'·'비서 대답'처럼 사전에 있는 2단어 호출어만 깨워요(1단어 단독은 오탐 방지로 제외)"
             android:textColor="@color/text_muted"
             android:textSize="13sp" />
 

@@ -122,7 +122,7 @@ class VoiceService : Service() {
         config = Settings.get(this)
         wakeEngine = VoskWakeEngine(
             applicationContext,
-            { text, isFinal -> main.post { handleWakeText(text, isFinal) } },
+            { text, isFinal, score -> main.post { handleWakeText(text, isFinal, score) } },
             { message -> main.post { handleWakeError(message) } }
         )
         LogBus.add("서비스", "서비스 준비 완료")
@@ -333,21 +333,32 @@ class VoiceService : Service() {
         }
     }
 
-    private fun handleWakeText(text: String, isFinal: Boolean) {
+    private fun handleWakeText(text: String, isFinal: Boolean, score: Int) {
         if (!running || paused || conversation || phase != VoicePhase.WAKEWORD) return
         val cfg = config
         val now = SystemClock.elapsedRealtime()
         if (now - lastWakeAt < (cfg.cooldownSec * 1000f).toLong()) return
         // v1.2 전용(Grammar) 모드: 엔진이 호출어 구문·신뢰 점수로 이미 검증한 후보만 올려보낸다
         // (같은 텍스트를 WakeMatcher 로 한 번 더 대면 "지니 대답" 같은 문법 결과가 걸러지므로 건너뛴다)
-        val matched: String? = if (wakeEngine?.isGrammarActive() == true) {
+        val grammarActive = wakeEngine?.isGrammarActive() == true
+        val matched: String? = if (grammarActive) {
             if (WakeMatcher.normalize(text).length >= 2) "전용 Grammar" else null
         } else {
             WakeMatcher.match(text, cfg.wakeWords, cfg.sensitivity)
         }
         if (matched == null) return
         lastWakeAt = now
-        LogBus.add("호출어", "감지! \"" + text + "\" → [" + matched + "]")
+        if (grammarActive) {
+            // v1.4: 감지 성공 로그에 점수·기준 점수 표시 (기준은 민감도 연동)
+            val base = VoskWakeEngine.grammarMinScore(cfg.sensitivity)
+            LogBus.add(
+                "호출어",
+                "감지! \"" + text + "\" (점수 " + (if (score < 0) "?" else score.toString()) +
+                    " / 기준 " + base + ") → [" + matched + "]"
+            )
+        } else {
+            LogBus.add("호출어", "감지! \"" + text + "\" → [" + matched + "]")
+        }
         beginConversation()
     }
 

@@ -11,6 +11,7 @@ import org.vosk.LogLevel
 import org.vosk.Model
 import org.vosk.Recognizer
 import java.util.Locale
+import kotlin.math.roundToInt
 
 /**
  * Vosk 오프라인 한국어 인식으로 호출어를 기다리는 엔진.
@@ -28,7 +29,7 @@ import java.util.Locale
  */
 class VoskWakeEngine(
     private val context: Context,
-    private val onText: (text: String, isFinal: Boolean) -> Unit,
+    private val onText: (text: String, isFinal: Boolean, score: Int) -> Unit,
     private val onError: (message: String) -> Unit
 ) {
     companion object {
@@ -38,8 +39,19 @@ class VoskWakeEngine(
         private const val MIC_HEALTH_FIRST_DELAY_MS = 2000L // 녹음 시작 후 첫 점검
         private const val MIC_HEALTH_INTERVAL_MS = 15000L // 이후 점검 간격
 
-        /** Grammar 모드 확정 결과 최소 신뢰 점수 (Vosk alternatives[0].confidence) */
-        const val GRAMMAR_MIN_SCORE = 55.0
+        /**
+         * v1.4: 민감도(0.55 기본) → 기준 점수 연동. Vosk alternatives[0].confidence(0~100) 와 비교한다.
+         * 기준 = 75 + ((0.55 - 민감도) * 60) → 0.55→75, 0.40→84, 0.70→66
+         * (민감도를 올리면 기준이 낮아져 잘 잡고, 내리면 기준이 높아져 TV 잡음을 철저히 막는다)
+         */
+        fun grammarMinScore(sensitivity: Float): Int =
+            (75f + ((0.55f - sensitivity.coerceIn(0.1f, 0.9f)) * 60f)).roundToInt().coerceIn(45, 95)
+
+        /** v1.4: 발화 구간 최대 피크(음량) 최소 기준 — 이보다 작으면 무음/초저소음으로 거부 */
+        const val GRAMMAR_MIN_PEAK = 800
+
+        private fun scoreText(score: Double): String =
+            if (score.isNaN()) "?" else String.format(Locale.US, "%.0f", score)
     }
 
     private var model: Model? = null
@@ -93,6 +105,9 @@ class VoskWakeEngine(
                 val m = ensureModel()
 
                 // ── v1.2: 호출어 전용 모드(Grammar) 인식기 준비 (실패 시 안전 폴백) ──
+                // v1.4: 기준 점수를 민감도 슬라이더와 연동 (0.55→75, 0.40→84, 0.70→66)
+                val sensitivity = Settings.sensitivity(context)
+                val minScore = grammarMinScore(sensitivity)
                 var grammarRec: Recognizer? = null
                 var planHolder: VoskGrammar.Plan? = null
                 if (Settings.grammarOnly(context)) {
@@ -110,9 +125,17 @@ class VoskWakeEngine(
                             LogBus.add(
                                 "호출어",
                                 "호출어 전용 모드(Grammar) 시작 — " + plan.summary() +
-                                    " · 기준 점수 " + String.format(Locale.US, "%.0f", GRAMMAR_MIN_SCORE) +
+                                    " · 기준 점수 " + minScore +
+                                    " (민감도 " + String.format(Locale.US, "%.2f", sensitivity) + " 연동)" +
                                     " · 확정 결과만 감지"
                             )
+                            if (plan.acceptEntries.isEmpty()) {
+                                LogBus.add(
+                                    "호출어",
+                                    "2단어 호출어 없음 — 설정에서 '뚱이 대답'·'둥이 대답'·'비서 대답'처럼 " +
+                                        "4음절 이상 2단어 호출어를 넣어 주세요 (1단어 단독은 오탐 방지를 위해 깨우지 않아요)"
+                                )
+                            }
                         } catch (t: Throwable) {
                             LogBus.add("호출어", "Grammar 모드 실패 → 일반 모드로 전환: " + (t.message ?: t.javaClass.simpleName))
                             grammarRec = null
@@ -168,6 +191,11 @@ class VoskWakeEngine(
                 var lastGrammarLogged = ""
                 var lastGrammarLoggedAt = 0L
                 var lastGrammarSeen = ""
+                // v1.4: 1단어 단독 후보 무시 로그 도배 방지 (같은 문구 5초에 1번)
+                var lastSingleIgnoreText = ""
+                var lastSingleIgnoreAt = 0L
+                // v1.4: 현재 발화 구간 최대 피크 (확정 결과 때 소리 크기 문턱 검사에 사용)
+                var utterPeak = 0
 
                 // ── [마이크] 볼륨 헬스 상태 ──
                 val startedAt = SystemClock.elapsedRealtime()
@@ -217,7 +245,7 @@ class VoskWakeEngine(
                     // partial 오탐이 잦음 — 확정 결과 + 신뢰 점수로만 감지)
                 }
 
-                fun handleGrammarFinal(resultJson: String, plan: VoskGrammar.Plan) {
+                fun handleGrammarFinal(resultJson: String, plan: VoskGrammar.Plan, minScore: Int, peak: Int) {
                     lastGrammarSeen = ""
                     val obj = JSONObject(resultJson)
                     var text = ""
@@ -236,16 +264,37 @@ class VoskWakeEngine(
                     logGrammar(cand, true)
                     if (!running || session != mySession) return
                     val okEntry = VoskGrammar.isAcceptable(plan, cand)
-                    val scoreOk = score.isNaN() || score >= GRAMMAR_MIN_SCORE
+                    val st = scoreText(score)
+                    if (okEntry && peak < GRAMMAR_MIN_PEAK) {
+                        // v1.4: 무음·초저소음에서 잡힌 것 → 거부
+                        LogBus.add(
+                            "호출어",
+                            "[전용] 후보 무시 \"" + cand + "\" — 소리 너무 작음(피크=" + peak + ")"
+                        )
+                        return
+                    }
+                    val scoreOk = score.isNaN() || score >= minScore
                     if (okEntry && scoreOk) {
-                        onText(cand, true)
+                        onText(cand, true, if (score.isNaN()) -1 else score.roundToInt())
                     } else if (okEntry) {
                         // 호출어 모양이지만 신뢰 점수가 낮음 (TV·먼 소리) → 무시
                         LogBus.add(
                             "호출어",
-                            "[전용] 후보 무시 \"" + cand + "\" — 점수 " + String.format(Locale.US, "%.1f", score) +
-                                " < 기준 " + String.format(Locale.US, "%.0f", GRAMMAR_MIN_SCORE)
+                            "[전용] 후보 무시 \"" + cand + "\" — 점수 " + st +
+                                " < 기준 " + minScore
                         )
+                    } else if (plan.excludedSingles.any { WakeMatcher.normalize(it) == WakeMatcher.normalize(cand) }) {
+                        // v1.4: 1단어 단독은 깨우지 않는다 — 왜 무시됐는지 가끔만 남긴다
+                        val now = SystemClock.elapsedRealtime()
+                        if (cand != lastSingleIgnoreText || now - lastSingleIgnoreAt >= 5000L) {
+                            lastSingleIgnoreText = cand
+                            lastSingleIgnoreAt = now
+                            LogBus.add(
+                                "호출어",
+                                "[전용] 후보 무시 \"" + cand + "\" — 1단어 단독(2단어 구문만 인정) · 점수 " + st +
+                                    " / 기준 " + minScore
+                            )
+                        }
                     }
                 }
 
@@ -267,18 +316,21 @@ class VoskWakeEngine(
                     }
                     if (framePeak > windowPeak) windowPeak = framePeak
 
+                    if (framePeak > utterPeak) utterPeak = framePeak
+
                     val accepted = rec.acceptWaveForm(frame, n)
                     if (accepted) {
                         lastPartial = ""
                         if (usedGrammar && grammarPlan != null) {
-                            handleGrammarFinal(rec.getResult(), grammarPlan)
+                            handleGrammarFinal(rec.getResult(), grammarPlan, minScore, utterPeak)
                         } else {
                             val text = JSONObject(rec.getResult()).optString("text", "")
                             if (text.isNotBlank() && running && session == mySession) {
                                 logHeard(text, true)
-                                onText(text, true)
+                                onText(text, true, -1)
                             }
                         }
+                        utterPeak = 0 // v1.4: 다음 발화 구간은 새로 잰다
                     } else {
                         if (usedGrammar && grammarPlan != null) {
                             val partial = JSONObject(rec.getPartialResult()).optString("partial", "")
@@ -292,7 +344,7 @@ class VoskWakeEngine(
                                 logHeard(partial, false)
                                 if (partial != lastPartial) {
                                     lastPartial = partial
-                                    onText(partial, false)
+                                    onText(partial, false, -1)
                                 }
                             }
                         }
