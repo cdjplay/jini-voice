@@ -72,9 +72,12 @@ data class GrammarResult(
  *     구간(예: "아니 지니 대답 그래" 속 "지니 대답")을 찾아, 그 구간의 평균 확률 ≥ 기준(minScore) +
  *     최소 단어 확률 ≥ 45% 이면 통과시킨다.
  *   · 최근 5초 프레임 RMS 의 25th percentile 을 배경(TV) 추정치로 두고, 발화 구간 최대 RMS 와의
- *     상대 데시벨 deltaDb = 20·log10(발화 / max(배경, 100)) 이 +4dB 이상이어야 통과한다
+ *     상대 데시벨 deltaDb = 20·log10(발화 / max(배경, 100)) 이 기준(설정값 이상)이어야 통과한다
  *     (배경 RMS < 300 인 조용한 방은 자동 통과). 로그에는 항상 "+X.XdB (배경=AAA / 발화=BBB)"를 붙인다.
  *   · utterPeak < 1200 인 무음·저음량 구간에서는 [Vosk] [전용] 진단 로그를 찍지 않는다.
+ * - v1.8 조절 가능한 dB 기준:
+ *   · v1.7 하드코딩(+4.0dB)을 없애고 설정값(Settings.dbGateDeltaDb, 설정 화면 슬라이더 2.0~15.0dB · 0.5 단위,
+ *     기본 +6.5dB)을 쓴다. 시작 로그와 무시 로그에 실제 설정값(+6.5dB)을 표기한다.
  */
 class VoskWakeEngine(
     private val context: Context,
@@ -110,8 +113,7 @@ class VoskWakeEngine(
         const val GRAMMAR_MIN_PEAK = 800
 
         // ── v1.7: TV 대비 상대 음량(dB) 게이트 + 연속 부분 구문 매칭 ──
-        /** +4dB ≈ 음량 1.6배 상승 — 배경(TV)보다 이만큼 커야 호출어로 인정 */
-        const val DB_GATE_MIN_DELTA_DB = 4.0
+        // v1.8: 기준 dB 는 더 이상 하드코딩하지 않는다 — 설정값(Settings.dbGateDeltaDb, 기본 +6.5dB · 2.0~15.0dB) 사용
         /** 배경 RMS 가 이보다 작으면 TV 없는 조용한 방으로 보고 dB 게이트 자동 통과 */
         const val DB_GATE_QUIET_AMBIENT_RMS = 300.0
         /** 구간 단어 최소 확률 가드(%) — 평균이 기준 이상이어도 한 단어가 이보다 낮으면 거부 */
@@ -315,9 +317,11 @@ class VoskWakeEngine(
 
                 // ── v1.2: 호출어 전용 모드(Grammar) 인식기 준비 (실패 시 안전 폴백) ──
                 // v1.4: 기준 점수를 민감도 슬라이더와 연동 (0.55→75, 0.40→84, 0.70→66)
-                val sensitivity = Settings.sensitivity(context)
+                val config = Settings.get(context)
+                val sensitivity = config.sensitivity
                 val minScore = grammarMinScore(sensitivity)
-                val dbGateEnabled = Settings.dbGateEnabled(context) // v1.7: 배경(TV) 대비 +4dB 게이트
+                val dbGateEnabled = config.dbGateEnabled // v1.7: 배경(TV) 대비 dB 게이트
+                val dbGateDeltaDb = config.dbGateDeltaDb // v1.8: 설정 슬라이더 기준 dB (기본 +6.5dB, 2.0~15.0dB)
                 var grammarRec: Recognizer? = null
                 var planHolder: VoskGrammar.Plan? = null
                 if (Settings.grammarOnly(context)) {
@@ -343,7 +347,7 @@ class VoskWakeEngine(
                                     " · 확정 결과만 감지(연속 부분일치)" +
                                     " · 최소 단어 확률 " + MIN_WORD_CONF_PCT.roundToInt() + "%" +
                                     " · dB 게이트 " + (if (dbGateEnabled) {
-                                        "ON(+" + String.format(Locale.US, "%.1f", DB_GATE_MIN_DELTA_DB) + "dB, 배경<" +
+                                        "ON(+" + String.format(Locale.US, "%.1f", dbGateDeltaDb) + "dB, 배경<" +
                                             DB_GATE_QUIET_AMBIENT_RMS.roundToInt() + " 자동통과)"
                                     } else {
                                         "OFF"
@@ -593,11 +597,13 @@ class VoskWakeEngine(
                     }
 
                     // 3) v1.7: 배경(TV) 대비 상대 dB 게이트 — 조용한 방(배경 RMS<300)은 자동 통과
-                    if (dbGateEnabled && !quietRoom && deltaDb < DB_GATE_MIN_DELTA_DB) {
+                    //    v1.8: 기준은 설정값 dbGateDeltaDb (기본 +6.5dB, 슬라이더 2.0~15.0dB)
+                    if (dbGateEnabled && !quietRoom && deltaDb < dbGateDeltaDb) {
                         LogBus.add(
                             "호출어",
                             "[전용] 후보 무시 " + label + " — TV 대비 음량 부족 (" +
-                                String.format(Locale.US, "%+.1f", deltaDb) + "dB < +4.0dB) · " + pctText +
+                                String.format(Locale.US, "%+.1f", deltaDb) + "dB < +" +
+                                String.format(Locale.US, "%.1f", dbGateDeltaDb) + "dB) · " + pctText +
                                 " ≥ 기준 " + minScore + " · " + dbText
                         )
                         return

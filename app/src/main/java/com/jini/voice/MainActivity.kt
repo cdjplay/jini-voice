@@ -1,11 +1,15 @@
 package com.jini.voice
 
 import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.os.Build
 import android.os.Bundle
+import android.view.MotionEvent
 import android.view.View
 import android.widget.Button
 import android.widget.ScrollView
@@ -22,6 +26,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnStartStop: Button
     private lateinit var btnTalkNow: Button
     private lateinit var btnSettings: Button
+    private lateinit var btnCopyLog: Button
     private lateinit var btnClearLog: Button
     private lateinit var configSummary: TextView
     private lateinit var logView: TextView
@@ -54,6 +59,7 @@ class MainActivity : AppCompatActivity() {
         btnStartStop = findViewById(R.id.btnStartStop)
         btnTalkNow = findViewById(R.id.btnTalkNow)
         btnSettings = findViewById(R.id.btnSettings)
+        btnCopyLog = findViewById(R.id.btnCopyLog)
         btnClearLog = findViewById(R.id.btnClearLog)
         configSummary = findViewById(R.id.configSummary)
         logView = findViewById(R.id.logView)
@@ -69,6 +75,19 @@ class MainActivity : AppCompatActivity() {
         btnTalkNow.setOnClickListener { requestMicThen("talk") }
         btnSettings.setOnClickListener { startActivity(Intent(this, SettingsActivity::class.java)) }
         btnClearLog.setOnClickListener { LogBus.clear() }
+        btnCopyLog.setOnClickListener { copyLogToClipboard() }
+
+        // v1.8: 로그 ScrollView 위에서 손가락을 움직이는 동안 바깥 ScrollView 가 터치를 가로채지 않게 해
+        //       중첩 스크롤 충돌(로그가 안 내려가던 문제)을 막는다.
+        logScroll.setOnTouchListener { v, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE ->
+                    v.parent?.requestDisallowInterceptTouchEvent(true)
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL ->
+                    v.parent?.requestDisallowInterceptTouchEvent(false)
+            }
+            false
+        }
 
         renderState()
         renderLog()
@@ -168,9 +187,43 @@ class MainActivity : AppCompatActivity() {
             "\n모델: " + model
     }
 
+    /** v1.8: 최근 로그 전체(최대 500줄)를 클립보드로 복사 + 줄 수 토스트 */
+    private fun copyLogToClipboard() {
+        val text = LogBus.getAllText()
+        if (text.isEmpty()) {
+            Toast.makeText(this, "복사할 로그가 없어요.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        try {
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            cm.setPrimaryClip(ClipData.newPlainText("지니 로그", text))
+            val count = LogBus.snapshot().size
+            Toast.makeText(this, "로그를 복사했어요. (" + count + "줄)", Toast.LENGTH_SHORT).show()
+        } catch (t: Throwable) {
+            Toast.makeText(this, "로그를 복사하지 못했어요: " + (t.message ?: t.javaClass.simpleName), Toast.LENGTH_LONG).show()
+        }
+    }
+
+    /** v1.8: 로그 스크롤이 바닥 근처(24dp 이내)인지 — 위로 올려 읽는 중이면 새 로그가 와도 그 자리를 유지한다 */
+    private fun isLogNearBottom(): Boolean {
+        val child = logScroll.getChildAt(0) ?: return true
+        val maxScroll = (child.measuredHeight + logScroll.paddingTop + logScroll.paddingBottom - logScroll.height).coerceAtLeast(0)
+        val slack = (LOG_FOLLOW_SLACK_DP * resources.displayMetrics.density).toInt()
+        return maxScroll - logScroll.scrollY <= slack
+    }
+
     private fun renderLog() {
         val lines = LogBus.snapshot()
+        // v1.8: 텍스트를 바꾸기 전(이전 레이아웃 기준)에 바닥 근처였는지 판단한다
+        val followBottom = isLogNearBottom()
         logView.text = if (lines.isEmpty()) "로그가 아직 없어요." else lines.joinToString("\n")
-        logScroll.post { logScroll.fullScroll(View.FOCUS_DOWN) }
+        if (followBottom) {
+            logScroll.post { logScroll.fullScroll(View.FOCUS_DOWN) }
+        }
+    }
+
+    companion object {
+        /** 이 거리(dp) 안에 있으면 '바닥 근처'로 보고 새 로그를 따라 내려간다 */
+        private const val LOG_FOLLOW_SLACK_DP = 24
     }
 }

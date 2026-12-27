@@ -19,7 +19,8 @@ data class AppConfig(
     val micSource: String,
     val voskLog: Boolean,
     val grammarOnly: Boolean,
-    val dbGateEnabled: Boolean
+    val dbGateEnabled: Boolean,
+    val dbGateDeltaDb: Float
 )
 
 /** SharedPreferences 저장소 — 비밀값(토큰)은 이 폰 앱 내부에만 저장된다. */
@@ -33,6 +34,12 @@ object Settings {
     const val DEFAULT_SENSITIVITY = 0.75f
     const val DEFAULT_COOLDOWN = 2.5f
     const val DEFAULT_TTS_RATE = 1.0f
+
+    // v1.8: 배경(TV) 대비 데시벨(dB) 게이트 기준 — v1.7 하드코딩 +4.0dB 대체. 기본 +6.5dB, 2.0~15.0dB (0.5dB 단위)
+    const val DEFAULT_DB_GATE_MIN_DELTA_DB = 6.5f
+    const val MIN_DB_GATE_DELTA_DB = 2.0f
+    const val MAX_DB_GATE_DELTA_DB = 15.0f
+    const val DB_GATE_DELTA_STEP = 0.5f
 
     // 마이크 입력 소스 — 기본은 일반 마이크(MIC), 설정에서 음성 인식용(VOICE_RECOGNITION)으로 변경 가능
     const val MIC_SOURCE_MIC = "mic"
@@ -145,11 +152,24 @@ object Settings {
         sp(context).edit().putBoolean("grammar_only", value).apply()
     }
 
-    /** 배경(TV) 대비 상대 데시벨(+4dB) 게이트 (v1.7 · 기본 ON) */
+    /** 배경(TV) 대비 상대 데시벨 게이트 (v1.7 · 기본 ON) — 기준 dB 는 v1.8 dbGateDeltaDb() */
     fun dbGateEnabled(context: Context): Boolean = sp(context).getBoolean("db_gate_enabled", true)
 
     fun setDbGateEnabled(context: Context, value: Boolean) {
         sp(context).edit().putBoolean("db_gate_enabled", value).apply()
+    }
+
+    /** v1.8: TV 대비 데시벨 게이트 기준(dB) — 2.0~15.0 범위, 0.5dB 단위로 맞춤 (기본 +6.5dB) */
+    fun dbGateDeltaDb(context: Context): Float =
+        normalizeDbGateDeltaDb(sp(context).getFloat("db_gate_delta_db", DEFAULT_DB_GATE_MIN_DELTA_DB))
+
+    fun setDbGateDeltaDb(context: Context, value: Float) {
+        sp(context).edit().putFloat("db_gate_delta_db", normalizeDbGateDeltaDb(value)).apply()
+    }
+
+    private fun normalizeDbGateDeltaDb(value: Float): Float {
+        val clamped = value.coerceIn(MIN_DB_GATE_DELTA_DB, MAX_DB_GATE_DELTA_DB)
+        return Math.round(clamped / DB_GATE_DELTA_STEP) * DB_GATE_DELTA_STEP
     }
 
     /** 8095 대화 문맥 유지용 세션 ID (설치 후 한 번 만들어 계속 사용) */
@@ -176,6 +196,7 @@ object Settings {
         micSource = micSource(context),
         voskLog = voskLog(context),
         grammarOnly = grammarOnly(context),
-        dbGateEnabled = dbGateEnabled(context)
+        dbGateEnabled = dbGateEnabled(context),
+        dbGateDeltaDb = dbGateDeltaDb(context)
     )
 }

@@ -52,6 +52,8 @@ class SettingsActivity : AppCompatActivity() {
     private lateinit var rbMicVoice: RadioButton
     private lateinit var cbVoskLog: CheckBox
     private lateinit var cbDbGate: CheckBox
+    private lateinit var tvDbGateDelta: TextView
+    private lateinit var sbDbGateDelta: SeekBar
     private lateinit var btnDone: Button
 
     private var loading = true
@@ -95,6 +97,8 @@ class SettingsActivity : AppCompatActivity() {
         rbMicVoice = findViewById(R.id.rbMicVoice)
         cbVoskLog = findViewById(R.id.cbVoskLog)
         cbDbGate = findViewById(R.id.cbDbGate)
+        tvDbGateDelta = findViewById(R.id.tvDbGateDelta)
+        sbDbGateDelta = findViewById(R.id.sbDbGateDelta)
         btnDone = findViewById(R.id.btnDone)
 
         loadValues()
@@ -125,6 +129,9 @@ class SettingsActivity : AppCompatActivity() {
         if (micSource == Settings.MIC_SOURCE_VOICE) rbMicVoice.isChecked = true else rbMicNormal.isChecked = true
         cbVoskLog.isChecked = Settings.voskLog(this)
         cbDbGate.isChecked = Settings.dbGateEnabled(this)
+        // v1.8: TV 대비 데시벨 기준 슬라이더 — 2.0dB ~ 15.0dB, 0.5dB 단위 (max=26, value = 2.0f + progress * 0.5f)
+        sbDbGateDelta.max = 26
+        sbDbGateDelta.progress = Math.round((Settings.dbGateDeltaDb(this) - 2.0f) / 0.5f).coerceIn(0, 26)
         updateSliderLabels()
     }
 
@@ -226,6 +233,20 @@ class SettingsActivity : AppCompatActivity() {
             }
         }
 
+        // v1.8: TV 대비 데시벨 기준 슬라이더 (2.0~15.0dB, 0.5 단위)
+        sbDbGateDelta.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                updateSliderLabels()
+                if (!loading && fromUser) {
+                    Settings.setDbGateDeltaDb(this@SettingsActivity, 2.0f + progress * 0.5f)
+                    configDirty = true // 닫을 때 VoiceService.reload → 호출어 엔진이 새 dB 기준으로 다시 시작
+                }
+            }
+
+            override fun onStartTrackingTouch(seekBar: SeekBar?) {}
+            override fun onStopTrackingTouch(seekBar: SeekBar?) {}
+        })
+
         btnTtsSettings.setOnClickListener { openTtsSettings() }
         btnBattery.setOnClickListener { openBatteryOptimization() }
         btnPreviewEnd.setOnClickListener { previewEndSound() }
@@ -238,6 +259,8 @@ class SettingsActivity : AppCompatActivity() {
         tvSensitivity.text = "민감도: " + String.format(Locale.US, "%.2f", 0.1f + sbSensitivity.progress * 0.01f)
         tvCooldown.text = "쿨다운: " + String.format(Locale.US, "%.1f", 1.0f + sbCooldown.progress * 0.5f) + "초"
         tvTtsRate.text = "TTS 속도: " + String.format(Locale.US, "%.1f", 0.5f + sbTtsRate.progress * 0.1f) + "배"
+        // v1.8: 실시간 라벨 — TV 대비 데시벨 기준: +6.5dB
+        tvDbGateDelta.text = "TV 대비 데시벨 기준: +" + String.format(Locale.US, "%.1f", 2.0f + sbDbGateDelta.progress * 0.5f) + "dB"
     }
 
     override fun onResume() {

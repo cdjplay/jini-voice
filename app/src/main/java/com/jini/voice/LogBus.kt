@@ -11,11 +11,11 @@ import java.util.Date
 import java.util.Locale
 import java.util.concurrent.CopyOnWriteArraySet
 
-/** 최근 대화·시스템 로그 (메모리 200줄 + 파일 백업) */
+/** 최근 대화·시스템 로그 (메모리 500줄 + 파일 백업 · v1.8: 200→500줄) */
 object LogBus {
     private const val TAG = "JiniVoice"
-    private const val MAX_LINES = 200
-    private const val MAX_FILE_BYTES = 64 * 1024
+    private const val MAX_LINES = 500
+    private const val MAX_FILE_BYTES = 256 * 1024 // v1.8: 500줄(≈180KB)이 통째로 들어가도록 64KB → 256KB
 
     private val lines = ArrayDeque<String>()
     private val listeners = CopyOnWriteArraySet<() -> Unit>()
@@ -65,6 +65,9 @@ object LogBus {
     }
 
     fun snapshot(): List<String> = synchronized(lines) { lines.toList() }
+
+    /** v1.8: 지금 메모리에 있는 로그 전체(최대 500줄)를 한 덩어리 텍스트로 — [복사] 버튼이 클립보드로 복사 */
+    fun getAllText(): String = synchronized(lines) { lines.joinToString("\n") }
 
     fun clear() {
         synchronized(lines) { lines.clear() }

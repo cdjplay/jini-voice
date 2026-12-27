@@ -370,12 +370,36 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="10dp"
-            android:text="배경(TV) 대비 데시벨(+4dB) 게이트 (기본 ON)" />
+            android:text="배경(TV) 대비 데시벨 게이트 (기본 ON · 기본 +6.5dB)" />
+
+        <!-- v1.8: TV 대비 데시벨 기준 슬라이더 (2.0~15.0dB, 0.5dB 단위) -->
+        <TextView
+            android:id="@+id/tvDbGateDelta"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:text="TV 대비 데시벨 기준: +6.5dB"
+            android:textColor="@color/text_main"
+            android:textSize="14sp" />
+
+        <SeekBar
+            android:id="@+id/sbDbGateDelta"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:max="26"
+            android:progress="9" />
 
         <TextView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:text="켜면 최근 5초 배경 소리(TV)보다 내 목소리가 +4dB(약 1.6배) 이상 큰 때만 호출어로 인정해요. 조용한 방(배경 RMS 300 미만)에서는 자동으로 통과하니 그냥 두셔도 돼요."
+            android:text="왼쪽(+2.0dB)은 TV 소리보다 조금만 커도 잡고, 오른쪽(+15.0dB)은 TV보다 훨씬 커야 인정해요. 2.0~15.0dB · 0.5dB 단위 · 기본 +6.5dB(TV보다 약 2.1배 커야 통과)"
+            android:textColor="@color/text_muted"
+            android:textSize="12sp" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="켜면 최근 5초 배경 소리(TV)보다 내 목소리가 위 기준(기본 +6.5dB · 약 2.1배) 이상 큰 때만 호출어로 인정해요. 조용한 방(배경 RMS 300 미만)에서는 자동으로 통과하니 그냥 두셔도 돼요."
             android:textColor="@color/text_muted"
             android:textSize="12sp" />
 
