@@ -92,6 +92,16 @@ data class GrammarResult(
  *     (로그: [호출어] [전용] 장문 예외 통과 "{phrase}" — 단어 {N}개 · 발화={utt} · +{delta}dB (배경={bg}))
  *   · 그 외(발화 < 4000 또는 +15dB 미만 또는 dB 게이트 OFF)는 기존대로 장문 속 부분일치 거부
  *     (TV 오탐 15:25:51 14단어 · 발화 1,419 는 100% 차단 유지).
+ * - v2.1 중간 인식(partial)에서 강한 진짜 호출 즉시 깨우기:
+ *   · 실측 15:53:05 partial "뚱이 대답" → 1초 뒤 확정 "오늘 그래서" 로 TV 소리에 덮여 사라짐.
+ *     (15:55:08 8단어 "… 뚱이 대답" · 15:55:43 3단어 "오고 뚱이 대답" 도 확정 전에 TV 가 덮음)
+ *   · partial 결과 JSON 의 partial 텍스트에서도 findContiguousPhrase 와 같은 규칙(연속 구문)으로 호출어를 찾는다.
+ *     partial 에는 단어별 conf 가 없으므로 확률 점수 대신 안전 조건을 모두 만족할 때만 즉시 깨운다:
+ *       dB 게이트 ON · utterRms >= PARTIAL_INSTANT_MIN_RMS(4000) · deltaDb >= PARTIAL_INSTANT_MIN_DELTA_DB(+15.0dB)
+ *       · 쿨다운(설정 기본 2.5초) 준수 — 단어 수 제한 없음(8단어 partial 도 구출, 약한 TV 1,419 는 차단).
+ *   · 통과 로그: [호출어] [전용] 중간인식 즉시 통과 "{phrase}" (전체: "{partial}") — 발화={utt} · +{delta}dB (배경={bg})
+ *   · 보류 로그(발화 >= 1000 일 때 한 발화 구간 1줄): [호출어] [전용] 중간인식 보류 "{phrase}" — 발화 부족 (발화={utt} < 4000, +{delta}dB)
+ *   · 같은 문장의 확정(final) 결과가 뒤따라 와도 쿨다운(기본 2.5초) 안에는 확정 경로에서도 중복으로 깨우지 않는다.
  */
 class VoskWakeEngine(
     private val context: Context,
@@ -149,6 +159,14 @@ class VoskWakeEngine(
         /** v2.0: 장문 예외에 필요한 배경 대비 최소 상대 음량 dB (실측 진짜 호출 +25.8~+38.9dB vs TV +21.0dB) */
         const val LONG_PARTIAL_OVERRIDE_MIN_DELTA_DB = 15.0
 
+        // ── v2.1: 중간 인식(partial) 강한 진짜 호출 즉시 깨우기 ──
+        /** v2.1: partial 즉시 통과에 필요한 최소 발화 RMS (실측 진짜 호출 5,070~12,974 vs TV 1,419) */
+        const val PARTIAL_INSTANT_MIN_RMS = 4000
+        /** v2.1: partial 즉시 통과에 필요한 배경 대비 최소 상대 음량 dB */
+        const val PARTIAL_INSTANT_MIN_DELTA_DB = 15.0
+        /** v2.1: '중간인식 보류' 로그를 남기는 최소 발화 RMS — 이보다 작으면 조용히 스킵 (로그 폭주 방지) */
+        const val PARTIAL_SKIP_LOG_MIN_RMS = 1000.0
+
         private const val WS_REGEX = "\\s+"
 
         /** v1.6: Vosk 확정 결과 JSON 에서 텍스트와 단어별 확률(result[].conf), alternatives confidence 를 읽는다.
@@ -187,6 +205,15 @@ class VoskWakeEngine(
             }
             val wc = if (res != null && res.length() > 0) res.length() else text.trim().split(Regex(WS_REGEX)).count { it.isNotEmpty() }
             return GrammarResult(text, confs, altConf, wc, words)
+        }
+
+        /** v2.1: Vosk partial 결과 JSON 에서 partial 텍스트("partial")를 읽는다. */
+        fun parsePartialText(partialJson: String): String {
+            return try {
+                JSONObject(partialJson).optString("partial", "")
+            } catch (t: Throwable) {
+                ""
+            }
         }
 
         private fun fmt(v: Double, digits: Int): String =
@@ -379,7 +406,7 @@ class VoskWakeEngine(
                                 "호출어 전용 모드(Grammar) 시작 — " + plan.summary() +
                                     " · 기준 점수 " + minScore +
                                     " (민감도 " + String.format(Locale.US, "%.2f", sensitivity) + " 연동 · 단어별 확률 평균 0~100)" +
-                                    " · 확정 결과만 감지(연속 부분일치)" +
+                                    " · 확정 결과 + 강한 중간인식(연속 부분일치)" +
                                     " · 최소 단어 확률 " + MIN_WORD_CONF_PCT.roundToInt() + "%" +
                                     " · dB 게이트 " + (if (dbGateEnabled) {
                                         "ON(+" + String.format(Locale.US, "%.1f", dbGateDeltaDb) + "dB, 배경<" +
@@ -389,7 +416,9 @@ class VoskWakeEngine(
                                     }) +
                                     " · 최소 발화 " + MIN_UTTERANCE_RMS + " · 부분일치 최대 " + MAX_PARTIAL_WORDS + "단어" +
                                     " · 장문 예외 발화≥" + LONG_PARTIAL_OVERRIDE_MIN_RMS + "·+" +
-                                    String.format(Locale.US, "%.1f", LONG_PARTIAL_OVERRIDE_MIN_DELTA_DB) + "dB"
+                                    String.format(Locale.US, "%.1f", LONG_PARTIAL_OVERRIDE_MIN_DELTA_DB) + "dB" +
+                                    " · 중간인식 즉시(발화≥" + PARTIAL_INSTANT_MIN_RMS + "·+" +
+                                    String.format(Locale.US, "%.1f", PARTIAL_INSTANT_MIN_DELTA_DB) + "dB)"
                             )
                             if (plan.acceptEntries.isEmpty()) {
                                 LogBus.add(
@@ -476,6 +505,11 @@ class VoskWakeEngine(
                 var rmsWindowPos = 0
                 var rmsWindowCount = 0
 
+                // ── v2.1: 중간(partial) 강한 호출 즉시 감지 상태 ──
+                val cooldownMs = (config.cooldownSec * 1000f).toLong() // 설정 기본 2.5초 (1.0~5.0초)
+                var lastWakeEmitAt = 0L        // 마지막으로 호출어를 통과시켜 onText 를 올린 시각 (elapsedRealtime)
+                var partialSkipLogged = false  // 한 발화 구간에서 '중간인식 보류' 로그는 1줄만
+
                 fun pushFrameRms(r: Double) {
                     rmsWindow[rmsWindowPos] = r
                     rmsWindowPos = (rmsWindowPos + 1) % AMBIENT_WINDOW_FRAMES
@@ -532,13 +566,77 @@ class VoskWakeEngine(
                     }
                 }
 
-                fun handleGrammarPartial(rawPartial: String, plan: VoskGrammar.Plan, peak: Int) {
+                fun handleGrammarPartial(
+                    rawPartial: String,
+                    plan: VoskGrammar.Plan,
+                    peak: Int,
+                    utterRms: Double,
+                    ambientRms: Double,
+                    dbGateEnabled: Boolean
+                ) {
                     val cand = VoskGrammar.cleanCandidate(rawPartial)
                     if (cand.isEmpty() || cand == lastGrammarSeen) return
                     lastGrammarSeen = cand
                     logGrammar(cand, false, peak)
-                    // Grammar 모드에서는 partial 로 감지하지 않는다 (이 모델은 다른 말도 호출어 단어로 바뀌어
-                    // partial 오탐이 잦음 — 확정 결과 + 신뢰 점수로만 감지)
+                    if (!running || session != mySession) return
+
+                    // v2.1: 중간 인식(partial)에서 강한 진짜 호출 즉시 감지.
+                    //   실측 15:53:05 partial "뚱이 대답" → 1초 뒤 확정은 TV 에 덮여 사라짐.
+                    //   15:55:08 8단어 "… 뚱이 대답" · 15:55:43 3단어 "오고 뚱이 대답" 도 확정 전에 덮임.
+                    //   partial 에는 단어별 conf 가 없으므로 findContiguousPhrase 와 같은 규칙으로 구문을 찾고,
+                    //   안전 조건(dB 게이트 ON · 발화 RMS ≥ 4000 · 배경 대비 +15.0dB 이상 · 쿨다운)을
+                    //   모두 만족할 때만 즉시 깨운다 — 단어 수 제한은 두지 않는다(약한 TV 1,419 는 그대로 차단).
+                    val partialResult = GrammarResult(cand, emptyList(), Double.NaN, 0)
+                    val match = findContiguousPhrase(plan, partialResult) ?: return
+                    val deltaDb = relativeDb(utterRms, ambientRms)
+                    val now = SystemClock.elapsedRealtime()
+                    val uttText = String.format(Locale.US, "%.0f", utterRms)
+                    val deltaText = String.format(Locale.US, "%+.1f", deltaDb)
+                    val bgText = String.format(Locale.US, "%.0f", ambientRms)
+
+                    // 1) dB 게이트 ON 일 때만 중간인식 즉시 감지를 적용한다 (기본 ON)
+                    if (!dbGateEnabled) return
+
+                    // 2) 발화 음량 가드 — utterRms ≥ 4000 이고 배경 대비 deltaDb ≥ +15.0dB
+                    val strongPartial = utterRms >= PARTIAL_INSTANT_MIN_RMS.toDouble() &&
+                        deltaDb >= PARTIAL_INSTANT_MIN_DELTA_DB
+                    if (!strongPartial) {
+                        // 로그 폭주 방지: 발화가 어느 정도 들릴 때(≥1000)만, 한 발화 구간에 1줄만
+                        if (!partialSkipLogged && utterRms >= PARTIAL_SKIP_LOG_MIN_RMS) {
+                            partialSkipLogged = true
+                            val why = if (utterRms < PARTIAL_INSTANT_MIN_RMS.toDouble()) {
+                                "발화 부족 (발화=" + uttText + " < " + PARTIAL_INSTANT_MIN_RMS + ", " + deltaText + "dB)"
+                            } else {
+                                "배경 대비 음량 부족 (" + deltaText + "dB < +" +
+                                    String.format(Locale.US, "%.1f", PARTIAL_INSTANT_MIN_DELTA_DB) + "dB, 발화=" +
+                                    uttText + " · 배경=" + bgText + ")"
+                            }
+                            LogBus.add("호출어", "[전용] 중간인식 보류 \"" + match.phrase + "\" — " + why)
+                        }
+                        return
+                    }
+
+                    // 3) 쿨다운 — 방금 깨운 호출 뒤 쿨다운(기본 2.5초) 안에는 다시 깨우지 않는다
+                    //    (같은 문장의 final 이 뒤따라 와도 중복 실행 0회)
+                    if (lastWakeEmitAt != 0L && now - lastWakeEmitAt < cooldownMs) {
+                        val leftSec = (cooldownMs - (now - lastWakeEmitAt)) / 1000.0
+                        LogBus.add(
+                            "호출어",
+                            "[전용] 중간인식 보류 \"" + match.phrase + "\" — 쿨다운 (남은 " +
+                                String.format(Locale.US, "%.1f", leftSec) + "초)"
+                        )
+                        return
+                    }
+
+                    // 통과 — 즉시 깨운다 (partial 에는 확률 점수가 없으므로 score = -1)
+                    lastWakeEmitAt = now
+                    partialSkipLogged = true
+                    LogBus.add(
+                        "호출어",
+                        "[전용] 중간인식 즉시 통과 \"" + match.phrase + "\" (전체: \"" + cand + "\") — 발화=" +
+                            uttText + " · " + deltaText + "dB (배경=" + bgText + ")"
+                    )
+                    onText(match.phrase, true, -1)
                 }
 
                 fun handleGrammarFinal(
@@ -580,6 +678,19 @@ class VoskWakeEngine(
                                 )
                             }
                         }
+                        return
+                    }
+
+                    // v2.1: 쿨다운 — 중간인식 즉시 깨우기(또는 직전 호출) 뒤 쿨다운 안에는 같은 문장의 확정 결과가 와도
+                    //       중복으로 깨우지 않는다 (기본 2.5초 · 설정 슬라이더 1.0~5.0초)
+                    val nowEmit = SystemClock.elapsedRealtime()
+                    if (lastWakeEmitAt != 0L && nowEmit - lastWakeEmitAt < cooldownMs) {
+                        val leftSec = (cooldownMs - (nowEmit - lastWakeEmitAt)) / 1000.0
+                        LogBus.add(
+                            "호출어",
+                            "[전용] 쿨다운 무시 \"" + match.phrase + "\" (전체: \"" + cand + "\") — 방금 호출 후 " +
+                                String.format(Locale.US, "%.1f", leftSec) + "초 남음"
+                        )
                         return
                     }
 
@@ -699,6 +810,7 @@ class VoskWakeEngine(
                         "[전용] " + passKind + " " + label + " — " + pctText + " ≥ 기준 " + minScore +
                             " · " + dbText + gateNote
                     )
+                    lastWakeEmitAt = SystemClock.elapsedRealtime()
                     onText(match.phrase, true, scoreInt)
                 }
 
@@ -743,11 +855,14 @@ class VoskWakeEngine(
                         }
                         utterPeak = 0 // v1.4: 다음 발화 구간은 새로 잰다
                         utterRmsMax = 0.0 // v1.7: 다음 발화 구간 RMS 도 새로 잰다
+                        partialSkipLogged = false // v2.1: 새 발화 구간 — 중간인식 보류 로그 다시 허용
                     } else {
                         if (usedGrammar && grammarPlan != null) {
-                            val partial = JSONObject(rec.getPartialResult()).optString("partial", "")
+                            val partial = parsePartialText(rec.getPartialResult())
                             if (partial.isNotBlank() && running && session == mySession) {
-                                handleGrammarPartial(partial, grammarPlan, utterPeak)
+                                handleGrammarPartial(
+                                    partial, grammarPlan, utterPeak, utterRmsMax, currentAmbientRms(), dbGateEnabled
+                                )
                             }
                         } else {
                             val partial = JSONObject(rec.getPartialResult()).optString("partial", "")
