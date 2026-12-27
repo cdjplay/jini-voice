@@ -118,6 +118,15 @@ data class GrammarResult(
  *   · 주인님 진짜 호출: 18:08:10 발화 7,630 · 18:08:57 발화 4,972 · 16:17:19 발화 3,407 · 16:10:46 발화 3,523.
  *   · (2,665 TV) << 3,000 (기준) << 3,407 (주인님) — PARTIAL_INSTANT_MIN_RMS · LONG_PARTIAL_OVERRIDE_MIN_RMS = 3000.
  *   · 그대로 유지: MIN_UTTERANCE_RMS = 0 · deltaDb >= +15.0dB · 쿨다운 2.5초 · MAX_PARTIAL_WORDS 5 · VoskGrammar "내일" 제거 48개.
+ * - v2.6 거실 삼성 TV 전원 연동 자동 전환 (15초 폴링):
+ *   · GET {baseUrl}/samsung/status (Bearer 토큰 · connect 2초 · read 3초) 로 TV 전원을 조회한다.
+ *   · ok == true · power == "on" → tvOn = true → 기준 발화 3000 (TV 오탐 차단)
+ *   · ok == true · power == "off" | "standby" (대소문자 무시) → tvOn = false → 기준 발화 1800 (작은 호출 즉시 통과)
+ *   · 최초 기본값 · 조회 실패 시 안전 기본값 3000 (유효한 직전 상태가 있으면 유지, 3회 연속 실패 시 3000 폴백)
+ *   · 상태가 바뀔 때만 로그 1줄: [TV연동] 거실 TV 켜짐 → 기준 발화 3000 (TV 오탐 차단)
+ *                                 [TV연동] 거실 TV 꺼짐 → 기준 발화 1800 (작은 호출 즉시 통과)
+ *   · 조회 오류는 오류 구간 최초 1회 또는 상태 전환 시에만 1줄 (15초마다 도배 금지 — 스팸 0)
+ *   · 보류·통과 로그는 현재 동적 기준값(currentMinRms)을 그대로 찍는다 (예: 발화=2665 < 3000)
  */
 class VoskWakeEngine(
     private val context: Context,
@@ -170,18 +179,28 @@ class VoskWakeEngine(
         const val MIN_UTTERANCE_RMS = 0
 
         // ── v2.0: 장문 속 강한 진짜 호출 예외 통과 ──
-        /** v2.6: 장문 속 부분일치라도 이 발화 RMS 이상이면 강한 진짜 호출로 보고 예외 허용 (1800 → 3000, TV 2,573/2,665 차단 · 진짜 3,407+ 통과) */
+        /** v2.6: 장문 속 부분일치라도 이 발화 RMS 이상이면 강한 진짜 호출로 보고 예외 허용 (TV 켜짐/기본값 3000, 꺼짐이면 1800 동적 전환) */
         const val LONG_PARTIAL_OVERRIDE_MIN_RMS = 3000
         /** v2.0: 장문 예외에 필요한 배경 대비 최소 상대 음량 dB (실측 진짜 호출 +25.8~+38.9dB vs TV +21.0dB) */
         const val LONG_PARTIAL_OVERRIDE_MIN_DELTA_DB = 15.0
 
         // ── v2.1: 중간 인식(partial) 강한 진짜 호출 즉시 깨우기 ──
-        /** v2.6: partial 즉시 통과에 필요한 최소 발화 RMS (1800 → 3000, TV 2,573/2,665 차단 · 진짜 3,407+ 통과) */
+        /** v2.6: partial 즉시 통과에 필요한 최소 발화 RMS (TV 켜짐/기본값 3000, 꺼짐이면 1800 동적 전환) */
         const val PARTIAL_INSTANT_MIN_RMS = 3000
         /** v2.1: partial 즉시 통과에 필요한 배경 대비 최소 상대 음량 dB */
         const val PARTIAL_INSTANT_MIN_DELTA_DB = 15.0
         /** v2.1: '중간인식 보류' 로그를 남기는 최소 발화 RMS — 이보다 작으면 조용히 스킵 (로그 폭주 방지) */
         const val PARTIAL_SKIP_LOG_MIN_RMS = 1000.0
+
+        // ── v2.6: 거실 삼성 TV 전원 연동 자동 전환 ──
+        /** v2.6: 거실 TV 켜짐/기본값(조회 실패 포함) → 기준 발화 3000 (TV 오탐 차단) */
+        const val TV_ON_MIN_RMS = 3000
+        /** v2.6: 거실 TV 꺼짐(off/standby) → 기준 발화 1800 (작은 호출 즉시 통과) */
+        const val TV_OFF_MIN_RMS = 1800
+        /** v2.6: TV 전원 상태 폴링 주기 (15초) */
+        const val TV_STATUS_POLL_INTERVAL_MS = 15000L
+        /** v2.6: 연속 실패가 이 횟수에 도달하면 안전 기본값 3000으로 폴백 */
+        const val TV_STATUS_MAX_FAILURES = 3
 
         private const val WS_REGEX = "\\s+"
 
@@ -360,6 +379,18 @@ class VoskWakeEngine(
     @Volatile
     private var grammarActive = false
 
+    /** v2.6: 현재 적용 중인 동적 기준 발화 RMS — 거실 TV 켜짐/기본 3000, 꺼짐 1800 (TV연동 폴러가 갱신) */
+    @Volatile
+    private var currentMinRms: Int = PARTIAL_INSTANT_MIN_RMS
+
+    /** v2.6: TV 전원 상태 폴링 스레드 (데몬 · stop() 시 종료) */
+    @Volatile
+    private var tvPoller: Thread? = null
+
+    /** v2.6: 마지막으로 로그에 남긴 TV 상태 (같은 상태는 engine 재시작 후에도 다시 로그하지 않는다) */
+    @Volatile
+    private var lastLoggedTvOn: Boolean? = null
+
     fun isGrammarActive(): Boolean = grammarActive
 
     @Synchronized
@@ -387,6 +418,7 @@ class VoskWakeEngine(
         stop()
         running = true
         grammarActive = false
+        currentMinRms = PARTIAL_INSTANT_MIN_RMS // v2.6: 시작 시 안전 기본값 3000 (첫 조회는 폴러가 즉시)
         val mySession = ++session
         val worker = Thread {
             var reported = false
@@ -400,6 +432,8 @@ class VoskWakeEngine(
                 val minScore = grammarMinScore(sensitivity)
                 val dbGateEnabled = config.dbGateEnabled // v1.7: 배경(TV) 대비 dB 게이트
                 val dbGateDeltaDb = config.dbGateDeltaDb // v1.8: 설정 슬라이더 기준 dB (기본 +6.5dB, 2.0~15.0dB)
+                // v2.6: 거실 삼성 TV 전원 상태 폴링 시작 (듣는 동안 15초마다 · stop() 시 종료)
+                startTvStatusPoller(config.baseUrl, config.token, mySession)
                 var grammarRec: Recognizer? = null
                 var planHolder: VoskGrammar.Plan? = null
                 if (Settings.grammarOnly(context)) {
@@ -431,9 +465,11 @@ class VoskWakeEngine(
                                         "OFF"
                                     }) +
                                     " · 최소 발화 " + MIN_UTTERANCE_RMS + " · 부분일치 최대 " + MAX_PARTIAL_WORDS + "단어" +
-                                    " · 장문 예외 발화≥" + LONG_PARTIAL_OVERRIDE_MIN_RMS + "·+" +
+                                    " · 장문 예외 발화≥TV연동(꺼짐" + TV_OFF_MIN_RMS + "/켜짐" + TV_ON_MIN_RMS +
+                                    "·현재 " + currentMinRms + ")·+" +
                                     String.format(Locale.US, "%.1f", LONG_PARTIAL_OVERRIDE_MIN_DELTA_DB) + "dB" +
-                                    " · 중간인식 즉시(발화≥" + PARTIAL_INSTANT_MIN_RMS + "·+" +
+                                    " · 중간인식 즉시(발화≥TV연동(꺼짐" + TV_OFF_MIN_RMS + "/켜짐" + TV_ON_MIN_RMS +
+                                    "·현재 " + currentMinRms + ")·+" +
                                     String.format(Locale.US, "%.1f", PARTIAL_INSTANT_MIN_DELTA_DB) + "dB)"
                             )
                             if (plan.acceptEntries.isEmpty()) {
@@ -613,15 +649,16 @@ class VoskWakeEngine(
                     // 1) dB 게이트 ON 일 때만 중간인식 즉시 감지를 적용한다 (기본 ON)
                     if (!dbGateEnabled) return
 
-                    // 2) 발화 음량 가드 — utterRms ≥ 3000 이고 배경 대비 deltaDb ≥ +15.0dB
-                    val strongPartial = utterRms >= PARTIAL_INSTANT_MIN_RMS.toDouble() &&
+                    // 2) 발화 음량 가드 — utterRms ≥ currentMinRms(현재 동적 기준값) 이고 배경 대비 deltaDb ≥ +15.0dB
+                    val minRms = currentMinRms // v2.6: 거실 TV 상태에 따른 동적 기준 (켜짐 3000 / 꺼짐 1800)
+                    val strongPartial = utterRms >= minRms.toDouble() &&
                         deltaDb >= PARTIAL_INSTANT_MIN_DELTA_DB
                     if (!strongPartial) {
                         // 로그 폭주 방지: 발화가 어느 정도 들릴 때(≥1000)만, 한 발화 구간에 1줄만
                         if (!partialSkipLogged && utterRms >= PARTIAL_SKIP_LOG_MIN_RMS) {
                             partialSkipLogged = true
-                            val why = if (utterRms < PARTIAL_INSTANT_MIN_RMS.toDouble()) {
-                                "발화 부족 (발화=" + uttText + " < " + PARTIAL_INSTANT_MIN_RMS + ", " + deltaText + "dB)"
+                            val why = if (utterRms < minRms.toDouble()) {
+                                "발화 부족 (발화=" + uttText + " < " + minRms + ", " + deltaText + "dB)"
                             } else {
                                 "배경 대비 음량 부족 (" + deltaText + "dB < +" +
                                     String.format(Locale.US, "%.1f", PARTIAL_INSTANT_MIN_DELTA_DB) + "dB, 발화=" +
@@ -716,9 +753,11 @@ class VoskWakeEngine(
                     //       TV 단어가 앞에 붙은 진짜 호출로 보고 '장문 예외 통과'로 허용한다.
                     //       (실측 25단어 6,862 · +25.8dB / 19단어 9,416 · +29.4dB 통과 · TV 14단어 1,419 차단)
                     val totalWords = totalWordCount(parsed)
+                    // v2.6: TV연동 동적 기준 — 거실 TV 켜짐 3000 / 꺼짐 1800
+                    val minRms = currentMinRms
                     if (totalWords > MAX_PARTIAL_WORDS && totalWords > match.tokenCount) {
                         val strongLongCall = dbGateEnabled &&
-                            utterRms >= LONG_PARTIAL_OVERRIDE_MIN_RMS.toDouble() &&
+                            utterRms >= minRms.toDouble() &&
                             deltaDb >= LONG_PARTIAL_OVERRIDE_MIN_DELTA_DB
                         if (strongLongCall) {
                             LogBus.add(
@@ -1015,10 +1054,85 @@ class VoskWakeEngine(
         worker.start()
     }
 
+    /**
+     * v2.6: 거실 삼성 TV 전원 상태 폴러 — VoskWakeEngine 이 듣는 동안 15초마다
+     * GET {baseUrl}/samsung/status 를 조회해 동적 기준 발화(currentMinRms)를 바꾼다.
+     *  - TV 켜짐(on)            → 3000 (TV 오탐 차단)
+     *  - TV 꺼짐(off / standby) → 1800 (작은 호출 즉시 통과)
+     *  - 최초 기본값 · 조회 실패 → 안전 기본값 3000 (유효한 직전 상태가 있으면 유지, 3회 연속 실패 시 3000 폴백)
+     *  - 로그는 상태가 바뀔 때만 1줄, 조회 오류는 오류 구간 최초 1회 또는 상태 전환 시에만 1줄
+     */
+    private fun startTvStatusPoller(baseUrl: String, token: String, mySession: Int) {
+        val t = Thread {
+            var failStreak = 0
+            var errorLogged = false
+            while (running && session == mySession) {
+                val res = JiniClient.fetchSamsungStatus(baseUrl, token)
+                val tvOn: Boolean? = when {
+                    res.ok && res.power == "on" -> true
+                    res.ok && (res.power == "off" || res.power == "standby") -> false
+                    else -> null
+                }
+                if (tvOn != null) {
+                    failStreak = 0
+                    errorLogged = false
+                    val newMin = if (tvOn) TV_ON_MIN_RMS else TV_OFF_MIN_RMS
+                    currentMinRms = newMin
+                    if (lastLoggedTvOn != tvOn) {
+                        lastLoggedTvOn = tvOn
+                        if (tvOn) {
+                            LogBus.add("TV연동", "거실 TV 켜짐 → 기준 발화 " + newMin + " (TV 오탐 차단)")
+                        } else {
+                            LogBus.add("TV연동", "거실 TV 꺼짐 → 기준 발화 " + newMin + " (작은 호출 즉시 통과)")
+                        }
+                    }
+                } else {
+                    failStreak++
+                    val reason = if (res.ok) "power=" + res.power.ifBlank { "?" } else res.error.ifBlank { "조회 실패" }
+                    if (!errorLogged) {
+                        errorLogged = true
+                        LogBus.add("TV연동", "상태 조회 실패 (" + reason.take(120) + ") → 기준 발화 " + currentMinRms + " 유지")
+                    }
+                    if (failStreak >= TV_STATUS_MAX_FAILURES) {
+                        if (currentMinRms != TV_ON_MIN_RMS) {
+                            currentMinRms = TV_ON_MIN_RMS
+                            LogBus.add("TV연동", "상태 조회 " + TV_STATUS_MAX_FAILURES + "회 연속 실패 → 안전 기준 발화 " + TV_ON_MIN_RMS + " (TV 오탐 차단)")
+                        }
+                        lastLoggedTvOn = true
+                    }
+                }
+                // 15초 간격 — 200ms 씩 끊어 잠가 stop() 시 즉시 종료
+                val until = SystemClock.elapsedRealtime() + TV_STATUS_POLL_INTERVAL_MS
+                while (running && session == mySession && SystemClock.elapsedRealtime() < until) {
+                    try {
+                        Thread.sleep(200L)
+                    } catch (e: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        return@Thread
+                    }
+                }
+            }
+        }
+        t.isDaemon = true
+        t.name = "jini-tv-status"
+        tvPoller = t
+        t.start()
+    }
+
     /** 마이크·인식기만 정리하고 모델은 메모리에 남긴다. */
     fun stop() {
         running = false
         session++
+        val poller = tvPoller
+        tvPoller = null
+        if (poller != null && poller != Thread.currentThread()) {
+            poller.interrupt()
+            try {
+                poller.join(300)
+            } catch (e: InterruptedException) {
+                Thread.currentThread().interrupt()
+            }
+        }
         val ar = record
         if (ar != null) {
             try {

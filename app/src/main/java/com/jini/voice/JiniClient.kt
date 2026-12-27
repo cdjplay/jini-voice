@@ -22,6 +22,18 @@ data class JiniReply(
 )
 
 /**
+ * v2.6: 8095 /samsung/status 조회 결과
+ * - ok: 응답 JSON 의 ok == true 여부
+ * - power: 소문자로 정규화한 전원 상태("on" · "off" · "standby" …)
+ * - error: 조회 실패·응답 오류 시의 짧은 사유
+ */
+data class TvStatusResult(
+    val ok: Boolean,
+    val power: String,
+    val error: String = ""
+)
+
+/**
  * POST {baseUrl}/voice
  *   Authorization: Bearer {token}
  *   Content-Type: application/json
@@ -123,6 +135,62 @@ object JiniClient {
                     e.javaClass.simpleName + " " + detail,
                 "연결하지 못했어요. 와이파이와 설정을 확인해 주세요."
             )
+        } finally {
+            try {
+                conn?.disconnect()
+            } catch (t: Throwable) {
+                // 무시
+            }
+        }
+    }
+
+    /** v2.6: 거실 삼성 TV 상태 조회 — GET {baseUrl}/samsung/status, Bearer 토큰, connect 2초 · read 3초 */
+    const val TV_CONNECT_TIMEOUT_MS = 2000
+    const val TV_READ_TIMEOUT_MS = 3000
+
+    fun fetchSamsungStatus(baseUrl: String, token: String): TvStatusResult {
+        val trimmedToken = token.trim()
+        if (trimmedToken.isEmpty()) return TvStatusResult(false, "", "8095 토큰이 없어요")
+        val base = normalizeBaseUrl(baseUrl.trim())
+        if (base.isEmpty()) return TvStatusResult(false, "", "8095 주소가 없어요")
+        val endpoint = base.trimEnd('/') + "/samsung/status"
+        var conn: HttpURLConnection? = null
+        val startedAt = SystemClock.elapsedRealtime()
+        try {
+            val c = URL(endpoint).openConnection() as HttpURLConnection
+            conn = c
+            c.requestMethod = "GET"
+            c.connectTimeout = TV_CONNECT_TIMEOUT_MS
+            c.readTimeout = TV_READ_TIMEOUT_MS
+            c.setRequestProperty("Authorization", "Bearer " + trimmedToken)
+            c.setRequestProperty("Accept", "application/json")
+            val code = c.responseCode
+            val stream = if (code in 200..299) c.inputStream else c.errorStream
+            val raw = stream?.let { s ->
+                BufferedReader(InputStreamReader(s, Charsets.UTF_8)).use { r -> r.readText() }
+            }.orEmpty()
+            val elapsed = elapsedText(SystemClock.elapsedRealtime() - startedAt)
+            if (code !in 200..299) {
+                val body = raw.trim().take(120)
+                return TvStatusResult(false, "", "HTTP " + code + " · " + elapsed + if (body.isNotEmpty()) ": " + body else "")
+            }
+            val obj = try {
+                JSONObject(raw.trim())
+            } catch (e: Exception) {
+                return TvStatusResult(false, "", "JSON 아님 · " + elapsed)
+            }
+            val ok = obj.optBoolean("ok", false)
+            val power = obj.optString("power", "").trim().lowercase(Locale.US)
+            if (!ok) {
+                val reason = obj.optString("reason", "").trim()
+                return TvStatusResult(false, power, "ok=false" + if (reason.isNotEmpty()) " (" + reason + ")" else "")
+            }
+            return TvStatusResult(true, power, "")
+        } catch (e: SocketTimeoutException) {
+            return TvStatusResult(false, "", "시간 초과 · " + elapsedText(SystemClock.elapsedRealtime() - startedAt))
+        } catch (e: Exception) {
+            val detail = (e.message ?: "").ifBlank { e.javaClass.simpleName }
+            return TvStatusResult(false, "", e.javaClass.simpleName + " " + detail)
         } finally {
             try {
                 conn?.disconnect()
