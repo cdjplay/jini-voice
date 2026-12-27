@@ -124,14 +124,15 @@ class VoskWakeEngine(
         fun scoreDetail(r: GrammarResult): String {
             val avg = r.avgWordConfPct
             val min = r.minWordConfPct
+            val fb = r.fallbackScore
             val sb = StringBuilder()
             if (avg != null && min != null) {
                 sb.append("단어 확률 평균 ").append(fmt(avg, 0)).append("% · 최소 ").append(fmt(min, 0)).append("%")
                 sb.append(" · 단어 ").append(r.wordConfs.size).append("개")
                 sb.append(" · raw conf ").append(r.wordConfs.joinToString(", ") { fmt(it, 2) })
                 if (!r.altConfidence.isNaN()) sb.append(" · alternatives confidence ").append(fmt(r.altConfidence, 1))
-            } else if (r.fallbackScore != null) {
-                sb.append("단어 확률 없음 → 폴백 점수 ").append(fmt(r.fallbackScore, 0))
+            } else if (fb != null) {
+                sb.append("단어 확률 없음 → 폴백 점수 ").append(fmt(fb, 0))
                 sb.append(" (alternatives confidence ").append(fmt(r.altConfidence, 1))
                 sb.append(" / 단어 ").append(r.wordCount).append("개 · 비정규화 누적값)")
             } else {
