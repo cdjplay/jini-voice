@@ -1,0 +1,248 @@
+package com.jini.voice
+
+import org.json.JSONArray
+import java.io.BufferedInputStream
+import java.io.DataInputStream
+import java.io.File
+import java.io.FileInputStream
+
+/**
+ * Vosk Grammar(호출어 전용 모드) 구문 계획 (v1.2)
+ *
+ * 실측(vosk-model-small-ko-0.22) 사실:
+ *  - 이 모델의 단어 사전에는 "[unk]" 가 없다 → Vosk 는 사전에 없는 단어를 경고만 남기고 버린다.
+ *  - 사전에 없는 호출어(예: "지니야", "나와")만 있으면 빈 문법이 되어 아무것도 못 잡는다.
+ *  - 반대로 사전에 있는 단어만 문법에 넣으면 "없는 말"이 사라져서 TV 소리도 전부 호출어 단어로 바뀐다.
+ *    (그래서 엔진은 확정 결과의 '호출어 여부' + '신뢰 점수'로 한 번 더 거른다)
+ *
+ * 그래서 모델의 실제 사전(graph/Gr.fst 안의 출력 심볼 테이블)을 읽어
+ *  - 문법(grammar): 사전에 있는 호출어 원문 구문 + 개별 단어(공백 변형) + "[unk]"
+ *  - 인정 구문(acceptEntries): 원문 구문 + 첫 단어(핵심어: 지니·뚱이·둥이·비서 …)
+ *    ("대답" 같은 뒤 단어는 검색에는 쓰되, 단독으로는 호출어로 인정하지 않는다)
+ * 를 만든다. 사전에 없는 단어는 비슷한 사전 단어로 대신할 수 있으면 바꾼다(지니야 → 지니).
+ */
+object VoskGrammar {
+
+    private const val FST_MAGIC = 0x7eb2fdd6
+    private const val SYMTAB_MAGIC = 0x7eb2fb74
+    private const val HAS_ISYMBOLS = 0x1
+    private const val HAS_OSYMBOLS = 0x2
+    private const val MAX_SYMTAB = 20_000_000L
+
+    private val WS = Regex("\\s+")
+    private val GRAMMAR_UNK = Regex("(?i)\\[unk\\]|<UNK>|<SPOKEN_NOISE>")
+
+    class Plan(
+        val grammar: List<String>,        // Vosk 에 넘기는 JSON 배열 원소 (끝에 "[unk]" 포함)
+        val grammarJson: String,          // 위 목록의 JSON 문자열
+        val acceptEntries: List<String>,  // 이 구문/핵심어로 확정되면 호출어로 인정
+        val acceptNorms: Set<String>,     // acceptEntries 정규화
+        val headNorms: Set<String>,       // 핵심어(첫 단어) 정규화 — 다른 호출어가 덧붙은 것 거부용
+        val droppedTokens: List<String>,  // 사전에 없어 뺀 토큰
+        val approx: Map<String, String>,  // 사전에 없어 비슷한 사전 단어로 대신한 것 (지니야 → 지니)
+        val vocabAvailable: Boolean,
+        val reason: String? = null
+    ) {
+        fun summary(): String {
+            val sb = StringBuilder()
+            sb.append("검색 구문 ").append(grammar.size).append("개(인정 ").append(acceptEntries.size).append("개)")
+            if (droppedTokens.isNotEmpty()) sb.append(" · 사전에 없어 제외: ").append(droppedTokens.joinToString(", "))
+            if (approx.isNotEmpty()) sb.append(" · 대체: ").append(approx.entries.joinToString(", ") { it.key + "→" + it.value })
+            return sb.toString()
+        }
+    }
+
+    private var cachedKey: String? = null
+    private var cachedPlan: Plan? = null
+
+    /** 모델 사전 읽기는 한 번만 (같은 모델·같은 호출어 목록이면 캐시) */
+    @Synchronized
+    fun planFor(modelDir: File, wakeWords: List<String>): Plan {
+        val key = modelDir.absolutePath + "|" + wakeWords.joinToString("\u0001")
+        val c = cachedPlan
+        if (c != null && cachedKey == key) return c
+        val p = build(modelDir, wakeWords)
+        cachedKey = key
+        cachedPlan = p
+        return p
+    }
+
+    fun build(modelDir: File, wakeWords: List<String>): Plan {
+        val empty = { reason: String, vocabOk: Boolean ->
+            Plan(emptyList(), "[]", emptyList(), emptySet(), emptySet(), emptyList(), emptyMap(), vocabOk, reason)
+        }
+        val phrases = wakeWords.map { it.trim().replace(WS, " ") }.filter { it.isNotEmpty() }.distinct()
+        val tokenized = phrases.map { it.split(" ") }
+        val wanted = LinkedHashSet<String>()
+        for (toks in tokenized) for (t in toks) if (t.length >= 2) wanted.add(t)
+        if (wanted.isEmpty()) return empty("호출어가 비어 있어요", false)
+
+        val scan = scanVocab(modelDir, wanted)
+            ?: return empty("모델 사전(graph/Gr.fst)이나 Grammar용 그래프(graph/HCLr.fst)를 읽지 못했어요", false)
+
+        val grammarEntries = LinkedHashSet<String>()
+        val acceptEntries = LinkedHashSet<String>()
+        val headTokens = LinkedHashSet<String>()
+        val dropped = ArrayList<String>()
+        val approx = LinkedHashMap<String, String>()
+        for (t in wanted) {
+            if (t !in scan.exact && scan.approx.containsKey(t)) approx[t] = scan.approx[t]!!
+        }
+
+        fun resolve(t: String): String? {
+            if (scan.exact.contains(t)) return t
+            return scan.approx[t]
+        }
+
+        for (toks in tokenized) {
+            val resolved = toks.map { resolve(it) }
+            if (toks.size > 1 && resolved.all { it != null }) {
+                val phrase = resolved.joinToString(" ")
+                grammarEntries.add(phrase)
+                acceptEntries.add(phrase)
+            }
+            for ((idx, t) in toks.withIndex()) {
+                if (t.length < 2) continue
+                val w = resolve(t)
+                if (w == null) {
+                    if (!dropped.contains(t)) dropped.add(t)
+                    continue
+                }
+                grammarEntries.add(w)
+                if (idx == 0) {
+                    headTokens.add(w)
+                    acceptEntries.add(w)
+                }
+            }
+        }
+        if (grammarEntries.isEmpty()) {
+            return Plan(
+                emptyList(), "[]", emptyList(), emptySet(), emptySet(),
+                dropped, approx, true,
+                "호출어가 모델 사전에 없어요" + (if (dropped.isNotEmpty()) " (" + dropped.joinToString(", ") + ")" else "")
+            )
+        }
+        val grammar = grammarEntries.toList() + "[unk]"
+        val acceptList = acceptEntries.toList()
+        return Plan(
+            grammar = grammar,
+            grammarJson = JSONArray(grammar).toString(),
+            acceptEntries = acceptList,
+            acceptNorms = acceptList.map { WakeMatcher.normalize(it) }.filter { it.isNotEmpty() }.toSet(),
+            headNorms = headTokens.map { WakeMatcher.normalize(it) }.filter { it.isNotEmpty() }.toSet(),
+            droppedTokens = dropped,
+            approx = approx,
+            vocabAvailable = true,
+            reason = null
+        )
+    }
+
+    /** Vosk 결과에서 [unk] 같은 무음·미지 토큰을 지우고 후보 텍스트만 남긴다. 비면 무음/미지 결과. */
+    fun cleanCandidate(raw: String): String {
+        val cleaned = GRAMMAR_UNK.replace(raw, " ").trim()
+        return if (cleaned.isEmpty()) "" else cleaned.replace(WS, " ")
+    }
+
+    /**
+     * 확정 결과가 호출어인지 판정.
+     * - 인정 구문과 정확히 같으면 OK
+     * - 인정 구문 뒤에 다른 단어 1개까지 붙은 경우 허용 (예: "지니야 나와" → "지니 대답")
+     *   단, 뒤에 붙은 말이 다른 호출어 핵심어면 거부 (예: "지니 둥이" → 거부)
+     */
+    fun isAcceptable(plan: Plan, candidate: String): Boolean {
+        val candNorm = WakeMatcher.normalize(candidate)
+        if (candNorm.length < 2) return false
+        val candTokCount = candidate.trim().split(WS).size
+        for (entry in plan.acceptEntries) {
+            val eNorm = WakeMatcher.normalize(entry)
+            if (eNorm.isEmpty()) continue
+            if (candNorm == eNorm) return true
+            if (!candNorm.startsWith(eNorm)) continue
+            val eTokCount = entry.trim().split(WS).size
+            if (candTokCount > eTokCount + 1) continue
+            val rest = candNorm.substring(eNorm.length)
+            if (rest.isEmpty()) continue
+            if (plan.headNorms.contains(rest) || plan.acceptNorms.contains(rest)) continue
+            return true
+        }
+        return false
+    }
+
+    // ───────────────────────── 모델 사전 읽기 (Gr.fst 출력 심볼 테이블) ─────────────────────────
+
+    private class ScanResult(val exact: Set<String>, val approx: Map<String, String>)
+
+    private fun scanVocab(modelDir: File, wanted: Set<String>): ScanResult? {
+        val hclr = listOf(File(modelDir, "graph/HCLr.fst"), File(modelDir, "HCLr.fst")).firstOrNull { it.exists() } ?: return null
+        val gr = listOf(File(modelDir, "graph/Gr.fst"), File(modelDir, "Gr.fst")).firstOrNull { it.exists() } ?: return null
+        if (!hclr.exists() || !gr.exists()) return null
+        val exact = HashSet<String>()
+        val approx = HashMap<String, String>()
+        try {
+            DataInputStream(BufferedInputStream(FileInputStream(gr), 64 * 1024)).use { ins ->
+                if (ins.readInt() != FST_MAGIC) return null
+                readFstString(ins) // fsttype
+                readFstString(ins) // arctype
+                ins.readInt() // version
+                val flags = ins.readInt()
+                ins.readLong() // properties
+                ins.readLong() // start
+                ins.readLong() // numstates
+                ins.readLong() // numarcs
+                if ((flags and HAS_ISYMBOLS) != 0) {
+                    if (!readSymTab(ins, null, null, null)) return null
+                }
+                if ((flags and HAS_OSYMBOLS) == 0) return null
+                if (!readSymTab(ins, wanted, exact, approx)) return null
+            }
+        } catch (t: Throwable) {
+            return null
+        }
+        val approxOnly = HashMap<String, String>()
+        for ((tok, cand) in approx) {
+            if (!exact.contains(tok)) approxOnly[tok] = cand
+        }
+        return ScanResult(exact, approxOnly)
+    }
+
+    private fun readSymTab(
+        ins: DataInputStream,
+        wanted: Set<String>?,
+        exactOut: MutableSet<String>?,
+        approxOut: MutableMap<String, String>?
+    ): Boolean {
+        if (ins.readInt() != SYMTAB_MAGIC) return false
+        readFstString(ins) // name
+        ins.readLong() // available key
+        val size = ins.readLong()
+        if (size < 0 || size > MAX_SYMTAB) return false
+        var i = 0L
+        while (i < size) {
+            val sym = readFstString(ins)
+            ins.readLong() // key
+            if (wanted != null && sym.length >= 2) {
+                if (wanted.contains(sym)) {
+                    exactOut?.add(sym)
+                } else if (approxOut != null) {
+                    // 사전에 없는 토큰의 앞부분과 사전 단어가 같으면 대체 후보 (지니야 → 지니)
+                    for (t in wanted) {
+                        if (t.length > sym.length && t.startsWith(sym)) {
+                            val prev = approxOut[t]
+                            if (prev == null || sym.length > prev.length) approxOut[t] = sym
+                        }
+                    }
+                }
+            }
+            i++
+        }
+        return true
+    }
+
+    private fun readFstString(ins: DataInputStream): String {
+        val len = ins.readInt()
+        if (len < 0 || len > 1_000_000) throw java.io.IOException("bad FST string length: " + len)
+        val buf = ByteArray(len)
+        ins.readFully(buf)
+        return String(buf, Charsets.UTF_8)
+    }
+}

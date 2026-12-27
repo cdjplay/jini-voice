@@ -164,6 +164,7 @@ class MainActivity : AppCompatActivity() {
         configSummary.text = "8095: " + cfg.baseUrl +
             "\n토큰: " + token +
             "\n호출어: " + words +
+            "\n호출어 모드: " + (if (cfg.grammarOnly) "전용(Grammar)" else "일반(오픈 어휘)") +
             "\n모델: " + model
     }
 

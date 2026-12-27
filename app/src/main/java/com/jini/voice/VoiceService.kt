@@ -320,7 +320,8 @@ class VoiceService : Service() {
         LogBus.add(
             "호출어",
             "Vosk 호출어 대기 시작 — 호출어 " + cfg.wakeWords.size + "개, 민감도 " + fmt(cfg.sensitivity, 2) +
-                ", 쿨다운 " + fmt(cfg.cooldownSec, 1) + "초, 마이크 " + Settings.micSourceLabel(cfg.micSource)
+                ", 쿨다운 " + fmt(cfg.cooldownSec, 1) + "초, 마이크 " + Settings.micSourceLabel(cfg.micSource) +
+                ", 모드 " + (if (cfg.grammarOnly) "전용(Grammar)" else "일반(오픈 어휘)")
         )
         main.removeCallbacks(wakeStableCheck)
         main.postDelayed(wakeStableCheck, 10000L)
@@ -337,7 +338,13 @@ class VoiceService : Service() {
         val cfg = config
         val now = SystemClock.elapsedRealtime()
         if (now - lastWakeAt < (cfg.cooldownSec * 1000f).toLong()) return
-        val matched = WakeMatcher.match(text, cfg.wakeWords, cfg.sensitivity)
+        // v1.2 전용(Grammar) 모드: 엔진이 호출어 구문·신뢰 점수로 이미 검증한 후보만 올려보낸다
+        // (같은 텍스트를 WakeMatcher 로 한 번 더 대면 "지니 대답" 같은 문법 결과가 걸러지므로 건너뛴다)
+        val matched: String? = if (wakeEngine?.isGrammarActive() == true) {
+            if (WakeMatcher.normalize(text).length >= 2) "전용 Grammar" else null
+        } else {
+            WakeMatcher.match(text, cfg.wakeWords, cfg.sensitivity)
+        }
         if (matched == null) return
         lastWakeAt = now
         LogBus.add("호출어", "감지! \"" + text + "\" → [" + matched + "]")

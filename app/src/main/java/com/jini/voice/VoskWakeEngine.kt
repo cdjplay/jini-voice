@@ -10,6 +10,7 @@ import org.vosk.LibVosk
 import org.vosk.LogLevel
 import org.vosk.Model
 import org.vosk.Recognizer
+import java.util.Locale
 
 /**
  * Vosk 오프라인 한국어 인식으로 호출어를 기다리는 엔진.
@@ -18,6 +19,12 @@ import org.vosk.Recognizer
  * - 모델은 서비스가 끝날 때까지 한 번만 메모리에 올린다 (release() 호출 시 해제)
  * - v1.1 진단: Vosk 가 들은 말을 [Vosk] 로그로 남기고(설정으로 끌 수 있음),
  *   마이크 입력 피크를 첫 2초 뒤 1회 + 이후 15초마다 점검해 상태가 바뀔 때만 [마이크] 로그로 남긴다.
+ * - v1.2 호출어 전용 모드(Grammar, 기본 ON):
+ *   검색 범위를 호출어 구문 + 공백 변형 + "[unk]" 로 제한한다. 모델 사전에 없는 호출어는
+ *   VoskGrammar 가 걸러서(또는 비슷한 사전 단어로 대체) Grammar 를 만들고, 만들 수 없거나
+ *   생성이 실패하면 [호출어] "Grammar 모드 실패 → 일반 모드로 전환: ..." 로그를 남기고 일반 모드로 폴백한다.
+ *   이 모델은 [unk] 거부가 동작하지 않아(사전에 [unk] 없음) 다른 말도 호출어 단어로 바뀌므로,
+ *   Grammar 모드에서는 확정(final) 결과만, 호출어 구문과 맞고 + 신뢰 점수가 기준 이상일 때만 감지한다.
  */
 class VoskWakeEngine(
     private val context: Context,
@@ -30,6 +37,9 @@ class VoskWakeEngine(
         private const val HEARD_LOG_MIN_INTERVAL_MS = 600L // partial 로그 최소 간격
         private const val MIC_HEALTH_FIRST_DELAY_MS = 2000L // 녹음 시작 후 첫 점검
         private const val MIC_HEALTH_INTERVAL_MS = 15000L // 이후 점검 간격
+
+        /** Grammar 모드 확정 결과 최소 신뢰 점수 (Vosk alternatives[0].confidence) */
+        const val GRAMMAR_MIN_SCORE = 55.0
     }
 
     private var model: Model? = null
@@ -44,6 +54,12 @@ class VoskWakeEngine(
 
     @Volatile
     private var record: AudioRecord? = null
+
+    /** 지금 돌고 있는 인식기가 Grammar(호출어 전용) 모드인지 — 감지된 텍스트를 VoiceService 가 어떻게 다룰지 결정 */
+    @Volatile
+    private var grammarActive = false
+
+    fun isGrammarActive(): Boolean = grammarActive
 
     @Synchronized
     private fun ensureModel(): Model {
@@ -69,13 +85,50 @@ class VoskWakeEngine(
     fun start() {
         stop()
         running = true
+        grammarActive = false
         val mySession = ++session
         val worker = Thread {
             var reported = false
             try {
                 val m = ensureModel()
-                val rec = Recognizer(m, SAMPLE_RATE.toFloat())
+
+                // ── v1.2: 호출어 전용 모드(Grammar) 인식기 준비 (실패 시 안전 폴백) ──
+                var grammarRec: Recognizer? = null
+                var planHolder: VoskGrammar.Plan? = null
+                if (Settings.grammarOnly(context)) {
+                    val plan = VoskGrammar.planFor(ModelManager.modelDir(context), Settings.wakeWords(context))
+                    if (!plan.vocabAvailable) {
+                        LogBus.add("호출어", "Grammar 모드 실패 → 일반 모드로 전환: " + (plan.reason ?: "모델 사전을 읽지 못했어요"))
+                    } else if (plan.grammar.isEmpty()) {
+                        LogBus.add("호출어", "Grammar 모드 실패 → 일반 모드로 전환: " + (plan.reason ?: "호출어가 모델 사전에 없어요"))
+                    } else {
+                        try {
+                            val g = Recognizer(m, SAMPLE_RATE.toFloat(), plan.grammarJson)
+                            g.setMaxAlternatives(1) // 확정 결과에 confidence(신뢰 점수)를 받기 위해
+                            grammarRec = g
+                            planHolder = plan
+                            LogBus.add(
+                                "호출어",
+                                "호출어 전용 모드(Grammar) 시작 — " + plan.summary() +
+                                    " · 기준 점수 " + String.format(Locale.US, "%.0f", GRAMMAR_MIN_SCORE) +
+                                    " · 확정 결과만 감지"
+                            )
+                        } catch (t: Throwable) {
+                            LogBus.add("호출어", "Grammar 모드 실패 → 일반 모드로 전환: " + (t.message ?: t.javaClass.simpleName))
+                            grammarRec = null
+                            planHolder = null
+                        }
+                    }
+                }
+                val grammarPlan: VoskGrammar.Plan? = planHolder
+                val usedGrammar = grammarRec != null && grammarPlan != null
+                val rec: Recognizer = grammarRec ?: run {
+                    LogBus.add("호출어", "일반 모드(오픈 어휘) 인식기 시작")
+                    Recognizer(m, SAMPLE_RATE.toFloat())
+                }
+                grammarActive = usedGrammar
                 recognizer = rec
+
                 val source = audioSource()
                 val minBuf = AudioRecord.getMinBufferSize(
                     SAMPLE_RATE,
@@ -107,9 +160,14 @@ class VoskWakeEngine(
                 val frame = ShortArray(FRAME_SAMPLES)
                 var lastPartial = ""
 
-                // ── [들은 말] 로그 상태 ──
+                // ── [들은 말] 로그 상태 (일반 모드) ──
                 var lastLoggedText = ""
                 var lastLoggedAt = 0L
+
+                // ── [전용] 로그 상태 (Grammar 모드) ──
+                var lastGrammarLogged = ""
+                var lastGrammarLoggedAt = 0L
+                var lastGrammarSeen = ""
 
                 // ── [마이크] 볼륨 헬스 상태 ──
                 val startedAt = SystemClock.elapsedRealtime()
@@ -133,6 +191,64 @@ class VoskWakeEngine(
                     LogBus.add("Vosk", "\"" + text + "\"")
                 }
 
+                // Grammar 모드 로그: [unk] 는 cleanCandidate 에서 사라지므로 도배되지 않고, 실제 후보만 남긴다
+                fun logGrammar(raw: String, isFinal: Boolean) {
+                    if (!Settings.voskLog(context)) return
+                    val now = SystemClock.elapsedRealtime()
+                    if (isFinal) {
+                        lastGrammarLogged = ""
+                        lastGrammarLoggedAt = now
+                        LogBus.add("Vosk", "[전용] \"" + raw + "\" (확정)")
+                        return
+                    }
+                    if (raw == lastGrammarLogged) return
+                    if (now - lastGrammarLoggedAt < HEARD_LOG_MIN_INTERVAL_MS) return
+                    lastGrammarLogged = raw
+                    lastGrammarLoggedAt = now
+                    LogBus.add("Vosk", "[전용] \"" + raw + "\"")
+                }
+
+                fun handleGrammarPartial(rawPartial: String, plan: VoskGrammar.Plan) {
+                    val cand = VoskGrammar.cleanCandidate(rawPartial)
+                    if (cand.isEmpty() || cand == lastGrammarSeen) return
+                    lastGrammarSeen = cand
+                    logGrammar(cand, false)
+                    // Grammar 모드에서는 partial 로 감지하지 않는다 (이 모델은 다른 말도 호출어 단어로 바뀌어
+                    // partial 오탐이 잦음 — 확정 결과 + 신뢰 점수로만 감지)
+                }
+
+                fun handleGrammarFinal(resultJson: String, plan: VoskGrammar.Plan) {
+                    lastGrammarSeen = ""
+                    val obj = JSONObject(resultJson)
+                    var text = ""
+                    var score = Double.NaN
+                    val alts = obj.optJSONArray("alternatives")
+                    if (alts != null && alts.length() > 0) {
+                        val a = alts.optJSONObject(0)
+                        if (a != null) {
+                            text = a.optString("text", "")
+                            if (a.has("confidence")) score = a.optDouble("confidence", Double.NaN)
+                        }
+                    }
+                    if (text.isBlank()) text = obj.optString("text", "")
+                    val cand = VoskGrammar.cleanCandidate(text)
+                    if (cand.isEmpty()) return
+                    logGrammar(cand, true)
+                    if (!running || session != mySession) return
+                    val okEntry = VoskGrammar.isAcceptable(plan, cand)
+                    val scoreOk = score.isNaN() || score >= GRAMMAR_MIN_SCORE
+                    if (okEntry && scoreOk) {
+                        onText(cand, true)
+                    } else if (okEntry) {
+                        // 호출어 모양이지만 신뢰 점수가 낮음 (TV·먼 소리) → 무시
+                        LogBus.add(
+                            "호출어",
+                            "[전용] 후보 무시 \"" + cand + "\" — 점수 " + String.format(Locale.US, "%.1f", score) +
+                                " < 기준 " + String.format(Locale.US, "%.0f", GRAMMAR_MIN_SCORE)
+                        )
+                    }
+                }
+
                 while (running && session == mySession) {
                     val n = ar.read(frame, 0, frame.size)
                     if (n < 0) {
@@ -154,19 +270,30 @@ class VoskWakeEngine(
                     val accepted = rec.acceptWaveForm(frame, n)
                     if (accepted) {
                         lastPartial = ""
-                        val text = JSONObject(rec.getResult()).optString("text", "")
-                        if (text.isNotBlank() && running && session == mySession) {
-                            logHeard(text, true)
-                            onText(text, true)
+                        if (usedGrammar && grammarPlan != null) {
+                            handleGrammarFinal(rec.getResult(), grammarPlan)
+                        } else {
+                            val text = JSONObject(rec.getResult()).optString("text", "")
+                            if (text.isNotBlank() && running && session == mySession) {
+                                logHeard(text, true)
+                                onText(text, true)
+                            }
                         }
                     } else {
-                        val partial = JSONObject(rec.getPartialResult()).optString("partial", "")
-                        if (partial.isNotBlank() && running && session == mySession) {
-                            // 로그는 600ms 간격·같은 문자열 중복 금지로 도배를 막는다
-                            logHeard(partial, false)
-                            if (partial != lastPartial) {
-                                lastPartial = partial
-                                onText(partial, false)
+                        if (usedGrammar && grammarPlan != null) {
+                            val partial = JSONObject(rec.getPartialResult()).optString("partial", "")
+                            if (partial.isNotBlank() && running && session == mySession) {
+                                handleGrammarPartial(partial, grammarPlan)
+                            }
+                        } else {
+                            val partial = JSONObject(rec.getPartialResult()).optString("partial", "")
+                            if (partial.isNotBlank() && running && session == mySession) {
+                                // 로그는 600ms 간격·같은 문자열 중복 금지로 도배를 막는다
+                                logHeard(partial, false)
+                                if (partial != lastPartial) {
+                                    lastPartial = partial
+                                    onText(partial, false)
+                                }
                             }
                         }
                     }
@@ -211,6 +338,7 @@ class VoskWakeEngine(
                     // 무시
                 }
                 recognizer = null
+                grammarActive = false
                 if (running && session == mySession && !reported) {
                     onError("호출어 스레드가 예기치 않게 멈췄어요")
                 }

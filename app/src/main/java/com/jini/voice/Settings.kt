@@ -17,7 +17,8 @@ data class AppConfig(
     val wakeLock: Boolean,
     val autoStart: Boolean,
     val micSource: String,
-    val voskLog: Boolean
+    val voskLog: Boolean,
+    val grammarOnly: Boolean
 )
 
 /** SharedPreferences 저장소 — 비밀값(토큰)은 이 폰 앱 내부에만 저장된다. */
@@ -135,6 +136,13 @@ object Settings {
         sp(context).edit().putBoolean("vosk_log", value).apply()
     }
 
+    /** 호출어 전용 모드 (Vosk Grammar — 검색 범위를 호출어로 제한, 기본 ON · v1.2) */
+    fun grammarOnly(context: Context): Boolean = sp(context).getBoolean("grammar_only", true)
+
+    fun setGrammarOnly(context: Context, value: Boolean) {
+        sp(context).edit().putBoolean("grammar_only", value).apply()
+    }
+
     /** 8095 대화 문맥 유지용 세션 ID (설치 후 한 번 만들어 계속 사용) */
     fun sessionId(context: Context): String {
         val s = sp(context)
@@ -157,6 +165,7 @@ object Settings {
         wakeLock = wakeLock(context),
         autoStart = autoStart(context),
         micSource = micSource(context),
-        voskLog = voskLog(context)
+        voskLog = voskLog(context),
+        grammarOnly = grammarOnly(context)
     )
 }

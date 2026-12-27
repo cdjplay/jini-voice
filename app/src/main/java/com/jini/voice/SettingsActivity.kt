@@ -28,6 +28,7 @@ class SettingsActivity : AppCompatActivity() {
     private lateinit var etBaseUrl: EditText
     private lateinit var etToken: EditText
     private lateinit var etWakeWords: EditText
+    private lateinit var cbGrammarOnly: CheckBox
     private lateinit var tvSensitivity: TextView
     private lateinit var sbSensitivity: SeekBar
     private lateinit var tvCooldown: TextView
@@ -69,6 +70,7 @@ class SettingsActivity : AppCompatActivity() {
         etBaseUrl = findViewById(R.id.etBaseUrl)
         etToken = findViewById(R.id.etToken)
         etWakeWords = findViewById(R.id.etWakeWords)
+        cbGrammarOnly = findViewById(R.id.cbGrammarOnly)
         tvSensitivity = findViewById(R.id.tvSensitivity)
         sbSensitivity = findViewById(R.id.sbSensitivity)
         tvCooldown = findViewById(R.id.tvCooldown)
@@ -102,6 +104,7 @@ class SettingsActivity : AppCompatActivity() {
         etBaseUrl.setText(Settings.baseUrl(this))
         etToken.setText(Settings.token(this))
         etWakeWords.setText(Settings.wakeWordsText(this))
+        cbGrammarOnly.isChecked = Settings.grammarOnly(this)
 
         sbSensitivity.max = 80
         sbSensitivity.progress = Math.round((Settings.sensitivity(this) - 0.1f) * 100f).coerceIn(0, 80)
@@ -139,6 +142,12 @@ class SettingsActivity : AppCompatActivity() {
             if (!loading) {
                 Settings.setWakeWordsText(this, it?.toString().orEmpty())
                 configDirty = true
+            }
+        }
+        cbGrammarOnly.setOnCheckedChangeListener { _, checked ->
+            if (!loading) {
+                Settings.setGrammarOnly(this, checked)
+                configDirty = true // 닫을 때 VoiceService.reload → 호출어 엔진이 Grammar/일반 모드로 다시 시작
             }
         }
         etEndRegex.doAfterTextChanged {
@@ -260,7 +269,10 @@ class SettingsActivity : AppCompatActivity() {
     }
 
     private fun confirmDownloadModel() {
-        if (modelBusy) return
+        if (modelBusy || ModelManager.isDownloading()) {
+            Toast.makeText(this, "이미 다운로드 중이에요 — 끝날 때까지 기다려 주세요.", Toast.LENGTH_SHORT).show()
+            return
+        }
         AlertDialog.Builder(this)
             .setTitle("한국어 모델 받기")
             .setMessage(
@@ -276,10 +288,11 @@ class SettingsActivity : AppCompatActivity() {
         modelBusy = busy
         btnModelDownload.isEnabled = !busy
         btnModelPickZip.isEnabled = !busy
+        btnModelDownload.text = if (busy) "다운로드 중… (끝날 때까지 기다려 주세요)" else "한국어 모델 받기 (약 83MB · Wi-Fi 권장)"
     }
 
     private fun startModelDownload() {
-        if (modelBusy) return
+        if (modelBusy || ModelManager.isDownloading()) return
         setModelBusy(true)
         pbModel.isIndeterminate = false
         pbModel.progress = 0

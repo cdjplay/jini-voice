@@ -88,6 +88,20 @@
             android:minLines="2"
             android:textSize="16sp" />
 
+        <CheckBox
+            android:id="@+id/cbGrammarOnly"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="10dp"
+            android:text="호출어 전용 모드 (Grammar, 권장 · 기본 ON)" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="켜면 Vosk가 호출어 후보 단어만 듣도록 검색 범위를 좁혀 오인식을 줄여요. TV 소리처럼 다른 말은 확정 결과의 신뢰 점수로 걸러요. 끄면 전체 단어로 듣는 일반 모드(오픈 어휘)와 비교할 수 있어요."
+            android:textColor="@color/text_muted"
+            android:textSize="12sp" />
+
         <TextView
             android:id="@+id/tvSensitivity"
             android:layout_width="match_parent"
