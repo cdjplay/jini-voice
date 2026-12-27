@@ -87,21 +87,26 @@ data class GrammarResult(
  * - v2.0 장문 속 강한 진짜 호출 예외 통과:
  *   · TV 가 앞에서 떠들던 직후에는 진짜 호출어도 앞쪽 TV 단어가 붙어 19~25단어 장문이 된다
  *     (실측 15:37:13 25단어 · 발화 6,862 · +25.8dB / 15:39:05 19단어 · 발화 9,416 · +29.4dB).
- *   · 장문 속 부분일치라도 dB 게이트 ON 이고 utterRms >= LONG_PARTIAL_OVERRIDE_MIN_RMS(4000) +
+ *   · 장문 속 부분일치라도 dB 게이트 ON 이고 utterRms >= LONG_PARTIAL_OVERRIDE_MIN_RMS(2800) +
  *     deltaDb >= LONG_PARTIAL_OVERRIDE_MIN_DELTA_DB(+15.0dB) 이면 '장문 강한 호출 예외 통과'로 허용한다.
  *     (로그: [호출어] [전용] 장문 예외 통과 "{phrase}" — 단어 {N}개 · 발화={utt} · +{delta}dB (배경={bg}))
- *   · 그 외(발화 < 4000 또는 +15dB 미만 또는 dB 게이트 OFF)는 기존대로 장문 속 부분일치 거부
+ *   · 그 외(발화 < 2800 또는 +15dB 미만 또는 dB 게이트 OFF)는 기존대로 장문 속 부분일치 거부
  *     (TV 오탐 15:25:51 14단어 · 발화 1,419 는 100% 차단 유지).
  * - v2.1 중간 인식(partial)에서 강한 진짜 호출 즉시 깨우기:
  *   · 실측 15:53:05 partial "뚱이 대답" → 1초 뒤 확정 "오늘 그래서" 로 TV 소리에 덮여 사라짐.
  *     (15:55:08 8단어 "… 뚱이 대답" · 15:55:43 3단어 "오고 뚱이 대답" 도 확정 전에 TV 가 덮음)
  *   · partial 결과 JSON 의 partial 텍스트에서도 findContiguousPhrase 와 같은 규칙(연속 구문)으로 호출어를 찾는다.
  *     partial 에는 단어별 conf 가 없으므로 확률 점수 대신 안전 조건을 모두 만족할 때만 즉시 깨운다:
- *       dB 게이트 ON · utterRms >= PARTIAL_INSTANT_MIN_RMS(4000) · deltaDb >= PARTIAL_INSTANT_MIN_DELTA_DB(+15.0dB)
+ *       dB 게이트 ON · utterRms >= PARTIAL_INSTANT_MIN_RMS(2800) · deltaDb >= PARTIAL_INSTANT_MIN_DELTA_DB(+15.0dB)
  *       · 쿨다운(설정 기본 2.5초) 준수 — 단어 수 제한 없음(8단어 partial 도 구출, 약한 TV 1,419 는 차단).
  *   · 통과 로그: [호출어] [전용] 중간인식 즉시 통과 "{phrase}" (전체: "{partial}") — 발화={utt} · +{delta}dB (배경={bg})
- *   · 보류 로그(발화 >= 1000 일 때 한 발화 구간 1줄): [호출어] [전용] 중간인식 보류 "{phrase}" — 발화 부족 (발화={utt} < 4000, +{delta}dB)
+ *   · 보류 로그(발화 >= 1000 일 때 한 발화 구간 1줄): [호출어] [전용] 중간인식 보류 "{phrase}" — 발화 부족 (발화={utt} < 2800, +{delta}dB)
  *   · 같은 문장의 확정(final) 결과가 뒤따라 와도 쿨다운(기본 2.5초) 안에는 확정 경로에서도 중복으로 깨우지 않는다.
+ * - v2.2 중간인식 즉시 · 장문 예외 발화 RMS 기준 4000 → 2800 정밀 하향:
+ *   · 실측 16:17:19 진짜 호출 partial "뚱이 대답" 발화 3,407(+30.6dB) · 16:10:46 중간인식 발화 3,523(+23.8dB) 이
+ *     4,000 기준에서 보류됨 (TV 오탐 15:25:51 발화 1,419 와 진짜 호출 사이 — 1,419 << 2,800 << 3,407).
+ *   · PARTIAL_INSTANT_MIN_RMS · LONG_PARTIAL_OVERRIDE_MIN_RMS 를 2800 으로 낮췄다.
+ *     deltaDb >= +15.0dB · 쿨다운 2.5초 · MIN_UTTERANCE_RMS 2500 · MAX_PARTIAL_WORDS 5 는 그대로.
  */
 class VoskWakeEngine(
     private val context: Context,
@@ -154,14 +159,14 @@ class VoskWakeEngine(
         const val MIN_UTTERANCE_RMS = 2500
 
         // ── v2.0: 장문 속 강한 진짜 호출 예외 통과 ──
-        /** v2.0: 장문 속 부분일치라도 이 발화 RMS 이상이면 강한 진짜 호출로 보고 예외 허용 (실측 진짜 호출 5,070~12,974 vs TV 1,419) */
-        const val LONG_PARTIAL_OVERRIDE_MIN_RMS = 4000
+        /** v2.2: 장문 속 부분일치라도 이 발화 RMS 이상이면 강한 진짜 호출로 보고 예외 허용 (4000 → 2800, 실측 1,419 TV << 2,800 << 3,407 호출) */
+        const val LONG_PARTIAL_OVERRIDE_MIN_RMS = 2800
         /** v2.0: 장문 예외에 필요한 배경 대비 최소 상대 음량 dB (실측 진짜 호출 +25.8~+38.9dB vs TV +21.0dB) */
         const val LONG_PARTIAL_OVERRIDE_MIN_DELTA_DB = 15.0
 
         // ── v2.1: 중간 인식(partial) 강한 진짜 호출 즉시 깨우기 ──
-        /** v2.1: partial 즉시 통과에 필요한 최소 발화 RMS (실측 진짜 호출 5,070~12,974 vs TV 1,419) */
-        const val PARTIAL_INSTANT_MIN_RMS = 4000
+        /** v2.2: partial 즉시 통과에 필요한 최소 발화 RMS (4000 → 2800, 실측 보류 16:17:19 3,407 · 16:10:46 3,523 vs TV 1,419) */
+        const val PARTIAL_INSTANT_MIN_RMS = 2800
         /** v2.1: partial 즉시 통과에 필요한 배경 대비 최소 상대 음량 dB */
         const val PARTIAL_INSTANT_MIN_DELTA_DB = 15.0
         /** v2.1: '중간인식 보류' 로그를 남기는 최소 발화 RMS — 이보다 작으면 조용히 스킵 (로그 폭주 방지) */
@@ -584,7 +589,7 @@ class VoskWakeEngine(
                     //   실측 15:53:05 partial "뚱이 대답" → 1초 뒤 확정은 TV 에 덮여 사라짐.
                     //   15:55:08 8단어 "… 뚱이 대답" · 15:55:43 3단어 "오고 뚱이 대답" 도 확정 전에 덮임.
                     //   partial 에는 단어별 conf 가 없으므로 findContiguousPhrase 와 같은 규칙으로 구문을 찾고,
-                    //   안전 조건(dB 게이트 ON · 발화 RMS ≥ 4000 · 배경 대비 +15.0dB 이상 · 쿨다운)을
+                    //   안전 조건(dB 게이트 ON · 발화 RMS ≥ 2800 · 배경 대비 +15.0dB 이상 · 쿨다운)을
                     //   모두 만족할 때만 즉시 깨운다 — 단어 수 제한은 두지 않는다(약한 TV 1,419 는 그대로 차단).
                     val partialResult = GrammarResult(cand, emptyList(), Double.NaN, 0)
                     val match = findContiguousPhrase(plan, partialResult) ?: return
@@ -597,7 +602,7 @@ class VoskWakeEngine(
                     // 1) dB 게이트 ON 일 때만 중간인식 즉시 감지를 적용한다 (기본 ON)
                     if (!dbGateEnabled) return
 
-                    // 2) 발화 음량 가드 — utterRms ≥ 4000 이고 배경 대비 deltaDb ≥ +15.0dB
+                    // 2) 발화 음량 가드 — utterRms ≥ 2800 이고 배경 대비 deltaDb ≥ +15.0dB
                     val strongPartial = utterRms >= PARTIAL_INSTANT_MIN_RMS.toDouble() &&
                         deltaDb >= PARTIAL_INSTANT_MIN_DELTA_DB
                     if (!strongPartial) {
@@ -696,7 +701,7 @@ class VoskWakeEngine(
 
                     // v1.9: TV 장문 오탐 차단 — 전체 문장(result[])이 최대 5단어를 넘으면 '장문 속 부분일치'로 즉시 거부.
                     //       완전 일치(단어 수 == 호출어 구문 단어 수, 예: "뚱이 대답" 2단어)는 그대로 통과한다.
-                    // v2.0: 다만 dB 게이트 ON 이고 발화가 충분히 크며(≥4000) 배경 대비 +15.0dB 이상이면
+                    // v2.0: 다만 dB 게이트 ON 이고 발화가 충분히 크며(≥2800) 배경 대비 +15.0dB 이상이면
                     //       TV 단어가 앞에 붙은 진짜 호출로 보고 '장문 예외 통과'로 허용한다.
                     //       (실측 25단어 6,862 · +25.8dB / 19단어 9,416 · +29.4dB 통과 · TV 14단어 1,419 차단)
                     val totalWords = totalWordCount(parsed)
