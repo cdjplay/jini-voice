@@ -300,6 +300,64 @@
             android:layout_height="wrap_content"
             android:text="재부팅·앱 업데이트 후 자동 시작" />
 
+        <!-- 6. 마이크 입력 · 진단 로그 (v1.1) -->
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="22dp"
+            android:text="6. 마이크 입력 · 진단 로그"
+            android:textColor="@color/section_title"
+            android:textSize="16sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:text="마이크 입력 방식"
+            android:textColor="@color/text_main"
+            android:textSize="14sp" />
+
+        <RadioGroup
+            android:id="@+id/rgMicSource"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical">
+
+            <RadioButton
+                android:id="@+id/rbMicNormal"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="일반 마이크 (권장)" />
+
+            <RadioButton
+                android:id="@+id/rbMicVoice"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="음성 인식용" />
+        </RadioGroup>
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="기본은 일반 마이크(MIC)예요. 호출어에 반응이 없거나 로그에 '소리 입력 0'이 보이면 '음성 인식용(VOICE_RECOGNITION)'으로 바꿔 보세요."
+            android:textColor="@color/text_muted"
+            android:textSize="12sp" />
+
+        <CheckBox
+            android:id="@+id/cbVoskLog"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="10dp"
+            android:text="Vosk 들은 말 로그 표시 (들은 말 · 마이크 볼륨 진단 · 기본 켜짐)" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="마이크 점검 로그는 녹음 시작 2초 뒤 1회, 그다음 15초마다 입력 상태가 바뀔 때만 남아요(정상 / 소리 입력 0)."
+            android:textColor="@color/text_muted"
+            android:textSize="12sp" />
+
         <TextView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"

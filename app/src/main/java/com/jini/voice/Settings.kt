@@ -15,7 +15,9 @@ data class AppConfig(
     val ttsRate: Float,
     val playEndSound: Boolean,
     val wakeLock: Boolean,
-    val autoStart: Boolean
+    val autoStart: Boolean,
+    val micSource: String,
+    val voskLog: Boolean
 )
 
 /** SharedPreferences 저장소 — 비밀값(토큰)은 이 폰 앱 내부에만 저장된다. */
@@ -28,6 +30,11 @@ object Settings {
     const val DEFAULT_SENSITIVITY = 0.55f
     const val DEFAULT_COOLDOWN = 2.5f
     const val DEFAULT_TTS_RATE = 1.0f
+
+    // 마이크 입력 소스 — 기본은 일반 마이크(MIC), 설정에서 음성 인식용(VOICE_RECOGNITION)으로 변경 가능
+    const val MIC_SOURCE_MIC = "mic"
+    const val MIC_SOURCE_VOICE = "voice"
+    const val DEFAULT_MIC_SOURCE = MIC_SOURCE_MIC
 
     private fun sp(context: Context): SharedPreferences =
         context.applicationContext.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
@@ -107,6 +114,27 @@ object Settings {
         sp(context).edit().putBoolean("auto_start", value).apply()
     }
 
+    /** "mic"(MediaRecorder.AudioSource.MIC, 기본) 또는 "voice"(VOICE_RECOGNITION) */
+    fun micSource(context: Context): String {
+        val v = sp(context).getString("mic_source", DEFAULT_MIC_SOURCE) ?: DEFAULT_MIC_SOURCE
+        return if (v == MIC_SOURCE_VOICE) MIC_SOURCE_VOICE else MIC_SOURCE_MIC
+    }
+
+    fun setMicSource(context: Context, value: String) {
+        val v = if (value == MIC_SOURCE_VOICE) MIC_SOURCE_VOICE else MIC_SOURCE_MIC
+        sp(context).edit().putString("mic_source", v).apply()
+    }
+
+    fun micSourceLabel(value: String): String =
+        if (value == MIC_SOURCE_VOICE) "음성 인식용(VOICE_RECOGNITION)" else "일반 마이크(MIC)"
+
+    /** Vosk 가 들은 말을 [Vosk] 로그로 표시 (기본 ON) */
+    fun voskLog(context: Context): Boolean = sp(context).getBoolean("vosk_log", true)
+
+    fun setVoskLog(context: Context, value: Boolean) {
+        sp(context).edit().putBoolean("vosk_log", value).apply()
+    }
+
     /** 8095 대화 문맥 유지용 세션 ID (설치 후 한 번 만들어 계속 사용) */
     fun sessionId(context: Context): String {
         val s = sp(context)
@@ -127,6 +155,8 @@ object Settings {
         ttsRate = ttsRate(context),
         playEndSound = playEndSound(context),
         wakeLock = wakeLock(context),
-        autoStart = autoStart(context)
+        autoStart = autoStart(context),
+        micSource = micSource(context),
+        voskLog = voskLog(context)
     )
 }

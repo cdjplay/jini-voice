@@ -320,7 +320,7 @@ class VoiceService : Service() {
         LogBus.add(
             "호출어",
             "Vosk 호출어 대기 시작 — 호출어 " + cfg.wakeWords.size + "개, 민감도 " + fmt(cfg.sensitivity, 2) +
-                ", 쿨다운 " + fmt(cfg.cooldownSec, 1) + "초"
+                ", 쿨다운 " + fmt(cfg.cooldownSec, 1) + "초, 마이크 " + Settings.micSourceLabel(cfg.micSource)
         )
         main.removeCallbacks(wakeStableCheck)
         main.postDelayed(wakeStableCheck, 10000L)

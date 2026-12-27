@@ -11,6 +11,8 @@ import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.ProgressBar
+import android.widget.RadioButton
+import android.widget.RadioGroup
 import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
@@ -44,6 +46,10 @@ class SettingsActivity : AppCompatActivity() {
     private lateinit var btnBattery: Button
     private lateinit var cbWakeLock: CheckBox
     private lateinit var cbAutoStart: CheckBox
+    private lateinit var rgMicSource: RadioGroup
+    private lateinit var rbMicNormal: RadioButton
+    private lateinit var rbMicVoice: RadioButton
+    private lateinit var cbVoskLog: CheckBox
     private lateinit var btnDone: Button
 
     private var loading = true
@@ -81,6 +87,10 @@ class SettingsActivity : AppCompatActivity() {
         btnBattery = findViewById(R.id.btnBattery)
         cbWakeLock = findViewById(R.id.cbWakeLock)
         cbAutoStart = findViewById(R.id.cbAutoStart)
+        rgMicSource = findViewById(R.id.rgMicSource)
+        rbMicNormal = findViewById(R.id.rbMicNormal)
+        rbMicVoice = findViewById(R.id.rbMicVoice)
+        cbVoskLog = findViewById(R.id.cbVoskLog)
         btnDone = findViewById(R.id.btnDone)
 
         loadValues()
@@ -104,6 +114,11 @@ class SettingsActivity : AppCompatActivity() {
         cbEndSound.isChecked = Settings.playEndSound(this)
         cbWakeLock.isChecked = Settings.wakeLock(this)
         cbAutoStart.isChecked = Settings.autoStart(this)
+
+        // 마이크 입력 방식 (기본: 일반 마이크 MIC)
+        val micSource = Settings.micSource(this)
+        if (micSource == Settings.MIC_SOURCE_VOICE) rbMicVoice.isChecked = true else rbMicNormal.isChecked = true
+        cbVoskLog.isChecked = Settings.voskLog(this)
         updateSliderLabels()
     }
 
@@ -180,6 +195,17 @@ class SettingsActivity : AppCompatActivity() {
         }
         cbAutoStart.setOnCheckedChangeListener { _, checked ->
             if (!loading) Settings.setAutoStart(this, checked)
+        }
+
+        rgMicSource.setOnCheckedChangeListener { _, checkedId ->
+            if (!loading) {
+                val value = if (checkedId == R.id.rbMicVoice) Settings.MIC_SOURCE_VOICE else Settings.MIC_SOURCE_MIC
+                Settings.setMicSource(this, value)
+                configDirty = true // 닫을 때 VoiceService.reload → 호출어 엔진이 새 입력 소스로 다시 시작
+            }
+        }
+        cbVoskLog.setOnCheckedChangeListener { _, checked ->
+            if (!loading) Settings.setVoskLog(this, checked)
         }
 
         btnTtsSettings.setOnClickListener { openTtsSettings() }

@@ -1,11 +1,13 @@
 package com.jini.voice
 
+import android.os.SystemClock
 import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.net.HttpURLConnection
 import java.net.SocketTimeoutException
 import java.net.URL
+import java.util.Locale
 
 /**
  * 8095 음성 API 호출 결과
@@ -25,10 +27,17 @@ data class JiniReply(
  *   Content-Type: application/json
  *   {"text": "...", "session_id": "..."}
  * 응답: {"ok": true, "reply": "..."} — reply / text / message 중 있는 값을 사용
+ *
+ * v1.1: 오류 메시지에 실제 걸린 시간(ms/초)과 어느 단계(connect/send/read)에서
+ * 시간 초과가 났는지, HTTP 응답 본문·예외 메시지를 그대로 남긴다.
  */
 object JiniClient {
-    const val CONNECT_TIMEOUT_MS = 8000
+    const val CONNECT_TIMEOUT_MS = 10000
     const val READ_TIMEOUT_MS = 45000
+
+    private const val STAGE_CONNECT = "연결(connect)"
+    private const val STAGE_SEND = "요청 전송(send)"
+    private const val STAGE_READ = "응답(read)"
 
     fun ask(baseUrl: String, token: String, text: String, sessionId: String): JiniReply {
         val trimmedToken = token.trim()
@@ -42,6 +51,8 @@ object JiniClient {
         val endpoint = base.trimEnd('/') + "/voice"
         val payload = JSONObject().put("text", text).put("session_id", sessionId).toString()
         var conn: HttpURLConnection? = null
+        val startedAt = SystemClock.elapsedRealtime()
+        var stage = STAGE_CONNECT
         try {
             val c = URL(endpoint).openConnection() as HttpURLConnection
             conn = c
@@ -54,42 +65,62 @@ object JiniClient {
             c.setRequestProperty("Accept", "application/json")
             val bytes = payload.toByteArray(Charsets.UTF_8)
             c.setFixedLengthStreamingMode(bytes.size)
+
+            // 연결 단계를 분리해 connect 제한 초과인지 read 제한 초과인지 구분한다
+            stage = STAGE_CONNECT
+            c.connect()
+            stage = STAGE_SEND
             c.outputStream.use { out ->
                 out.write(bytes)
                 out.flush()
             }
+            stage = STAGE_READ
             val code = c.responseCode
             val stream = if (code in 200..299) c.inputStream else c.errorStream
             val raw = stream?.let { s ->
                 BufferedReader(InputStreamReader(s, Charsets.UTF_8)).use { r -> r.readText() }
             }.orEmpty()
+            val elapsed = elapsedText(SystemClock.elapsedRealtime() - startedAt)
             when {
                 code == 401 -> return JiniReply(
-                    false, "", "토큰이 맞지 않아요 (HTTP 401).",
+                    false, "", "토큰이 맞지 않아요 (HTTP 401 · " + elapsed + ").",
                     "토큰이 맞지 않아요. 설정을 확인해 주세요."
                 )
                 code == 429 -> return JiniReply(
-                    false, "", "로그인 실패가 많아 잠시 막혔어요 (HTTP 429).",
+                    false, "", "로그인 실패가 많아 잠시 막혔어요 (HTTP 429 · " + elapsed + ").",
                     "잠시 후에 다시 시도해 주세요."
                 )
                 code == 403 -> return JiniReply(
-                    false, "", "8095가 허용하지 않았어요 (HTTP 403).",
+                    false, "", "8095가 허용하지 않았어요 (HTTP 403 · " + elapsed + ").",
                     "접속이 허용되지 않았어요. 설정을 확인해 주세요."
                 )
                 code !in 200..299 -> return JiniReply(
-                    false, "", "8095 응답 오류 (HTTP " + code + ")",
+                    false, "",
+                    "8095 응답 오류 (HTTP " + code + " · " + elapsed + "): " + raw.trim().take(200),
                     "잠시 후에 다시 말해 주세요."
                 )
             }
             return parseBody(raw)
         } catch (e: SocketTimeoutException) {
+            val elapsedMs = SystemClock.elapsedRealtime() - startedAt
+            val where = when (stage) {
+                STAGE_CONNECT -> STAGE_CONNECT + " 제한 " + CONNECT_TIMEOUT_MS / 1000 + "초"
+                STAGE_SEND -> STAGE_SEND + " 중"
+                else -> STAGE_READ + " 제한 " + READ_TIMEOUT_MS / 1000 + "초"
+            }
+            val detail = e.message ?: e.javaClass.simpleName
             return JiniReply(
-                false, "", "8095 응답 시간 초과 (read " + READ_TIMEOUT_MS / 1000 + "초)",
+                false, "",
+                "8095 시간 초과 — " + where + ", 실제 " + elapsedText(elapsedMs) + " (" + detail + ")",
                 "대답이 너무 늦어서 그만 들을게요. 다시 말해 주세요."
             )
         } catch (e: Exception) {
+            val elapsedMs = SystemClock.elapsedRealtime() - startedAt
+            val detail = (e.message ?: "").ifBlank { e.javaClass.simpleName }
             return JiniReply(
-                false, "", "8095 연결 실패: " + e.javaClass.simpleName + " " + (e.message ?: ""),
+                false, "",
+                "8095 연결 실패 — " + stage + ", 실제 " + elapsedText(elapsedMs) + ": " +
+                    e.javaClass.simpleName + " " + detail,
                 "연결하지 못했어요. 와이파이와 설정을 확인해 주세요."
             )
         } finally {
@@ -100,6 +131,11 @@ object JiniClient {
             }
         }
     }
+
+    /** 실제 걸린 시간을 ms/초로 표시 (예: 812ms → "812ms (0.8초)") */
+    private fun elapsedText(ms: Long): String =
+        if (ms < 1000) ms.toString() + "ms"
+        else String.format(Locale.US, "%.1f초(%dms)", ms / 1000.0, ms)
 
     private fun normalizeBaseUrl(input: String): String {
         if (input.isEmpty()) return ""
