@@ -1,0 +1,846 @@
+package com.jini.voice
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.os.PowerManager
+import android.os.SystemClock
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
+import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
+import java.util.Locale
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+
+/**
+ * 지니 음성비서 상시 대기 서비스
+ *
+ * 흐름: Vosk 호출어 대기 → 감지 → TTS("네") → SpeechRecognizer(ko-KR)
+ *      → 8095 POST /voice → TTS 답변 → 다시 SpeechRecognizer (연속 대화)
+ *      → 종료어/무음 초과 → 종료음(lamp_end.mp3) → Vosk 호출어 대기
+ */
+class VoiceService : Service() {
+
+    companion object {
+        const val ACTION_START = "com.jini.voice.action.START"
+        const val ACTION_STOP = "com.jini.voice.action.STOP"
+        const val ACTION_TALK_NOW = "com.jini.voice.action.TALK_NOW"
+        const val ACTION_TOGGLE_PAUSE = "com.jini.voice.action.TOGGLE_PAUSE"
+        const val ACTION_RELOAD = "com.jini.voice.action.RELOAD"
+
+        const val CHANNEL_ID = "jini_voice_status"
+        const val NOTIF_ID = 1001
+
+        private const val MAX_SILENCE_RETRIES = 2
+        private const val RECOG_TIMEOUT_MS = 20000L
+        private const val WATCHDOG_MS = 30000L
+        private const val THINKING_TIMEOUT_MS = 70000L
+        private const val END_SOUND_TIMEOUT_MS = 12000L
+        private const val BACKOFF_MIN_MS = 2000L
+        private const val BACKOFF_MAX_MS = 120000L
+        private const val WAKE_LOCK_TIMEOUT_MS = 30 * 60 * 1000L
+
+        fun start(context: Context) {
+            val i = Intent(context.applicationContext, VoiceService::class.java).setAction(ACTION_START)
+            ContextCompat.startForegroundService(context.applicationContext, i)
+        }
+
+        fun stop(context: Context) {
+            val app = context.applicationContext
+            val i = Intent(app, VoiceService::class.java).setAction(ACTION_STOP)
+            try {
+                app.startService(i)
+            } catch (t: Throwable) {
+                app.stopService(Intent(app, VoiceService::class.java))
+            }
+        }
+
+        fun talkNow(context: Context) {
+            val i = Intent(context.applicationContext, VoiceService::class.java).setAction(ACTION_TALK_NOW)
+            ContextCompat.startForegroundService(context.applicationContext, i)
+        }
+
+        /** 서비스가 켜져 있을 때만 호출 (설정 변경 반영) */
+        fun reload(context: Context) {
+            val app = context.applicationContext
+            val i = Intent(app, VoiceService::class.java).setAction(ACTION_RELOAD)
+            try {
+                app.startService(i)
+            } catch (t: Throwable) {
+                // 무시
+            }
+        }
+    }
+
+    private val main = Handler(Looper.getMainLooper())
+    private var speaker: Speaker? = null
+    private var wakeEngine: VoskWakeEngine? = null
+    private var recognizer: SpeechRecognizer? = null
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var executor: ExecutorService? = null
+
+    private var foregroundStarted = false
+    private var running = false
+    private var paused = false
+    private var conversation = false
+    private var listeningActive = false
+
+    private var turnGen = 0
+    private var requestSeq = 0
+    private var silenceRetries = 0
+    private var lastWakeAt = 0L
+    private var backoffMs = BACKOFF_MIN_MS
+
+    private var phase: VoicePhase = VoicePhase.STOPPED
+    private lateinit var config: AppConfig
+
+    private var wakeRetryRunnable: Runnable? = null
+    private var recognitionTimeout: Runnable? = null
+    private var thinkingStartedAt = 0L
+    private var endSoundStartedAt = 0L
+
+    // ───────────────────────────── 생명주기 ─────────────────────────────
+
+    override fun onCreate() {
+        super.onCreate()
+        LogBus.init(this)
+        createNotificationChannel()
+        speaker = Speaker(this)
+        executor = Executors.newSingleThreadExecutor()
+        config = Settings.get(this)
+        wakeEngine = VoskWakeEngine(
+            applicationContext,
+            { text, isFinal -> main.post { handleWakeText(text, isFinal) } },
+            { message -> main.post { handleWakeError(message) } }
+        )
+        LogBus.add("서비스", "서비스 준비 완료")
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action ?: ACTION_START) {
+            ACTION_START -> handleStart(talkNow = false)
+            ACTION_TALK_NOW -> handleStart(talkNow = true)
+            ACTION_STOP -> stopEverything()
+            ACTION_TOGGLE_PAUSE -> togglePause()
+            ACTION_RELOAD -> reloadConfig()
+            else -> handleStart(talkNow = false)
+        }
+        return START_STICKY
+    }
+
+    override fun onDestroy() {
+        turnGen++
+        running = false
+        foregroundStarted = false
+        main.removeCallbacksAndMessages(null)
+        try {
+            wakeEngine?.release()
+        } catch (t: Throwable) {
+            // 무시
+        }
+        destroyRecognizer()
+        try {
+            speaker?.shutdown()
+        } catch (t: Throwable) {
+            // 무시
+        }
+        releaseWakeLock()
+        try {
+            executor?.shutdownNow()
+        } catch (t: Throwable) {
+            // 무시
+        }
+        AppState.serviceRunning = false
+        AppState.update(VoicePhase.STOPPED, "꺼져 있음")
+        super.onDestroy()
+    }
+
+    // ───────────────────────────── 시작/정지/일시중지 ─────────────────────────────
+
+    private fun handleStart(talkNow: Boolean) {
+        config = Settings.get(this)
+        if (!running) {
+            val notif = buildNotification("준비 중…", VoicePhase.IDLE)
+            try {
+                startForegroundCompat(notif)
+            } catch (t: Throwable) {
+                LogBus.add("서비스", "포그라운드 시작 실패: " + t.javaClass.simpleName + " " + (t.message ?: ""))
+                AppState.update(VoicePhase.ERROR, "알림 권한과 배터리 설정을 확인해 주세요")
+                stopSelf()
+                return
+            }
+            running = true
+            paused = false
+            foregroundStarted = true
+            AppState.serviceRunning = true
+            acquireWakeLockIfNeeded()
+            main.removeCallbacks(watchdog)
+            main.postDelayed(watchdog, WATCHDOG_MS)
+            LogBus.add("서비스", "지니 음성비서 시작" + (if (talkNow) " (지금 바로 말하기)" else ""))
+        }
+        if (talkNow) {
+            paused = false
+            beginConversation()
+        } else if (paused) {
+            paused = false
+            LogBus.add("서비스", "다시 듣기 시작")
+            startWakeOrIdle()
+        } else if (!conversation && phase != VoicePhase.WAKEWORD) {
+            startWakeOrIdle()
+        } else {
+            updateNotification()
+        }
+    }
+
+    private fun stopEverything() {
+        LogBus.add("서비스", "정지")
+        turnGen++
+        running = false
+        paused = false
+        conversation = false
+        listeningActive = false
+        cancelRecognitionTimeout()
+        cancelWakeRetry()
+        main.removeCallbacks(watchdog)
+        try {
+            wakeEngine?.stop()
+        } catch (t: Throwable) {
+            // 무시
+        }
+        destroyRecognizer()
+        speaker?.stopSpeaking()
+        speaker?.stopEndSound()
+        releaseWakeLock()
+        AppState.serviceRunning = false
+        setPhase(VoicePhase.STOPPED, "꺼져 있음")
+        stopForegroundCompat()
+        stopSelf()
+    }
+
+    private fun togglePause() {
+        if (!running) return
+        if (!paused) {
+            paused = true
+            turnGen++
+            conversation = false
+            listeningActive = false
+            cancelRecognitionTimeout()
+            cancelWakeRetry()
+            try {
+                wakeEngine?.stop()
+            } catch (t: Throwable) {
+                // 무시
+            }
+            destroyRecognizer()
+            speaker?.stopSpeaking()
+            speaker?.stopEndSound()
+            LogBus.add("서비스", "일시 중지")
+            setPhase(VoicePhase.PAUSED, "일시 중지됨 — 알림의 '다시 듣기'를 누르면 재개")
+        } else {
+            paused = false
+            LogBus.add("서비스", "다시 듣기 시작")
+            startWakeOrIdle()
+        }
+    }
+
+    private fun reloadConfig() {
+        config = Settings.get(this)
+        LogBus.add("서비스", "설정을 다시 불러왔어요")
+        if (!running) return
+        if (Settings.wakeLock(this)) acquireWakeLockIfNeeded() else releaseWakeLock()
+        if (paused || conversation) return
+        cancelWakeRetry()
+        backoffMs = BACKOFF_MIN_MS
+        startWakeOrIdle()
+    }
+
+    // ───────────────────────────── 호출어 대기 ─────────────────────────────
+
+    private fun stopWakeForIdle() {
+        cancelWakeRetry()
+        try {
+            wakeEngine?.stop()
+        } catch (t: Throwable) {
+            // 무시
+        }
+    }
+
+    private fun startWakeOrIdle() {
+        if (!running) return
+        if (paused) {
+            setPhase(VoicePhase.PAUSED, "일시 중지됨 — 알림의 '다시 듣기'를 누르면 재개")
+            return
+        }
+        config = Settings.get(this)
+        if (!ModelManager.isReady(this)) {
+            stopWakeForIdle()
+            setPhase(VoicePhase.IDLE, "모델 없음 — 설정에서 '한국어 모델 받기'를 눌러 주세요 ('지금 바로 말하기'는 바로 가능)")
+            LogBus.add("서비스", "Vosk 한국어 모델이 아직 없어요. 설정 → '한국어 모델 받기'(약 83MB)를 눌러 주세요.")
+            return
+        }
+        if (config.wakeWords.isEmpty()) {
+            stopWakeForIdle()
+            setPhase(VoicePhase.IDLE, "호출어가 비어 있어요 — 설정에서 호출어를 입력해 주세요")
+            LogBus.add("서비스", "호출어 목록이 비어 있어요. 설정에서 호출어를 입력해 주세요.")
+            return
+        }
+        startWakeEngine()
+    }
+
+    private fun startWakeEngine() {
+        if (!running || paused || conversation) return
+        val cfg = Settings.get(this)
+        config = cfg
+        if (!ModelManager.isReady(this) || cfg.wakeWords.isEmpty()) {
+            startWakeOrIdle()
+            return
+        }
+        cancelWakeRetry()
+        try {
+            wakeEngine?.stop()
+        } catch (t: Throwable) {
+            // 무시
+        }
+        setPhase(VoicePhase.WAKEWORD, "호출어를 기다리는 중… (" + cfg.wakeWords.joinToString(", ") + ")")
+        wakeEngine?.start()
+        LogBus.add(
+            "호출어",
+            "Vosk 호출어 대기 시작 — 호출어 " + cfg.wakeWords.size + "개, 민감도 " + fmt(cfg.sensitivity, 2) +
+                ", 쿨다운 " + fmt(cfg.cooldownSec, 1) + "초"
+        )
+        main.removeCallbacks(wakeStableCheck)
+        main.postDelayed(wakeStableCheck, 10000L)
+    }
+
+    private val wakeStableCheck = Runnable {
+        if (running && !paused && !conversation && phase == VoicePhase.WAKEWORD) {
+            backoffMs = BACKOFF_MIN_MS
+        }
+    }
+
+    private fun handleWakeText(text: String, isFinal: Boolean) {
+        if (!running || paused || conversation || phase != VoicePhase.WAKEWORD) return
+        val cfg = config
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastWakeAt < (cfg.cooldownSec * 1000f).toLong()) return
+        val matched = WakeMatcher.match(text, cfg.wakeWords, cfg.sensitivity)
+        if (matched == null) return
+        lastWakeAt = now
+        LogBus.add("호출어", "감지! \"" + text + "\" → [" + matched + "]")
+        beginConversation()
+    }
+
+    private fun handleWakeError(message: String) {
+        if (!running || conversation) return
+        LogBus.add("호출어", "오류: " + message)
+        try {
+            wakeEngine?.stop()
+        } catch (t: Throwable) {
+            // 무시
+        }
+        if (paused) return
+        val lower = message.lowercase(Locale.US)
+        if (lower.contains("model") || message.contains("모델")) {
+            setPhase(VoicePhase.IDLE, "모델을 읽지 못했어요 — 설정에서 '한국어 모델 받기'를 다시 눌러 주세요")
+            return
+        }
+        scheduleWakeRetry()
+    }
+
+    private fun scheduleWakeRetry() {
+        cancelWakeRetry()
+        if (!running || paused || conversation) return
+        val delay = backoffMs
+        backoffMs = Math.min(BACKOFF_MAX_MS, backoffMs * 2)
+        setPhase(VoicePhase.ERROR, "호출어 엔진 오류 — " + fmt(delay / 1000f, 0) + "초 뒤 자동 재시작")
+        val r = Runnable {
+            wakeRetryRunnable = null
+            if (running && !paused && !conversation) startWakeOrIdle()
+        }
+        wakeRetryRunnable = r
+        main.postDelayed(r, delay)
+        LogBus.add("호출어", (delay / 1000L).toString() + "초 뒤 자동 재시작 예약")
+    }
+
+    private fun cancelWakeRetry() {
+        wakeRetryRunnable?.let { main.removeCallbacks(it) }
+        wakeRetryRunnable = null
+    }
+
+    // ───────────────────────────── 대화 루프 ─────────────────────────────
+
+    private fun isTurnActive(gen: Int): Boolean = running && !paused && conversation && gen == turnGen
+
+    private fun beginConversation() {
+        if (!running) return
+        config = Settings.get(this)
+        val cfg = config
+        turnGen++
+        val gen = turnGen
+        conversation = true
+        listeningActive = false
+        silenceRetries = 0
+        cancelRecognitionTimeout()
+        cancelWakeRetry()
+        main.removeCallbacks(wakeStableCheck)
+        try {
+            wakeEngine?.stop()
+        } catch (t: Throwable) {
+            // 무시
+        }
+        destroyRecognizer()
+        speaker?.stopSpeaking()
+        speaker?.stopEndSound()
+        setPhase(VoicePhase.RECOGNIZING, "네, 말하세요")
+        speaker?.speak("네", cfg.ttsRate) {
+            main.postDelayed({
+                if (isTurnActive(gen)) startListening(gen)
+            }, 250L)
+        }
+    }
+
+    private fun startListening(gen: Int) {
+        if (!isTurnActive(gen)) return
+        val r = ensureRecognizer()
+        if (r == null) {
+            LogBus.add("인식", "이 폰에서 음성 인식(SpeechRecognizer)을 쓸 수 없어요. Google 앱과 마이크 권한을 확인해 주세요.")
+            finishConversation("음성 인식을 쓸 수 없어요", gen)
+            return
+        }
+        listeningActive = true
+        setPhase(VoicePhase.RECOGNIZING, "듣는 중… 말하세요")
+        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ko-KR")
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, "ko-KR")
+            putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, packageName)
+            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1500L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1500L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 1200L)
+        }
+        try {
+            r.startListening(intent)
+        } catch (t: Throwable) {
+            listeningActive = false
+            LogBus.add("인식", "듣기 시작 실패: " + (t.message ?: t.javaClass.simpleName))
+            main.postDelayed({ if (isTurnActive(gen)) handleSilence(gen) }, 400L)
+            return
+        }
+        val timeout = Runnable {
+            if (isTurnActive(gen) && listeningActive) {
+                listeningActive = false
+                LogBus.add("인식", "20초 동안 아무 반응이 없어 다시 들을게요")
+                destroyRecognizer()
+                handleSilence(gen)
+            }
+        }
+        recognitionTimeout = timeout
+        main.postDelayed(timeout, RECOG_TIMEOUT_MS)
+    }
+
+    private fun cancelRecognitionTimeout() {
+        recognitionTimeout?.let { main.removeCallbacks(it) }
+        recognitionTimeout = null
+    }
+
+    private fun handleSilence(gen: Int) {
+        if (!isTurnActive(gen)) return
+        silenceRetries++
+        if (silenceRetries <= MAX_SILENCE_RETRIES) {
+            LogBus.add("대화", "무음 — 다시 들을게요 (" + silenceRetries + "/" + MAX_SILENCE_RETRIES + ")")
+            main.postDelayed({
+                if (isTurnActive(gen) && !listeningActive) startListening(gen)
+            }, 400L)
+        } else {
+            finishConversation("무음이 계속돼 대화를 끝낼게요", gen)
+        }
+    }
+
+    private fun handleHeard(text: String, gen: Int) {
+        if (!isTurnActive(gen)) return
+        AppState.lastHeard = text
+        LogBus.add("나", text)
+        config = Settings.get(this)
+        if (isEndPhrase(text, config.endRegex)) {
+            finishConversation("종료어 \"" + text + "\" → 대화 종료", gen)
+            return
+        }
+        askJini(text, gen)
+    }
+
+    private fun isEndPhrase(text: String, regex: String): Boolean {
+        val candidate = text.trim()
+        try {
+            if (Regex(regex).matches(candidate)) return true
+        } catch (t: Throwable) {
+            LogBus.add("대화", "종료어 정규식이 올바르지 않아 기본값을 씁니다: " + (t.message ?: ""))
+            try {
+                if (Regex(Settings.DEFAULT_END_REGEX).matches(candidate)) return true
+            } catch (t2: Throwable) {
+                // 무시
+            }
+        }
+        return false
+    }
+
+    private fun askJini(text: String, gen: Int) {
+        val cfg = config
+        silenceRetries = 0
+        val seq = ++requestSeq
+        thinkingStartedAt = SystemClock.elapsedRealtime()
+        setPhase(VoicePhase.THINKING, "지니가 생각 중…")
+        val session = Settings.sessionId(this)
+        executor?.execute {
+            val reply = JiniClient.ask(cfg.baseUrl, cfg.token, text, session)
+            main.post {
+                if (seq != requestSeq || !isTurnActive(gen)) return@post
+                if (reply.error.isNotEmpty()) {
+                    LogBus.add("8095", "오류: " + reply.error)
+                    AppState.lastReply = "(" + reply.error + ")"
+                    val spoken = if (reply.errorSpeech.isNotEmpty()) reply.errorSpeech else "지니한테 연결하지 못했어요."
+                    speakReply(spoken, gen)
+                } else {
+                    LogBus.add("지니", reply.text)
+                    AppState.lastReply = reply.text
+                    speakReply(reply.text, gen)
+                }
+            }
+        }
+    }
+
+    private fun speakReply(text: String, gen: Int) {
+        if (!isTurnActive(gen)) return
+        val cfg = config
+        setPhase(VoicePhase.SPEAKING, "답변 중…")
+        speaker?.speak(text, cfg.ttsRate) {
+            main.postDelayed({
+                if (isTurnActive(gen)) startListening(gen)
+            }, 350L)
+        }
+    }
+
+    private fun finishConversation(reason: String, gen: Int) {
+        if (gen != turnGen) return
+        turnGen++
+        conversation = false
+        listeningActive = false
+        cancelRecognitionTimeout()
+        cancelWakeRetry()
+        destroyRecognizer()
+        speaker?.stopSpeaking()
+        if (reason.isNotEmpty()) LogBus.add("대화", reason)
+        if (!running) {
+            setPhase(VoicePhase.STOPPED, "꺼져 있음")
+            return
+        }
+        if (paused) {
+            setPhase(VoicePhase.PAUSED, "일시 중지됨 — 알림의 '다시 듣기'를 누르면 재개")
+            return
+        }
+        val cfg = Settings.get(this)
+        config = cfg
+        if (cfg.playEndSound) {
+            endSoundStartedAt = SystemClock.elapsedRealtime()
+            setPhase(VoicePhase.END_SOUND, "종료음 재생 후 호출어 대기로 돌아가요")
+            speaker?.playEndSound {
+                if (running && !paused && !conversation) startWakeOrIdle()
+            }
+        } else {
+            startWakeOrIdle()
+        }
+    }
+
+    // ───────────────────────────── SpeechRecognizer ─────────────────────────────
+
+    private fun ensureRecognizer(): SpeechRecognizer? {
+        if (!SpeechRecognizer.isRecognitionAvailable(this)) return null
+        val existing = recognizer
+        if (existing != null) {
+            existing.setRecognitionListener(recognitionListener)
+            return existing
+        }
+        return try {
+            val created = SpeechRecognizer.createSpeechRecognizer(this)
+            created.setRecognitionListener(recognitionListener)
+            recognizer = created
+            created
+        } catch (t: Throwable) {
+            LogBus.add("인식", "SpeechRecognizer 생성 실패: " + (t.message ?: t.javaClass.simpleName))
+            null
+        }
+    }
+
+    private fun destroyRecognizer() {
+        val r = recognizer
+        recognizer = null
+        if (r != null) {
+            try {
+                r.cancel()
+            } catch (t: Throwable) {
+                // 무시
+            }
+            try {
+                r.destroy()
+            } catch (t: Throwable) {
+                // 무시
+            }
+        }
+    }
+
+    private fun onRecognitionResults(results: Bundle?) {
+        if (!listeningActive) return
+        listeningActive = false
+        cancelRecognitionTimeout()
+        val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.trim().orEmpty()
+        val gen = turnGen
+        if (text.isEmpty()) {
+            handleSilence(gen)
+            return
+        }
+        handleHeard(text, gen)
+    }
+
+    private fun onRecognitionError(code: Int) {
+        if (!listeningActive) return
+        listeningActive = false
+        cancelRecognitionTimeout()
+        LogBus.add("인식", "오류 코드 " + code + " (" + errorName(code) + ")")
+        val gen = turnGen
+        if (code == SpeechRecognizer.ERROR_RECOGNIZER_BUSY || code == SpeechRecognizer.ERROR_CLIENT) {
+            destroyRecognizer()
+        }
+        if (code == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) {
+            finishConversation("마이크 권한이 없어요 — 앱 설정에서 마이크 권한을 허용해 주세요", gen)
+            return
+        }
+        handleSilence(gen)
+    }
+
+    private fun errorName(code: Int): String = when (code) {
+        SpeechRecognizer.ERROR_AUDIO -> "마이크 오류"
+        SpeechRecognizer.ERROR_CLIENT -> "클라이언트 오류"
+        SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "마이크 권한 없음"
+        SpeechRecognizer.ERROR_NETWORK -> "네트워크 오류"
+        SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "네트워크 시간 초과"
+        SpeechRecognizer.ERROR_NO_MATCH -> "무음·못 알아들음"
+        SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "인식기 사용 중"
+        SpeechRecognizer.ERROR_SERVER -> "인식 서버 오류"
+        SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "말이 없음"
+        else -> "알 수 없음"
+    }
+
+    private val recognitionListener = object : RecognitionListener {
+        override fun onReadyForSpeech(params: Bundle?) {}
+
+        override fun onBeginningOfSpeech() {}
+
+        override fun onRmsChanged(rmsdB: Float) {}
+
+        override fun onBufferReceived(buffer: ByteArray?) {}
+
+        override fun onEndOfSpeech() {}
+
+        override fun onPartialResults(partialResults: Bundle?) {}
+
+        override fun onEvent(eventType: Int, params: Bundle?) {}
+
+        override fun onResults(results: Bundle?) {
+            onRecognitionResults(results)
+        }
+
+        override fun onError(error: Int) {
+            onRecognitionError(error)
+        }
+    }
+
+    // ───────────────────────────── 점검(헬스체크) ─────────────────────────────
+
+    private val watchdog = object : Runnable {
+        override fun run() {
+            if (!running) return
+            try {
+                healthCheck()
+            } catch (t: Throwable) {
+                LogBus.add("점검", "점검 중 오류: " + (t.message ?: t.javaClass.simpleName))
+            }
+            main.postDelayed(this, WATCHDOG_MS)
+        }
+    }
+
+    private fun healthCheck() {
+        val wl = wakeLock
+        if (wl != null && !wl.isHeld) {
+            try {
+                wl.acquire(WAKE_LOCK_TIMEOUT_MS)
+            } catch (t: Throwable) {
+                // 무시
+            }
+        }
+        if (paused) return
+        val now = SystemClock.elapsedRealtime()
+        when (phase) {
+            VoicePhase.WAKEWORD -> {
+                if (wakeEngine?.isActive() != true) {
+                    LogBus.add("점검", "호출어 엔진이 꺼져 있어 다시 시작합니다")
+                    try {
+                        wakeEngine?.stop()
+                    } catch (t: Throwable) {
+                        // 무시
+                    }
+                    scheduleWakeRetry()
+                }
+            }
+            VoicePhase.THINKING -> {
+                if (now - thinkingStartedAt > THINKING_TIMEOUT_MS) {
+                    LogBus.add("점검", "답장이 너무 오래 걸려 다시 들을게요")
+                    requestSeq++
+                    speaker?.stopSpeaking()
+                    startListening(turnGen)
+                }
+            }
+            VoicePhase.END_SOUND -> {
+                if (now - endSoundStartedAt > END_SOUND_TIMEOUT_MS) {
+                    LogBus.add("점검", "종료음이 멈춘 것 같아 호출어 대기로 돌아갑니다")
+                    speaker?.stopEndSound()
+                    conversation = false
+                    startWakeOrIdle()
+                }
+            }
+            VoicePhase.ERROR -> {
+                if (wakeRetryRunnable == null) scheduleWakeRetry()
+            }
+            else -> {
+                // IDLE 등은 대기
+            }
+        }
+    }
+
+    // ───────────────────────────── WakeLock ─────────────────────────────
+
+    private fun acquireWakeLockIfNeeded() {
+        if (!Settings.wakeLock(this)) {
+            releaseWakeLock()
+            return
+        }
+        if (wakeLock?.isHeld == true) return
+        try {
+            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+            val wl = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "JiniVoice:VoiceLoop")
+            wl.setReferenceCounted(false)
+            wl.acquire(WAKE_LOCK_TIMEOUT_MS)
+            wakeLock = wl
+            LogBus.add("서비스", "화면 꺼져도 계속 듣기(WakeLock) 켬")
+        } catch (t: Throwable) {
+            LogBus.add("서비스", "WakeLock 사용 불가: " + (t.message ?: t.javaClass.simpleName))
+        }
+    }
+
+    private fun releaseWakeLock() {
+        val wl = wakeLock
+        wakeLock = null
+        if (wl != null) {
+            try {
+                if (wl.isHeld) wl.release()
+            } catch (t: Throwable) {
+                // 무시
+            }
+        }
+    }
+
+    // ───────────────────────────── 알림 ─────────────────────────────
+
+    private fun createNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            if (nm.getNotificationChannel(CHANNEL_ID) == null) {
+                val ch = NotificationChannel(CHANNEL_ID, "지니 음성비서 상태", NotificationManager.IMPORTANCE_LOW)
+                ch.description = "호출어 대기·대화 상태 표시"
+                ch.setShowBadge(false)
+                nm.createNotificationChannel(ch)
+            }
+        }
+    }
+
+    private fun buildNotification(text: String, p: VoicePhase): Notification {
+        val openIntent = Intent(this, MainActivity::class.java)
+            .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+        val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        val contentPi = PendingIntent.getActivity(this, 0, openIntent, flags)
+        val pausePi = PendingIntent.getService(
+            this, 1,
+            Intent(this, VoiceService::class.java).setAction(ACTION_TOGGLE_PAUSE), flags
+        )
+        val stopPi = PendingIntent.getService(
+            this, 2,
+            Intent(this, VoiceService::class.java).setAction(ACTION_STOP), flags
+        )
+        val pauseLabel = if (p == VoicePhase.PAUSED) "다시 듣기" else "일시 중지"
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_mic)
+            .setContentTitle("지니 음성비서 · " + p.badge)
+            .setContentText(text)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(text))
+            .setContentIntent(contentPi)
+            .setOngoing(true)
+            .setSilent(true)
+            .setOnlyAlertOnce(true)
+            .setCategory(NotificationCompat.CATEGORY_SERVICE)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .addAction(0, pauseLabel, pausePi)
+            .addAction(0, "중지", stopPi)
+            .build()
+    }
+
+    private fun updateNotification() {
+        if (!foregroundStarted) return
+        try {
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            nm.notify(NOTIF_ID, buildNotification(AppState.statusText, phase))
+        } catch (t: Throwable) {
+            // 무시
+        }
+    }
+
+    private fun startForegroundCompat(n: Notification) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(NOTIF_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+        } else {
+            startForeground(NOTIF_ID, n)
+        }
+    }
+
+    private fun stopForegroundCompat() {
+        try {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+        } catch (t: Throwable) {
+            // 무시
+        }
+        foregroundStarted = false
+    }
+
+    // ───────────────────────────── 공통 ─────────────────────────────
+
+    private fun setPhase(newPhase: VoicePhase, status: String) {
+        phase = newPhase
+        AppState.update(newPhase, status)
+        updateNotification()
+    }
+
+    private fun fmt(v: Float, digits: Int): String = String.format(Locale.US, "%." + digits + "f", v)
+}

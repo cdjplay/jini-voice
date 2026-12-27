@@ -1,0 +1,328 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="#FFFFFF"
+    android:fillViewport="true">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical"
+        android:padding="16dp">
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="설정"
+            android:textColor="@color/text_main"
+            android:textSize="22sp"
+            android:textStyle="bold" />
+
+        <!-- 1. 8095 연결 -->
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="18dp"
+            android:text="1. 8095 연결"
+            android:textColor="@color/section_title"
+            android:textSize="16sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:text="8095 주소"
+            android:textColor="@color/text_muted"
+            android:textSize="13sp" />
+
+        <EditText
+            android:id="@+id/etBaseUrl"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:hint="https://myhome8095.duckdns.org"
+            android:inputType="textUri"
+            android:textSize="16sp" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="10dp"
+            android:text="8095 토큰 (비밀번호처럼 가려져 저장됩니다)"
+            android:textColor="@color/text_muted"
+            android:textSize="13sp" />
+
+        <EditText
+            android:id="@+id/etToken"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:hint="8095 토큰 붙여넣기"
+            android:inputType="textPassword"
+            android:textSize="16sp" />
+
+        <!-- 2. 호출어 -->
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="22dp"
+            android:text="2. 호출어 (오프라인 Vosk)"
+            android:textColor="@color/section_title"
+            android:textSize="16sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:text="호출어 목록 — 쉼표(,)로 구분해 여러 개·비슷한 발음을 넣을 수 있어요"
+            android:textColor="@color/text_muted"
+            android:textSize="13sp" />
+
+        <EditText
+            android:id="@+id/etWakeWords"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:hint="뚱이 대답, 지니야 나와, 둥이 대답, 지니 나와"
+            android:inputType="textMultiLine"
+            android:minLines="2"
+            android:textSize="16sp" />
+
+        <TextView
+            android:id="@+id/tvSensitivity"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:text="민감도: 0.55"
+            android:textColor="@color/text_main"
+            android:textSize="14sp" />
+
+        <SeekBar
+            android:id="@+id/sbSensitivity"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:max="80"
+            android:progress="45" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="낮추면 똑같이 발음해야 알아듣고, 높이면 비슷한 발음도 호출어로 인정해요"
+            android:textColor="@color/text_muted"
+            android:textSize="12sp" />
+
+        <TextView
+            android:id="@+id/tvCooldown"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="10dp"
+            android:text="쿨다운: 2.5초"
+            android:textColor="@color/text_main"
+            android:textSize="14sp" />
+
+        <SeekBar
+            android:id="@+id/sbCooldown"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:max="8"
+            android:progress="3" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="호출어를 한 번 잡은 뒤 이 시간 동안은 중복으로 다시 잡지 않아요"
+            android:textColor="@color/text_muted"
+            android:textSize="12sp" />
+
+        <!-- 3. 한국어 모델 -->
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="22dp"
+            android:text="3. 한국어 음성 모델 (vosk-model-small-ko-0.22 · 무료 · 가입 없음)"
+            android:textColor="@color/section_title"
+            android:textSize="16sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:id="@+id/tvModelStatus"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:text="모델이 아직 없어요 — '한국어 모델 받기'를 눌러 주세요 (약 83MB, 1회)"
+            android:textColor="@color/text_main"
+            android:textSize="14sp" />
+
+        <ProgressBar
+            android:id="@+id/pbModel"
+            style="?android:attr/progressBarStyleHorizontal"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:max="100" />
+
+        <Button
+            android:id="@+id/btnModelDownload"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:text="한국어 모델 받기 (약 83MB · Wi-Fi 권장)" />
+
+        <Button
+            android:id="@+id/btnModelPickZip"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:text="모델 ZIP 파일 직접 선택 (vosk-model-small-ko-0.22.zip)" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:text="공식 주소: alphacephei.com/vosk/models/vosk-model-small-ko-0.22.zip — 다운로드가 안 되면 PC에서 받아 폰에 복사한 뒤 'ZIP 직접 선택'을 눌러 주세요."
+            android:textColor="@color/text_muted"
+            android:textSize="12sp" />
+
+        <!-- 4. 연속 대화 -->
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="22dp"
+            android:text="4. 연속 대화 · 목소리 · 종료음"
+            android:textColor="@color/section_title"
+            android:textSize="16sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:text="연속 대화 종료어 (정규식)"
+            android:textColor="@color/text_muted"
+            android:textSize="13sp" />
+
+        <EditText
+            android:id="@+id/etEndRegex"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:hint="^(끝|그만|종료|대화 끝|대화 종료|)$"
+            android:inputType="text"
+            android:textSize="15sp" />
+
+        <TextView
+            android:id="@+id/tvTtsRate"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:text="TTS 속도: 1.0배"
+            android:textColor="@color/text_main"
+            android:textSize="14sp" />
+
+        <SeekBar
+            android:id="@+id/sbTtsRate"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:max="10"
+            android:progress="5" />
+
+        <Button
+            android:id="@+id/btnTtsSettings"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:text="남성/여성 보이스 선택 (Android TTS 설정 열기)" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:text="삼성 폰: 설정 → 일반 → 언어 및 입력 → 텍스트 음성 변환 → 삼성 TTS → 음성 선택(남/여)에서 바꿀 수 있어요."
+            android:textColor="@color/text_muted"
+            android:textSize="12sp" />
+
+        <CheckBox
+            android:id="@+id/cbEndSound"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:text="종료어 후 종료음 재생 (내장 lamp_end — 뾰로롱 50%)" />
+
+        <Button
+            android:id="@+id/btnPreviewEnd"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="종료음 미리듣기" />
+
+        <!-- 5. 백그라운드 유지 -->
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="22dp"
+            android:text="5. 백그라운드 유지 (먹통 방지)"
+            android:textColor="@color/section_title"
+            android:textSize="16sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:id="@+id/tvBatteryStatus"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:text="배터리 제한 없음: 확인 중…"
+            android:textColor="@color/text_main"
+            android:textSize="14sp" />
+
+        <Button
+            android:id="@+id/btnBattery"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:text="배터리 제한 해제 (제한 없음으로 설정)" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:text="삼성 폰: 설정 → 배터리 → 백그라운드 사용 제한 → 절전 예외 앱에 '지니 음성비서' 추가"
+            android:textColor="@color/text_muted"
+            android:textSize="12sp" />
+
+        <CheckBox
+            android:id="@+id/cbWakeLock"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="10dp"
+            android:text="화면이 꺼져도 계속 듣기 (WakeLock · 충전 중 보조폰에 권장)" />
+
+        <CheckBox
+            android:id="@+id/cbAutoStart"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="재부팅·앱 업데이트 후 자동 시작" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="18dp"
+            android:text="TV 꺼짐 알림 안내: 세탁·건조 완료 때 TV가 꺼져 있으면 보조폰으로 알려 주는 기존 MacroDroid 'TV꺼짐알림' 웹훅 매크로는 이 앱과 별개로 계속 동작해요. 그대로 두셔도 됩니다(선택 유지)."
+            android:textColor="@color/text_muted"
+            android:textSize="12sp" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="18dp"
+            android:text="입력한 값은 이 폰 앱 내부에만 저장됩니다. 화면을 닫으면 자동 저장되고, 호출어·민감도 변경은 다음 대기부터 바로 적용돼요."
+            android:textColor="@color/text_muted"
+            android:textSize="12sp" />
+
+        <Button
+            android:id="@+id/btnDone"
+            android:layout_width="match_parent"
+            android:layout_height="56dp"
+            android:layout_marginTop="20dp"
+            android:layout_marginBottom="20dp"
+            android:text="저장하고 닫기"
+            android:textSize="17sp" />
+    </LinearLayout>
+</ScrollView>
