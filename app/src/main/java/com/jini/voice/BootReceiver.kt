@@ -27,8 +27,18 @@ class BootReceiver : BroadcastReceiver() {
             LogBus.add("부팅", "자동 시작이 꺼져 있어 건너뜁니다")
             return
         }
-        if (!SherpaModelManager.isReady(context)) {
-            LogBus.add("부팅", "한국어 모델이 없어 자동 시작을 건너뜁니다 — 앱을 열어 '한국어 모델 다운로드'를 눌러 주세요")
+        // v3.1-kws: 설정의 호출 방식(전용 호출어 ↔ 자유 받아쓰기)에 맞는 모델이 있어야 자동 시작
+        val kwsMode = Settings.wakeMode(context) == Settings.WAKE_MODE_KWS
+        val modelReady = if (kwsMode) KwsModelManager.isReady(context) else SherpaModelManager.isReady(context)
+        if (!modelReady) {
+            LogBus.add(
+                "부팅",
+                if (kwsMode) {
+                    "전용 호출어 모델이 없어 자동 시작을 건너뜁니다 — 앱을 열어 '전용 호출어 모델 다운로드'를 눌러 주세요"
+                } else {
+                    "한국어 모델이 없어 자동 시작을 건너뜁니다 — 앱을 열어 '한국어 모델 다운로드'를 눌러 주세요"
+                }
+            )
             return
         }
         try {

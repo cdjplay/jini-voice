@@ -44,7 +44,7 @@ class SherpaWakeEngine(
     private val context: Context,
     private val onText: (text: String, isFinal: Boolean, score: Int) -> Unit,
     private val onError: (message: String) -> Unit
-) {
+) : WakeEngine {
     companion object {
         const val SAMPLE_RATE = 16000
         private const val FRAME_SAMPLES = 1600 // 0.1초
@@ -187,7 +187,7 @@ class SherpaWakeEngine(
     private fun fmt2(v: Float): String = String.format(Locale.US, "%.2f", v)
     private fun fmt1(v: Float): String = String.format(Locale.US, "%.1f", v)
 
-    fun start() {
+    override fun start() {
         stop()
         running = true
         currentMinRms = TV_ON_MIN_RMS // 시작 시 안전 기본값 3000 (첫 조회는 폴러가 즉시)
@@ -516,6 +516,18 @@ class SherpaWakeEngine(
                         handleFinal(text, utterPeak, utterRmsMax, currentAmbientRms())
                     }
 
+                    // v3.1-kws: 실시간 전사글자·음량 오버레이용 발행 (LiveMicOverlay 리스너가 있을 때만 메인으로 전달)
+                    run {
+                        val ovDb = relativeDb(frameRms, currentAmbientRms())
+                        if (text.isEmpty()) {
+                            LiveTranscriptBus.updatePartial("", frameRms.toFloat(), ovDb.toFloat())
+                        } else if (endpoint) {
+                            LiveTranscriptBus.updateFinal(text, frameRms.toFloat(), ovDb.toFloat())
+                        } else {
+                            LiveTranscriptBus.updatePartial(text, frameRms.toFloat(), ovDb.toFloat())
+                        }
+                    }
+
                     if (endpoint) {
                         rec.reset(st)
                         lastPartialText = ""
@@ -719,7 +731,7 @@ class SherpaWakeEngine(
     }
 
     /** 마이크·스트림만 정리하고 모델(인식기)은 메모리에 남긴다. */
-    fun stop() {
+    override fun stop() {
         running = false
         session++
         val poller = tvPoller
@@ -749,10 +761,11 @@ class SherpaWakeEngine(
                 Thread.currentThread().interrupt()
             }
         }
+        LiveTranscriptBus.clear()
     }
 
     /** 서비스 종료 시 모델까지 해제 */
-    fun release() {
+    override fun release() {
         stop()
         synchronized(this) {
             try {
@@ -764,5 +777,5 @@ class SherpaWakeEngine(
         }
     }
 
-    fun isActive(): Boolean = running && thread != null
+    override fun isActive(): Boolean = running && thread != null
 }

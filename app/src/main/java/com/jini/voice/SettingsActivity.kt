@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.Intent
 import android.media.MediaPlayer
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings as AndroidSettings
@@ -55,13 +56,31 @@ class SettingsActivity : AppCompatActivity() {
     private lateinit var sbDbGateDelta: SeekBar
     private lateinit var btnDone: Button
 
+    // v3.1-kws: 호출 방식 (전용 호출어 ↔ 자유 받아쓰기) · 전용 호출어 모델 · 실시간 자막 오버레이
+    private lateinit var rgWakeMode: RadioGroup
+    private lateinit var rbWakeKws: RadioButton
+    private lateinit var rbWakeAsr: RadioButton
+    private lateinit var tvKwsModelStatus: TextView
+    private lateinit var pbKwsModel: ProgressBar
+    private lateinit var btnKwsDownload: Button
+    private lateinit var btnKwsPickFiles: Button
+    private lateinit var cbOverlay: CheckBox
+    private lateinit var tvOverlayPermStatus: TextView
+    private lateinit var btnOverlayPerm: Button
+
     private var loading = true
     private var modelBusy = false
+    private var kwsBusy = false
     private var configDirty = false
     private var previewPlayer: MediaPlayer? = null
+    private var lastOverlayPerm: Boolean? = null
 
     private val modelFilePicker = registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris: List<Uri> ->
         if (uris.isNotEmpty()) installFilesFromUris(uris)
+    }
+
+    private val kwsFilePicker = registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris: List<Uri> ->
+        if (uris.isNotEmpty()) installKwsFilesFromUris(uris)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -99,6 +118,17 @@ class SettingsActivity : AppCompatActivity() {
         sbDbGateDelta = findViewById(R.id.sbDbGateDelta)
         btnDone = findViewById(R.id.btnDone)
 
+        rgWakeMode = findViewById(R.id.rgWakeMode)
+        rbWakeKws = findViewById(R.id.rbWakeKws)
+        rbWakeAsr = findViewById(R.id.rbWakeAsr)
+        tvKwsModelStatus = findViewById(R.id.tvKwsModelStatus)
+        pbKwsModel = findViewById(R.id.pbKwsModel)
+        btnKwsDownload = findViewById(R.id.btnKwsDownload)
+        btnKwsPickFiles = findViewById(R.id.btnKwsPickFiles)
+        cbOverlay = findViewById(R.id.cbOverlay)
+        tvOverlayPermStatus = findViewById(R.id.tvOverlayPermStatus)
+        btnOverlayPerm = findViewById(R.id.btnOverlayPerm)
+
         loadValues()
         bindListeners()
         loading = false
@@ -126,6 +156,10 @@ class SettingsActivity : AppCompatActivity() {
         if (micSource == Settings.MIC_SOURCE_VOICE) rbMicVoice.isChecked = true else rbMicNormal.isChecked = true
         cbSherpaLog.isChecked = Settings.sherpaLog(this)
         cbDbGate.isChecked = Settings.dbGateEnabled(this)
+
+        // v3.1-kws: 호출 방식 · 실시간 자막 오버레이
+        if (Settings.wakeMode(this) == Settings.WAKE_MODE_ASR) rbWakeAsr.isChecked = true else rbWakeKws.isChecked = true
+        cbOverlay.isChecked = Settings.overlayEnabled(this)
         // v1.8: TV 대비 데시벨 기준 슬라이더 — 2.0dB ~ 15.0dB, 0.5dB 단위 (max=26, value = 2.0f + progress * 0.5f)
         sbDbGateDelta.max = 26
         sbDbGateDelta.progress = Math.round((Settings.dbGateDeltaDb(this) - 2.0f) / 0.5f).coerceIn(0, 26)
@@ -244,10 +278,45 @@ class SettingsActivity : AppCompatActivity() {
         btnModelDownload.setOnClickListener { confirmDownloadModel() }
         btnModelPickFiles.setOnClickListener { pickModelFiles() }
         btnDone.setOnClickListener { finish() }
+
+        // v3.1-kws: 호출 방식 선택 (전용 호출어 ↔ 자유 받아쓰기)
+        rgWakeMode.setOnCheckedChangeListener { _, checkedId ->
+            if (!loading) {
+                val value = if (checkedId == R.id.rbWakeAsr) Settings.WAKE_MODE_ASR else Settings.WAKE_MODE_KWS
+                Settings.setWakeMode(this, value)
+                configDirty = true // 닫을 때 VoiceService.reload → 선택한 호출 방식 엔진으로 다시 시작
+                updateSliderLabels()
+            }
+        }
+
+        // v3.1-kws: 실시간 자막 · 음량 오버레이 토글
+        cbOverlay.setOnCheckedChangeListener { _, checked ->
+            if (!loading) {
+                Settings.setOverlayEnabled(this, checked)
+                configDirty = true
+                if (checked && !hasOverlayPermission()) {
+                    AlertDialog.Builder(this)
+                        .setTitle("'다른 앱 위에 표시' 권한")
+                        .setMessage(
+                            "실시간 자막·음량(RMS/dB) 오버레이를 띄우려면 '다른 앱 위에 표시' 권한이 필요해요.\n" +
+                                "권한이 없어도 앱은 그대로 동작하고 오버레이만 표시되지 않아요.\n\n지금 권한 설정 화면을 열까요?"
+                        )
+                        .setPositiveButton("권한 설정 열기") { _, _ -> openOverlayPermissionSettings() }
+                        .setNegativeButton("나중에", null)
+                        .show()
+                }
+                refreshOverlayPermStatus()
+            }
+        }
+        btnOverlayPerm.setOnClickListener { openOverlayPermissionSettings() }
+        btnKwsDownload.setOnClickListener { confirmDownloadKwsModel() }
+        btnKwsPickFiles.setOnClickListener { pickKwsFiles() }
     }
 
     private fun updateSliderLabels() {
-        tvSensitivity.text = "민감도: " + String.format(Locale.US, "%.2f", 0.1f + sbSensitivity.progress * 0.01f)
+        val sens = 0.1f + sbSensitivity.progress * 0.01f
+        tvSensitivity.text = "민감도: " + String.format(Locale.US, "%.2f", sens) +
+            (if (rbWakeKws.isChecked) "  (전용 호출어 문턱값 " + String.format(Locale.US, "%.3f", KwsModelConfig.thresholdForSensitivity(sens)) + ")" else "")
         tvCooldown.text = "쿨다운: " + String.format(Locale.US, "%.1f", 1.0f + sbCooldown.progress * 0.5f) + "초"
         tvTtsRate.text = "TTS 속도: " + String.format(Locale.US, "%.1f", 0.5f + sbTtsRate.progress * 0.1f) + "배"
         // v1.8: 실시간 라벨 — TV 대비 데시벨 기준: +6.5dB
@@ -258,6 +327,13 @@ class SettingsActivity : AppCompatActivity() {
         super.onResume()
         refreshBatteryStatus()
         if (!modelBusy) refreshModelStatus()
+        if (!kwsBusy) refreshKwsModelStatus()
+        refreshOverlayPermStatus()
+        val perm = hasOverlayPermission()
+        if (lastOverlayPerm == false && perm && Settings.overlayEnabled(this) && AppState.serviceRunning) {
+            VoiceService.reload(this) // 권한을 켜고 돌아오면 오버레이를 바로 띄운다
+        }
+        lastOverlayPerm = perm
     }
 
     override fun onPause() {
@@ -404,6 +480,177 @@ class SettingsActivity : AppCompatActivity() {
         tvModelStatus.text = "❌ 실패: " + message + " — 다시 시도하거나 '모델 파일 직접 선택'을 눌러 주세요"
         LogBus.add("모델", "설치 실패: " + message)
         Toast.makeText(this, "모델 설치 실패: " + message, Toast.LENGTH_LONG).show()
+    }
+
+    // ───────────────────────────── v3.1-kws: 전용 호출어 모델 (약 8.9MB) ─────────────────────────────
+
+    private fun kwsModelReadyLabel(): String =
+        "✅ 전용 호출어 모델 준비 완료 (" + KwsModelConfig.MODEL_NAME + " int8 · 약 8.9MB)"
+
+    private fun refreshKwsModelStatus() {
+        tvKwsModelStatus.text = if (KwsModelManager.isReady(this)) {
+            kwsModelReadyLabel()
+        } else {
+            val have = KwsModelManager.installedBytes(this)
+            if (have > 0L) {
+                "전용 호출어 모델이 아직 덜 받아졌어요 — 지금까지 " + (have / (1024 * 1024)) +
+                    "MB / 약 8.9MB · '전용 호출어 모델 다운로드'를 누르면 이어서 받아요"
+            } else {
+                "전용 호출어 모델이 아직 없어요 — '전용 호출어 모델 다운로드'를 눌러 주세요 (약 8.9MB, 1회)"
+            }
+        }
+        btnKwsDownload.text = if (kwsBusy) "다운로드 중… (끝날 때까지 기다려 주세요)" else "전용 호출어 모델 다운로드 (약 8.9MB · Wi-Fi 권장)"
+    }
+
+    private fun confirmDownloadKwsModel() {
+        if (kwsBusy || KwsModelManager.isDownloading()) {
+            Toast.makeText(this, "이미 다운로드 중이에요 — 끝날 때까지 기다려 주세요.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val have = KwsModelManager.installedBytes(this)
+        val resumeNote = if (have > 0L) {
+            "\n\n지금까지 " + (have / (1024 * 1024)) + "MB 를 이미 받아 두었어요 — 그곳부터 이어서 받습니다."
+        } else {
+            ""
+        }
+        AlertDialog.Builder(this)
+            .setTitle("전용 호출어 모델 다운로드")
+            .setMessage(
+                "Hugging Face 에서 kairess/ko-kws-zipformer-tiny(키워드 검출 전용 한국어 모델) int8 파일 4개를 순차 다운로드합니다 (총 약 8.9MB).\n" +
+                    "파일마다 크기와 SHA-256 해시를 검증하고, 내장된 bpe.model 로 설정의 호출어 keywords.txt를 자동으로 만들어요.\n" +
+                    "자유 받아쓰기 모델(약 132MB)과 폴더가 달라 서로 지워지지 않아요." + resumeNote +
+                    "\n\n지금 받을까요?"
+            )
+            .setPositiveButton("받기") { _, _ -> startKwsDownload() }
+            .setNegativeButton("취소", null)
+            .show()
+    }
+
+    private fun setKwsBusy(busy: Boolean) {
+        kwsBusy = busy
+        btnKwsDownload.isEnabled = !busy
+        btnKwsPickFiles.isEnabled = !busy
+        btnKwsDownload.text = if (busy) "다운로드 중… (끝날 때까지 기다려 주세요)" else "전용 호출어 모델 다운로드 (약 8.9MB · Wi-Fi 권장)"
+    }
+
+    private fun startKwsDownload() {
+        if (kwsBusy || KwsModelManager.isDownloading()) return
+        setKwsBusy(true)
+        pbKwsModel.isIndeterminate = false
+        pbKwsModel.progress = 0
+        tvKwsModelStatus.text = "다운로드 준비 중…"
+        Thread {
+            try {
+                KwsModelManager.downloadAndInstall(applicationContext) { p ->
+                    runOnUiThread {
+                        pbKwsModel.progress = p.overallPct
+                        val doneKb = p.doneBytes / 1024
+                        val totalKb = p.totalBytes / 1024
+                        tvKwsModelStatus.text = if (p.skipped) {
+                            "이미 받은 파일 건너뜀 (" + p.fileIndex + "/" + p.fileCount + ") · 전체 " + p.overallPct + "%"
+                        } else {
+                            "다운로드 " + p.fileIndex + "/" + p.fileCount + " · " + p.fileName + " " + p.filePct +
+                                "% — 전체 " + p.overallPct + "% (" + doneKb + "KB / " + totalKb + "KB)"
+                        }
+                    }
+                }
+                runOnUiThread { onKwsModelInstalled() }
+            } catch (t: Throwable) {
+                runOnUiThread { onKwsModelFailed(t.message ?: t.javaClass.simpleName) }
+            } finally {
+                runOnUiThread { setKwsBusy(false) }
+            }
+        }.start()
+    }
+
+    private fun pickKwsFiles() {
+        if (kwsBusy) return
+        try {
+            kwsFilePicker.launch(arrayOf("*/*"))
+        } catch (t: Throwable) {
+            Toast.makeText(this, "파일 선택 화면을 열지 못했어요: " + (t.message ?: ""), Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun installKwsFilesFromUris(uris: List<Uri>) {
+        if (kwsBusy) return
+        setKwsBusy(true)
+        pbKwsModel.isIndeterminate = true
+        tvKwsModelStatus.text = "선택한 파일 확인 중…"
+        Thread {
+            try {
+                KwsModelManager.installFromUris(applicationContext, uris) { step ->
+                    runOnUiThread { tvKwsModelStatus.text = step }
+                }
+                runOnUiThread { onKwsModelInstalled() }
+            } catch (t: Throwable) {
+                runOnUiThread { onKwsModelFailed(t.message ?: t.javaClass.simpleName) }
+            } finally {
+                runOnUiThread {
+                    pbKwsModel.isIndeterminate = false
+                    setKwsBusy(false)
+                }
+            }
+        }.start()
+    }
+
+    private fun onKwsModelInstalled() {
+        tvKwsModelStatus.text = kwsModelReadyLabel()
+        pbKwsModel.progress = 100
+        LogBus.add("모델", "전용 호출어 모델 준비 완료 (" + KwsModelConfig.MODEL_NAME + " · 약 8.9MB)")
+        Toast.makeText(this, "전용 호출어 모델 준비 완료! 이제 설정의 호출어로 부를 수 있어요.", Toast.LENGTH_LONG).show()
+        if (AppState.serviceRunning) VoiceService.reload(this)
+    }
+
+    private fun onKwsModelFailed(message: String) {
+        tvKwsModelStatus.text = "❌ 실패: " + message + " — 다시 시도하거나 '전용 호출어 모델 파일 직접 선택'을 눌러 주세요"
+        LogBus.add("모델", "전용 호출어 모델 설치 실패: " + message)
+        Toast.makeText(this, "전용 호출어 모델 설치 실패: " + message, Toast.LENGTH_LONG).show()
+    }
+
+    // ───────────────────────────── v3.1-kws: 실시간 자막 오버레이 권한 ─────────────────────────────
+
+    private fun hasOverlayPermission(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return true
+        return try {
+            AndroidSettings.canDrawOverlays(this)
+        } catch (t: Throwable) {
+            false
+        }
+    }
+
+    private fun refreshOverlayPermStatus() {
+        val enabled = Settings.overlayEnabled(this)
+        val perm = hasOverlayPermission()
+        tvOverlayPermStatus.text = when {
+            !enabled -> "실시간 자막 오버레이: 꺼짐"
+            perm -> "실시간 자막 오버레이: 켜짐 · '다른 앱 위에 표시' 권한 있음 ✅"
+            else -> "실시간 자막 오버레이: 켜짐 · '다른 앱 위에 표시' 권한 없음 — 아래 버튼으로 허용해 주세요 (권한 전까지는 표시되지 않고 앱은 그대로 동작해요)"
+        }
+        btnOverlayPerm.isEnabled = !perm
+        btnOverlayPerm.text = if (perm) "오버레이 권한 허용됨 ✅" else "오버레이 권한 허용 (설정 열기)"
+    }
+
+    private fun openOverlayPermissionSettings() {
+        if (hasOverlayPermission()) {
+            Toast.makeText(this, "이미 '다른 앱 위에 표시' 권한이 있어요.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        try {
+            startActivity(
+                Intent(AndroidSettings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + packageName))
+            )
+        } catch (t: Throwable) {
+            try {
+                startActivity(Intent(AndroidSettings.ACTION_MANAGE_OVERLAY_PERMISSION))
+            } catch (t2: Throwable) {
+                Toast.makeText(
+                    this,
+                    "설정 → 앱 → AI음성비서 → 다른 앱 위에 표시에서 허용해 주세요.",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        }
     }
 
     // ───────────────────────────── 기타 설정 화면 열기 ─────────────────────────────

@@ -19,7 +19,9 @@ data class AppConfig(
     val micSource: String,
     val sherpaLog: Boolean,
     val dbGateEnabled: Boolean,
-    val dbGateDeltaDb: Float
+    val dbGateDeltaDb: Float,
+    val wakeMode: String,
+    val overlayEnabled: Boolean
 )
 
 /** SharedPreferences 저장소 — 비밀값(토큰)은 이 폰 앱 내부에만 저장된다. */
@@ -44,6 +46,11 @@ object Settings {
     const val MIC_SOURCE_MIC = "mic"
     const val MIC_SOURCE_VOICE = "voice"
     const val DEFAULT_MIC_SOURCE = MIC_SOURCE_MIC
+
+    // v3.1-kws: 호출어 대기 엔진 선택 — 기본은 전용 호출어 모드(KeywordSpotter · 약 8.9MB)
+    const val WAKE_MODE_KWS = "kws"
+    const val WAKE_MODE_ASR = "asr"
+    const val DEFAULT_WAKE_MODE = WAKE_MODE_KWS
 
     private fun sp(context: Context): SharedPreferences =
         context.applicationContext.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
@@ -137,6 +144,31 @@ object Settings {
     fun micSourceLabel(value: String): String =
         if (value == MIC_SOURCE_VOICE) "음성 인식용(VOICE_RECOGNITION)" else "일반 마이크(MIC)"
 
+    /**
+     * v3.1-kws: 호출어 대기 엔진 모드
+     *  - "kws" (기본): 전용 호출어 모드 — KeywordSpotter · kairess/ko-kws-zipformer-tiny · 약 8.9MB
+     *  - "asr"       : 자유 받아쓰기 모드 — OnlineRecognizer · streaming-zipformer-korean · 약 132MB (v3.0)
+     */
+    fun wakeMode(context: Context): String {
+        val v = sp(context).getString("wake_mode", DEFAULT_WAKE_MODE) ?: DEFAULT_WAKE_MODE
+        return if (v == WAKE_MODE_ASR) WAKE_MODE_ASR else WAKE_MODE_KWS
+    }
+
+    fun setWakeMode(context: Context, value: String) {
+        val v = if (value == WAKE_MODE_ASR) WAKE_MODE_ASR else WAKE_MODE_KWS
+        sp(context).edit().putString("wake_mode", v).apply()
+    }
+
+    fun wakeModeLabel(value: String): String =
+        if (value == WAKE_MODE_ASR) "자유 받아쓰기 (OnlineRecognizer · 약 132MB)" else "전용 호출어 (KeywordSpotter · 약 8.9MB)"
+
+    /** v3.1-kws: 실시간 자막·음량(RMS/dB) 오버레이 (기본 켜짐 · '다른 앱 위에 표시' 권한이 없으면 표시만 생략) */
+    fun overlayEnabled(context: Context): Boolean = sp(context).getBoolean("overlay_enabled", true)
+
+    fun setOverlayEnabled(context: Context, value: Boolean) {
+        sp(context).edit().putBoolean("overlay_enabled", value).apply()
+    }
+
     /** v3.0: Sherpa 가 들은 문장을 [Sherpa] 로그로 표시 (기본 ON — v2.x 의 'Vosk 들은 말 로그' 설정값을 그대로 이어받음) */
     fun sherpaLog(context: Context): Boolean {
         val s = sp(context)
@@ -192,6 +224,8 @@ object Settings {
         micSource = micSource(context),
         sherpaLog = sherpaLog(context),
         dbGateEnabled = dbGateEnabled(context),
-        dbGateDeltaDb = dbGateDeltaDb(context)
+        dbGateDeltaDb = dbGateDeltaDb(context),
+        wakeMode = wakeMode(context),
+        overlayEnabled = overlayEnabled(context)
     )
 }

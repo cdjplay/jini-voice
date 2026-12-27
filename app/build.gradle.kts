@@ -49,8 +49,8 @@ android {
         applicationId = "com.jini.voice"
         minSdk = 26
         targetSdk = 34
-        versionCode = 18
-        versionName = "3.0"
+        versionCode = 19
+        versionName = "3.1-kws"
 
         // 갤럭시 S10+(arm64) + 구형 32비트 기기까지 커버하되 APK 용량은 줄입니다.
         ndk {
@@ -116,6 +116,7 @@ dependencies {
     // v3.0: 오프라인 한국어 스트리밍 음성인식 엔진 sherpa-onnx (Apache 2.0, 가입·키 없음)
     //  - 공식 Android AAR (2.0.4 · onnxruntime 정적 링크 · arm64-v8a + armeabi-v7a)
     //  - Maven Central 에 sherpa-onnx 가 없어 app/libs 에 동봉합니다.
+    //  - v3.1-kws: 이 AAR 안에 KeywordSpotter(전용 호출어 검출)도 들어 있어 추가 라이브러리 없이 씁니다.
     implementation(files("libs/sherpa-onnx-static-link-onnxruntime-2.0.4.aar"))
     // 모델 파일 직접 선택 시 tar.bz2 (bzip2 + tar) 해제용 (Apache 2.0)
     implementation("org.apache.commons:commons-compress:1.26.2")

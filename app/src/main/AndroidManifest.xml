@@ -1,11 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
-    <!-- 마이크: 호출어(sherpa-onnx 한국어 스트리밍 인식) + 음성인식 -->
+    <!-- 마이크: 호출어(전용 호출어 KeywordSpotter / 자유 받아쓰기 sherpa-onnx 한국어 스트리밍 인식) + 음성인식 -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <!-- 8095 호출 · sherpa-onnx 모델 다운로드 -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <!-- v3.1-kws: 실시간 자막·음량(RMS/dB) 오버레이 ('다른 앱 위에 표시') -->
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
     <!-- 상시 대기 포그라운드 서비스 (마이크 타입) -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />

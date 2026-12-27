@@ -9,6 +9,7 @@ import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings as AndroidSettings
 import android.view.MotionEvent
 import android.view.View
 import android.widget.Button
@@ -177,14 +178,31 @@ class MainActivity : AppCompatActivity() {
 
     private fun renderConfigSummary() {
         val cfg = Settings.get(this)
-        val model = if (SherpaModelManager.isReady(this)) "준비됨" else "없음 (설정에서 '한국어 모델 다운로드')"
+        val kwsMode = cfg.wakeMode == Settings.WAKE_MODE_KWS
+        val model = if (kwsMode) {
+            if (KwsModelManager.isReady(this)) "준비됨" else "없음 (설정에서 '전용 호출어 모델 다운로드' · 약 8.9MB)"
+        } else {
+            if (SherpaModelManager.isReady(this)) "준비됨" else "없음 (설정에서 '한국어 모델 다운로드' · 약 132MB)"
+        }
+        val overlayPerm = try {
+            AndroidSettings.canDrawOverlays(this)
+        } catch (t: Throwable) {
+            false
+        }
+        val overlay = when {
+            !cfg.overlayEnabled -> "꺼짐"
+            overlayPerm -> "켜짐"
+            else -> "켜짐 (권한 필요 — 설정에서 허용)"
+        }
         val token = if (cfg.token.isBlank()) "없음" else "설정됨"
         val words = if (cfg.wakeWords.isEmpty()) "없음" else cfg.wakeWords.joinToString(", ")
         configSummary.text = "8095: " + cfg.baseUrl +
             "\n토큰: " + token +
             "\n호출어: " + words +
-            "\n엔진: sherpa-onnx streaming-zipformer-korean (int8)" +
-            "\n모델: " + model
+            "\n호출 방식: " + (if (kwsMode) "전용 호출어 (KeywordSpotter · 약 8.9MB · v3.1-kws)" else "자유 받아쓰기 (OnlineRecognizer · 약 132MB)") +
+            "\n엔진: " + (if (kwsMode) "sherpa-onnx KeywordSpotter (ko-kws-zipformer-tiny int8)" else "sherpa-onnx streaming-zipformer-korean (int8)") +
+            "\n모델: " + model +
+            "\n실시간 자막 오버레이: " + overlay
     }
 
     /** v1.8: 최근 로그 전체(최대 500줄)를 클립보드로 복사 + 줄 수 토스트 */

@@ -1,6 +1,8 @@
 # 📱 AI음성비서 (안드로이드 · sherpa-onnx 한국어 스트리밍) — 설치 방법
 
 > v3.0부터 호출어 인식 엔진이 **Vosk → sherpa-onnx 스트리밍 한국어 음성인식**으로 바뀌었습니다.
+> **v3.1-kws**는 여기에 **전용 호출어 모드(`KeywordSpotter` · `kairess/ko-kws-zipformer-tiny` 약 8.9MB)** 와
+> **실시간 자막·음량(RMS/dB) 오버레이**를 더했고, 설정에서 기존 자유 받아쓰기(약 132MB)와 골라 쓸 수 있습니다.
 > 앱 이름 **`AI음성비서`**, 패키지 ID **`com.jini.voice`**, 고정 서명 키는 그대로라 기존 앱 위에 **덮어쓰기 설치**됩니다.
 
 > **회원가입 0번 · API 키 0개 · 100% 무료 · 100% 오프라인 인식**
@@ -10,7 +12,39 @@
 > - 호출어 대기는 **sherpa-onnx `streaming-zipformer-korean-2024-06-16` (int8 · 약 126MB · Apache 2.0)** 이 실시간으로
 >   한국어 문장을 그대로 전사하고, 그 안에 호출어(정확 또는 발음 유사)가 들어오면 즉시 깨웁니다.
 >   (TV 흡수 단어·Grammar 같은 꼼수 없이 진짜 문장을 읽습니다)
+> - **v3.1-kws**: 호출어 대기는 기본이 **전용 호출어 모드** — `sherpa-onnx KeywordSpotter` +
+>   `kairess/ko-kws-zipformer-tiny` (int8 · 약 8.9MB · 한국어 5,559시간 학습 · Apache 2.0)로 설정한 호출어만 정확히 잡습니다.
+>   설정에서 **기존 자유 받아쓰기 모드**(`streaming-zipformer-korean-2024-06-16`, int8 · 약 132MB)로 언제든 바꿀 수 있으며,
+>   두 모델은 폴더가 달라(`sherpa-kws` / `sherpa-korean`) 서로 지우지 않습니다.
+> - **실시간 자막·음량 오버레이**(기본 켜짐): 호출어 대기·대화 중 화면 위쪽에 듣는 글자/호출 감지 배지와 `RMS · dB` 레벨을 띄웁니다.
+>   '다른 앱 위에 표시' 권한이 없으면 앱은 그대로 동작하고 오버레이만 표시되지 않습니다.
 > - 인터넷은 **8095 호출**과 **모델 1회 다운로드**에만 씁니다.
+
+---
+
+## v3.1-kws 변경 (2026-12-28) — 전용 호출어 모드 + 실시간 자막 오버레이
+
+- **호출 방식 선택 (설정 → 호출 방식)**
+  - **전용 호출어 모드 (기본)**: `sherpa-onnx KeywordSpotter` + `kairess/ko-kws-zipformer-tiny` (int8 약 8.9MB, Apache 2.0)
+    - 다운로드 파일 4개: `encoder.int8.onnx` (8,481,159 B) · `decoder.int8.onnx` (431,885 B) · `joiner.int8.onnx` (393,417 B) · `tokens.txt` (20,034 B) = 9,326,495 B
+    - Hugging Face `kairess/ko-kws-zipformer-tiny` 에서 개별 파일로 순차 다운로드 → `filesDir/sherpa-kws` 에 저장
+      (`AtomicBoolean` 중복 클릭 락 · 파일별 `.part` + Range 이어받기 · Content-Length/바이트 수 + **SHA-256** 검증 · `.ready` 마커 · `zip`/4개 파일 직접 선택도 지원)
+    - **호출어 자동 변환**: 앱에 내장한 `assets/bpe.model` (27,393 B · SentencePiece unigram 2,000토큰 · 크기/SHA-256 검증)로
+      설정의 호출어 목록을 BPE 토큰으로 바꿔 `keywords.txt` 를 자동 생성합니다.
+      예) `뚱이 대답` → `▁ 뚱 이 ▁대 답 :2.0 #0.25 @뚱이대답` (민감도 슬라이더가 threshold 에 연동: 0.10→0.45 · 0.75(기본)→0.25 · 0.90→0.204)
+    - v3.0/v2.6 음량 보호 유지: TV 연동 기준 발화(꺼짐 1800 / 켜짐 3000, 15초 폴링) · dB 게이트(기본 +6.5dB, 조용한 방 자동 통과) ·
+      최소 피크 800 · 쿨다운(설정 기본 2.5초) · 소리 입력 0 자동 재연결(6→10→15초·최대 5회) · `[마이크]` 헬스 로그
+    - 로그: `[KWS] 전용 호출어 모델 로드 완료 …` · `[KWS] 전용 호출어 대기 시작 …` · `[호출어] 감지! "뚱이대답" (전용 호출어 KeywordSpotter) · 발화=… · +…dB …`
+  - **기존 자유 받아쓰기 모드**: v3.0 그대로 `OnlineRecognizer` + `streaming-zipformer-korean-2024-06-16` (약 132MB) · `WakeMatcher` 발음 유사 판정.
+    모델 폴더 `filesDir/sherpa-korean` 과 경로·설정(`한국어 모델 다운로드`, `모델 파일 직접 선택`)은 그대로 유지됩니다.
+- **실시간 자막·음량 오버레이 (`LiveMicOverlay` · `LiveTranscriptBus`)**
+  - 설정 → 7번 항목의 **`실시간 자막 · 음량(RMS/dB) 오버레이 표시`** 체크박스(기본 켜짐) + **`오버레이 권한 허용`** 버튼.
+  - 체크할 때 '다른 앱 위에 표시' 권한이 없으면 권한 설정 화면으로 안내합니다. 권한이 없거나 창 추가가 거부돼도 앱은 죽지 않고 오버레이만 생략됩니다.
+  - 전용 호출어 모드에서는 호출 감지 배지(`호출 감지: …`)와 `듣는 중…` + RMS/dB 를, 자유 받아쓰기 모드에서는 실시간 전사 글자 + RMS/dB 를,
+    대화 중에는 `SpeechRecognizer` 음량과 인식한 문장을 띄웁니다.
+  - 원본 모듈의 `kotlinx-coroutines` StateFlow 대신 이 앱의 `AppState`/`LogBus` 와 같은 리스너 + 메인 Handler 방식으로 바꿔 의존성을 늘리지 않았습니다(API 이름 유지).
+- **그대로 유지**: 앱 이름 `AI음성비서` · 8095 클라이언트 · WakeLock · 부팅 후 자동 시작(모드별 모델 준비 확인) · 마이크 자동 복구 · `[복사]` 로그 버튼 · 로그 스크롤 수정 · TV 연동.
+- `versionCode = 19`, `versionName = "3.1-kws"`, 고정 서명 키 `jini-release.jks` 그대로 — v3.0/v3.1 위 1초 덮어쓰기.
 
 ---
 
@@ -60,8 +94,9 @@ jini-voice/
 ├── README.md                  ← 지금 보는 문서
 ├── .github/workflows/build-apk.yml   ← GitHub Actions APK 자동 빌드
 └── app/
-    ├── libs/sherpa-onnx-static-link-onnxruntime-2.0.4.aar   ← sherpa-onnx Android AAR (Apache 2.0)
-    ├── build.gradle.kts (versionCode 18 / versionName "3.0")
+    ├── libs/sherpa-onnx-static-link-onnxruntime-2.0.4.aar   ← sherpa-onnx Android AAR (Apache 2.0 · OnlineRecognizer + KeywordSpotter 포함)
+    ├── build.gradle.kts (versionCode 19 / versionName "3.1-kws")
+    └── src/main/assets/bpe.model   ← 호출어 BPE 토크나이저용 SentencePiece 모델 (27,393 B · kairess/ko-kws-zipformer-tiny)
     └── src/main/… (Kotlin 소스, 화면, 내장 종료음 lamp_end.mp3)
 ```
 
@@ -76,10 +111,10 @@ jini-voice/
 ## 2단계 · 보조폰에 설치하고 설정 (약 5분, 1회)
 
 ### 2-1. 설치
-1. `AI음성비서-v3.0.apk` 를 보조폰으로 보냅니다. (카카오톡 **나와의 채팅**, Google 드라이브, USB 등)
+1. `AI음성비서-v3.1-kws.apk` 를 보조폰으로 보냅니다. (카카오톡 **나와의 채팅**, Google 드라이브, USB 등)
 2. 폰에서 파일을 눌러 설치 → **"출처를 알 수 없는 앱 설치"** 허용 → 설치 (Play 프로텍트가 뜨면 **검사 없이 설치**)
 3. 앱 **`AI음성비서`** 를 엽니다 → **마이크** 권한 **허용**, **알림** 권한 **허용**
-4. 기존 v2.6이 설치돼 있으면 **설정·로그는 그대로 유지**되고 앱만 덮어써집니다.
+4. 기존 v3.0 / v2.6이 설치돼 있으면 **설정·로그·이미 받은 모델은 그대로 유지**되고 앱만 덮어써집니다.
 
 ### 2-2. 설정 화면에서 딱 한 번 입력
 메인 화면의 **`설정`** 버튼을 누르고 아래를 채웁니다. (화면을 닫으면 자동 저장)
@@ -89,7 +124,9 @@ jini-voice/
 | **8095 주소** | 기본값 `https://myhome8095.duckdns.org` 그대로 (다르면 수정) |
 | **8095 토큰** | 기존에 쓰던 8095 토큰 붙여넣기 (가려서 저장됨) |
 | **호출어 목록** | 기본값 `뚱이 대답, 지니야 나와, 둥이 대답, 지니 나와` — 쉼표로 원하는 호출어 추가/변경 |
-| **민감도** | 기본 `0.75` — 낮추면 똑같이 발음해야, 높이면 비슷한 발음도 인정 (발음 유사도 기준 0.10→0.90 … 0.75→0.656 … 0.90→0.60) |
+| **민감도** | 기본 `0.75` — 낮추면 똑같이 발음해야, 높이면 비슷한 발음도 인정 (자유 받아쓰기: 발음 유사도 기준 0.10→0.90 … 0.75→0.656 … 0.90→0.60 · 전용 호출어: 문턱값 threshold 0.10→0.45 … 0.75→0.25 … 0.90→0.204) |
+| **호출 방식** | **전용 호출어 모드**(기본 · KeywordSpotter · 약 8.9MB) / **기존 자유 받아쓰기 모드**(OnlineRecognizer · 약 132MB) |
+| **실시간 자막 · 음량 오버레이** | 기본 켜짐 — `오버레이 권한 허용` 버튼으로 '다른 앱 위에 표시'를 허용해야 실제로 표시됩니다 |
 | **쿨다운** | 기본 `2.5초` (한 번 잡은 뒤 중복 감지 방지) |
 | **배경(TV) 대비 dB 게이트** | 켜기(기본) · 기준 슬라이더 `+2.0dB` ~ `+15.0dB` (0.5 단위, **기본 +6.5dB**). 조용한 방(배경 RMS 300 미만) 자동 통과 |
 | **연속 대화 종료어** | 기본 `^(끝\|그만\|종료\|대화 끝\|대화 종료\|)$` 그대로 |
@@ -100,24 +137,29 @@ jini-voice/
 | **마이크 입력 방식** | 기본 일반 마이크(MIC) · 반응이 없으면 음성 인식용(VOICE_RECOGNITION) 시도 |
 | **Sherpa 들은 문장 로그 표시** | 켜기(기본) — `[Sherpa] "들은 문장"` 진단 로그 |
 
-### 2-3. `한국어 모델 다운로드` — 딱 1번!
-1. 설정 화면 **3번 항목** → **`한국어 모델 다운로드 (약 126MB · Wi-Fi 권장)`** → **받기**
+### 2-3. 모델 다운로드 — 딱 1번!
+1. 설정 화면 **3번 항목** → **`전용 호출어 모델 다운로드 (약 8.9MB · Wi-Fi 권장)`** → **받기** (전용 호출어 모드 · 기본)
+   - Hugging Face `kairess/ko-kws-zipformer-tiny` 에서 파일 4개를 순차 다운로드하고, 크기 + SHA-256 해시를 검증한 뒤
+     설정의 호출어로 `keywords.txt` 를 자동 생성합니다. 실패 후 다시 누르면 이어서 받습니다.
+2. 자유 받아쓰기 모드로 바꿀 때만 설정 화면 **4번 항목** → **`한국어 모델 다운로드 (약 126MB · Wi-Fi 권장)`** → **받기**
    - Hugging Face `k2-fsa/sherpa-onnx-streaming-zipformer-korean-2024-06-16` 에서 파일 4개를 순차 다운로드합니다.
    - 화면에 `다운로드 2/4 · decoder-… 63% — 전체 45% (60MB / 126MB)` 처럼 표시됩니다.
    - 연결이 끊기면 다시 누르면 **이미 받은 파일은 건너뛰고** 받다 만 파일은 **이어서** 받습니다.
    - 다운로드가 안 되면 PC에서 위 Hugging Face 페이지의 4개 파일(또는 GitHub Release
      `sherpa-onnx-streaming-zipformer-korean-2024-06-16.tar.bz2`)을 받아 폰으로 복사한 뒤
      **`모델 파일 직접 선택`** 으로 고르면 됩니다(여러 개 한 번에 / 한 개씩 여러 번 모두 가능).
-2. **`배터리 제한 해제`** 버튼 → 뜨는 창에서 **허용**
-3. **`저장하고 닫기`** → 메인 화면에서 큰 **`시작`** 버튼
-4. 알림바에 **`AI음성비서 · 듣는 중`** 이 상시 떠 있으면 준비 끝! (첫 시작 때 모델 로드에 몇 초 걸립니다 — `[Sherpa] 모델 로드 완료 …`)
+3. **`배터리 제한 해제`** 버튼 → 뜨는 창에서 **허용**
+4. (오버레이를 쓸 때) 설정 화면 7번 항목 → **`오버레이 권한 허용 (설정 열기)`** → **다른 앱 위에 표시** 켜기
+5. **`저장하고 닫기`** → 메인 화면에서 큰 **`시작`** 버튼
+6. 알림바에 **`AI음성비서 · 듣는 중`** 이 상시 떠 있으면 준비 끝! (첫 시작 때 모델 로드에 몇 초 걸립니다 — `[KWS] 전용 호출어 모델 로드 완료 …` 또는 `[Sherpa] 모델 로드 완료 …`)
 
 ### 2-4. 첫 테스트
 1. **`지금 바로 말하기`** 버튼 → "네" 소리 → **"복도등 꺼"** 라고 말하기 → 답이 들리면 성공!
 2. 이어서 바로 **"거실등 켜"** 처럼 계속 말해도 됩니다(연속 대화).
 3. **"끝"** 이라고 하거나 3번 연속 조용히 있으면 종료음이 나고 호출어 대기로 돌아갑니다.
-4. 이제 **"뚱이 대답"** 이라고 불러 보세요 → 로그에 `[Sherpa] "뚱이 대답"` → `[호출어] 감지! …` → "네" → 질문 → 답변 → "끝".
-
+4. 이제 **"뚱이 대답"** 이라고 불러 보세요 → 전용 호출어 모드라면 로그에 `[KWS] 전용 호출어 대기 시작 …` → `[호출어] 감지! "뚱이대답" (전용 호출어 KeywordSpotter) …` → "네" → 질문 → 답변 → "끝".
+   (자유 받아쓰기 모드라면 `[Sherpa] "뚱이 대답"` → `[호출어] 감지! …`)
+5. 오버레이 권한이 있으면 화면 위쪽에 호출 감지 배지 · `듣는 중…` · `RMS … | +… dB` 가 보입니다.
 ---
 
 ## 사용법 요약
@@ -141,7 +183,10 @@ jini-voice/
 
 | 증상 | 해결 |
 |---|---|
-| 상태가 "모델 없음" | 설정 → **`한국어 모델 다운로드`** (또는 `모델 파일 직접 선택`) |
+| 상태가 "모델 없음" (전용 호출어) | 설정 → **`전용 호출어 모델 다운로드`** (또는 `전용 호출어 모델 파일 직접 선택` · 약 8.9MB) |
+| 상태가 "모델 없음" (자유 받아쓰기) | 설정 → **`한국어 모델 다운로드`** (또는 `모델 파일 직접 선택` · 약 132MB) |
+| 오버레이가 안 보임 | 설정 → **오버레이 권한 허용** → '다른 앱 위에 표시' 켜기 · `실시간 자막 · 음량(RMS/dB) 오버레이 표시` 체크 확인 |
+| 전용 호출어 모드에서 호출어가 건너뜀 | 로그 `[KWS] 모델 어휘로 바꿀 수 없어 건너뛴 호출어: …` — 한글 위주 호출어로 바꾸세요 (숫자·특수문자·외래어는 어휘에 없을 수 있음) |
 | 다운로드 실패 | 다시 **`한국어 모델 다운로드`** — 받은 파일은 건너뛰고 이어서 받습니다. 계속 안 되면 PC에서 받아 **`모델 파일 직접 선택`** |
 | 401 오류 | 설정 → **8095 토큰** 다시 붙여넣기 |
 | "연결하지 못했어요" | 보조폰 Wi-Fi 확인, 8095 주소가 `https://…` 인지 확인 |
@@ -155,7 +200,7 @@ jini-voice/
 | TTS 목소리 변경 | 설정 → **남성/여성 보이스 선택** → 삼성 TTS → 음성 선택 |
 | `[Sherpa]` 로그가 너무 많음 | 설정 → **Sherpa 들은 문장 로그 표시** 끄기 (감지·보류 로그는 유지) |
 | TV 소리가 커도 정말 커야 부르면 반응 | **TV 대비 데시벨 기준** 슬라이더를 내립니다(최소 +2.0dB) |
-| 폰 저장 공간 | 모델 약 126MB (`filesDir/sherpa-korean`) · 예전 Vosk 모델(약 250MB)은 설치 완료 시 자동 정리 |
+| 폰 저장 공간 | 전용 호출어 모델 약 8.9MB (`filesDir/sherpa-kws`) + 자유 받아쓰기 모델 약 126MB (`filesDir/sherpa-korean`) · 예전 Vosk 모델(약 250MB)은 자유 받아쓰기 모델 설치 완료 시 자동 정리 |
 
 ---
 
@@ -166,8 +211,9 @@ jini-voice/
 - **APK에 모델을 넣지 않았습니다**: APK를 가볍게 유지하려고 모델은 앱 첫 설정 때 1회 내려받습니다.
   (APK에는 sherpa-onnx 네이티브 라이브러리 `arm64-v8a` + `armeabi-v7a` 만 들어갑니다 — `x86` 계열 제외)
 - **사용 라이브러리**(모두 무료 오픈소스):
-  - sherpa-onnx 2.0.4 Android AAR — `sherpa-onnx-static-link-onnxruntime-2.0.4.aar` (Apache 2.0, onnxruntime 정적 링크)
+  - sherpa-onnx 2.0.4 Android AAR — `sherpa-onnx-static-link-onnxruntime-2.0.4.aar` (Apache 2.0, onnxruntime 정적 링크 · `OnlineRecognizer` + `KeywordSpotter`)
   - 한국어 모델 `sherpa-onnx-streaming-zipformer-korean-2024-06-16` (int8, Apache 2.0, Hugging Face `k2-fsa`)
+  - 전용 호출어 모델 `kairess/ko-kws-zipformer-tiny` (int8, Apache 2.0, Hugging Face `kairess`) + 내장 `bpe.model` (같은 저장소, Apache 2.0)
   - Apache Commons Compress 1.26.2 — tar.bz2 선택 설치용 (Apache 2.0)
   - AndroidX / Material Components (Apache 2.0)
 - **스레드/권한 흐름**: `VoiceService`(포그라운드, `foregroundServiceType="microphone"`) · `BootReceiver`(부팅·업데이트 후 자동 시작) ·
@@ -176,4 +222,4 @@ jini-voice/
   `greedy_search` · `maxActivePaths 4` · `numThreads 2` · endpoint 규칙 (rule1 2.4s 비무음, rule2 1.2s 무음, rule3 20s 장문) ·
   `16kHz 모노 PCM16` 0.1초 프레임 스트리밍.
 
-© 2026 · AI음성비서 v3.0 (sherpa-onnx streaming-zipformer-korean)
+© 2026 · AI음성비서 v3.1-kws (sherpa-onnx KeywordSpotter + streaming-zipformer-korean)

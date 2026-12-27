@@ -90,7 +90,11 @@ class VoiceService : Service() {
 
     private val main = Handler(Looper.getMainLooper())
     private var speaker: Speaker? = null
-    private var wakeEngine: SherpaWakeEngine? = null
+
+    /** v3.1-kws: 모드에 따라 [SherpaKwsWakeEngine] 또는 [SherpaWakeEngine] 을 쓴다 */
+    private var wakeEngine: WakeEngine? = null
+    private var wakeEngineMode: String = ""
+    private var liveOverlay: LiveMicOverlay? = null
     private var recognizer: SpeechRecognizer? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var executor: ExecutorService? = null
@@ -116,6 +120,10 @@ class VoiceService : Service() {
     private var thinkingStartedAt = 0L
     private var endSoundStartedAt = 0L
 
+    /** v3.1-kws: 대화 중 SpeechRecognizer 음량(오버레이 표시용) */
+    private var lastRmsLevel = 0f
+    private var lastDbLevel = 0f
+
     // ───────────────────────────── 생명주기 ─────────────────────────────
 
     override fun onCreate() {
@@ -125,11 +133,7 @@ class VoiceService : Service() {
         speaker = Speaker(this)
         executor = Executors.newSingleThreadExecutor()
         config = Settings.get(this)
-        wakeEngine = SherpaWakeEngine(
-            applicationContext,
-            { text, isFinal, score -> main.post { handleWakeText(text, isFinal, score) } },
-            { message -> main.post { handleWakeError(message) } }
-        )
+        liveOverlay = LiveMicOverlay(applicationContext)
         LogBus.add("서비스", "서비스 준비 완료")
     }
 
@@ -157,6 +161,14 @@ class VoiceService : Service() {
         } catch (t: Throwable) {
             // 무시
         }
+        wakeEngine = null
+        wakeEngineMode = ""
+        try {
+            liveOverlay?.hide()
+        } catch (t: Throwable) {
+            // 무시
+        }
+        LiveTranscriptBus.clear()
         destroyRecognizer()
         try {
             speaker?.shutdown()
@@ -228,6 +240,7 @@ class VoiceService : Service() {
         cancelBootDelay()
         cancelWakeRetry()
         main.removeCallbacks(wakeStableCheck)
+        hideOverlay()
         try {
             wakeEngine?.stop()
         } catch (t: Throwable) {
@@ -258,6 +271,7 @@ class VoiceService : Service() {
         cancelRecognitionTimeout()
         cancelWakeRetry()
         main.removeCallbacks(watchdog)
+        hideOverlay()
         try {
             wakeEngine?.stop()
         } catch (t: Throwable) {
@@ -283,6 +297,7 @@ class VoiceService : Service() {
             listeningActive = false
             cancelRecognitionTimeout()
             cancelWakeRetry()
+            hideOverlay()
             try {
                 wakeEngine?.stop()
             } catch (t: Throwable) {
@@ -306,10 +321,72 @@ class VoiceService : Service() {
         if (!running) return
         if (Settings.wakeLock(this)) acquireWakeLockIfNeeded() else releaseWakeLock()
         if (paused || conversation) return
+        // v3.1-kws: 호출 방식(전용 호출어 ↔ 자유 받아쓰기)이 바뀌면 엔진을 새로 만든다
+        if (wakeEngine != null && wakeEngineMode != config.wakeMode) {
+            try {
+                wakeEngine?.release()
+            } catch (t: Throwable) {
+                // 무시
+            }
+            wakeEngine = null
+            wakeEngineMode = ""
+        }
         cancelBootDelay()
         cancelWakeRetry()
         backoffMs = BACKOFF_MIN_MS
         startWakeOrIdle()
+    }
+
+    // ───────────────────────────── v3.1-kws 엔진 · 오버레이 공통 ─────────────────────────────
+
+    private fun isWakeModelReady(cfg: AppConfig): Boolean =
+        if (cfg.wakeMode == Settings.WAKE_MODE_KWS) KwsModelManager.isReady(this) else SherpaModelManager.isReady(this)
+
+    /** 현재 설정 모드에 맞는 호출어 엔진을 반환한다 (모드가 바뀌면 이전 엔진은 모델까지 해제). */
+    private fun ensureWakeEngine(mode: String): WakeEngine {
+        val existing = wakeEngine
+        if (existing != null && wakeEngineMode == mode) return existing
+        try {
+            existing?.release()
+        } catch (t: Throwable) {
+            // 무시
+        }
+        wakeEngine = null
+        val onText: (String, Boolean, Int) -> Unit = { text, isFinal, score ->
+            main.post { handleWakeText(text, isFinal, score) }
+        }
+        val onError: (String) -> Unit = { message ->
+            main.post { handleWakeError(message) }
+        }
+        val created: WakeEngine = if (mode == Settings.WAKE_MODE_KWS) {
+            SherpaKwsWakeEngine(applicationContext, onText, onError)
+        } else {
+            SherpaWakeEngine(applicationContext, onText, onError)
+        }
+        wakeEngine = created
+        wakeEngineMode = mode
+        return created
+    }
+
+    private fun showOverlayIfNeeded() {
+        try {
+            if (!Settings.overlayEnabled(this)) {
+                liveOverlay?.hide()
+                return
+            }
+            val ov = liveOverlay ?: LiveMicOverlay(applicationContext).also { liveOverlay = it }
+            if (ov.canShow()) ov.show() else ov.hide()
+        } catch (t: Throwable) {
+            // 오버레이 실패는 호출어 동작을 막지 않는다
+        }
+    }
+
+    private fun hideOverlay() {
+        try {
+            liveOverlay?.hide()
+        } catch (t: Throwable) {
+            // 무시
+        }
     }
 
     // ───────────────────────────── 호출어 대기 ─────────────────────────────
@@ -331,14 +408,21 @@ class VoiceService : Service() {
             return
         }
         config = Settings.get(this)
-        if (!SherpaModelManager.isReady(this)) {
+        if (!isWakeModelReady(config)) {
             stopWakeForIdle()
-            setPhase(VoicePhase.IDLE, "모델 없음 — 설정에서 '한국어 모델 다운로드'를 눌러 주세요 (약 132MB · '지금 바로 말하기'는 바로 가능)")
-            LogBus.add("서비스", "sherpa-onnx 한국어 모델이 아직 없어요. 설정 → '한국어 모델 다운로드'(약 132MB)를 눌러 주세요.")
+            hideOverlay()
+            if (config.wakeMode == Settings.WAKE_MODE_KWS) {
+                setPhase(VoicePhase.IDLE, "전용 호출어 모델 없음 — 설정에서 '전용 호출어 모델 다운로드'를 눌러 주세요 (약 8.9MB · '지금 바로 말하기'는 바로 가능)")
+                LogBus.add("서비스", "전용 호출어 모델(ko-kws-zipformer-tiny 약 8.9MB)이 아직 없어요. 설정 → '전용 호출어 모델 다운로드'를 눌러 주세요.")
+            } else {
+                setPhase(VoicePhase.IDLE, "모델 없음 — 설정에서 '한국어 모델 다운로드'를 눌러 주세요 (약 132MB · '지금 바로 말하기'는 바로 가능)")
+                LogBus.add("서비스", "sherpa-onnx 한국어 모델이 아직 없어요. 설정 → '한국어 모델 다운로드'(약 132MB)를 눌러 주세요.")
+            }
             return
         }
         if (config.wakeWords.isEmpty()) {
             stopWakeForIdle()
+            hideOverlay()
             setPhase(VoicePhase.IDLE, "호출어가 비어 있어요 — 설정에서 호출어를 입력해 주세요")
             LogBus.add("서비스", "호출어 목록이 비어 있어요. 설정에서 호출어를 입력해 주세요.")
             return
@@ -350,7 +434,7 @@ class VoiceService : Service() {
         if (!running || paused || conversation) return
         val cfg = Settings.get(this)
         config = cfg
-        if (!SherpaModelManager.isReady(this) || cfg.wakeWords.isEmpty()) {
+        if (!isWakeModelReady(cfg) || cfg.wakeWords.isEmpty()) {
             startWakeOrIdle()
             return
         }
@@ -361,13 +445,24 @@ class VoiceService : Service() {
         } catch (t: Throwable) {
             // 무시
         }
-        setPhase(VoicePhase.WAKEWORD, "호출어를 기다리는 중… (" + cfg.wakeWords.joinToString(", ") + ")")
-        wakeEngine?.start()
+        val engine = ensureWakeEngine(cfg.wakeMode)
+        val kwsMode = cfg.wakeMode == Settings.WAKE_MODE_KWS
+        setPhase(
+            VoicePhase.WAKEWORD,
+            "호출어를 기다리는 중… (" + cfg.wakeWords.joinToString(", ") + ") · " +
+                (if (kwsMode) "전용 호출어 모드" else "자유 받아쓰기 모드")
+        )
+        showOverlayIfNeeded()
+        engine.start()
         LogBus.add(
             "호출어",
-            "Sherpa 호출어 대기 시작 — 호출어 " + cfg.wakeWords.size + "개, 민감도 " + fmt(cfg.sensitivity, 2) +
+            "호출어 대기 시작 — 호출어 " + cfg.wakeWords.size + "개, 민감도 " + fmt(cfg.sensitivity, 2) +
                 ", 쿨다운 " + fmt(cfg.cooldownSec, 1) + "초, 마이크 " + Settings.micSourceLabel(cfg.micSource) +
-                ", 엔진 sherpa-onnx(streaming-zipformer-korean int8)"
+                ", 엔진 " + (if (kwsMode) {
+                    "sherpa-onnx KeywordSpotter(ko-kws-zipformer-tiny int8 · 약 8.9MB · 전용 호출어 모드)"
+                } else {
+                    "sherpa-onnx OnlineRecognizer(streaming-zipformer-korean int8 · 약 132MB · 자유 받아쓰기 모드)"
+                })
         )
         main.removeCallbacks(wakeStableCheck)
         main.postDelayed(wakeStableCheck, 10000L)
@@ -395,15 +490,25 @@ class VoiceService : Service() {
     private fun handleWakeError(message: String) {
         if (!running || conversation) return
         LogBus.add("호출어", "오류: " + message)
+        hideOverlay()
         try {
             wakeEngine?.stop()
         } catch (t: Throwable) {
             // 무시
         }
         if (paused) return
+        // v3.1-kws: 호출어를 모델 어휘로 바꾸지 못한 경우는 설정을 고치도록 그대로 알린다
+        if (message.contains("호출어를")) {
+            setPhase(VoicePhase.IDLE, message)
+            return
+        }
         val lower = message.lowercase(Locale.US)
         if (lower.contains("model") || message.contains("모델")) {
-            setPhase(VoicePhase.IDLE, "모델을 읽지 못했어요 — 설정에서 '한국어 모델 다운로드'를 다시 눌러 주세요")
+            if (config.wakeMode == Settings.WAKE_MODE_KWS) {
+                setPhase(VoicePhase.IDLE, "전용 호출어 모델을 읽지 못했어요 — 설정에서 '전용 호출어 모델 다운로드'를 다시 눌러 주세요")
+            } else {
+                setPhase(VoicePhase.IDLE, "모델을 읽지 못했어요 — 설정에서 '한국어 모델 다운로드'를 다시 눌러 주세요")
+            }
             return
         }
         scheduleWakeRetry()
@@ -451,6 +556,8 @@ class VoiceService : Service() {
         } catch (t: Throwable) {
             // 무시
         }
+        // v3.1-kws: '지금 바로 말하기'로 시작한 경우에도 오버레이를 준비한다
+        showOverlayIfNeeded()
         destroyRecognizer()
         speaker?.stopSpeaking()
         speaker?.stopEndSound()
@@ -472,6 +579,8 @@ class VoiceService : Service() {
         }
         listeningActive = true
         setPhase(VoicePhase.RECOGNIZING, "듣는 중… 말하세요")
+        showOverlayIfNeeded()
+        LiveTranscriptBus.updatePartial("듣는 중… 말하세요", lastRmsLevel, lastDbLevel)
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ko-KR")
@@ -525,6 +634,7 @@ class VoiceService : Service() {
         if (!isTurnActive(gen)) return
         AppState.lastHeard = text
         LogBus.add("나", text)
+        LiveTranscriptBus.updateFinal(text, lastRmsLevel, lastDbLevel)
         config = Settings.get(this)
         if (isEndPhrase(text, config.endRegex)) {
             finishConversation("종료어 \"" + text + "\" → 대화 종료", gen)
@@ -699,7 +809,13 @@ class VoiceService : Service() {
 
         override fun onBeginningOfSpeech() {}
 
-        override fun onRmsChanged(rmsdB: Float) {}
+        override fun onRmsChanged(rmsdB: Float) {
+            // v3.1-kws: SpeechRecognizer 음량(-2~10 dB)을 RMS 로 바꿔 오버레이에 표시
+            val rms = (32767.0 * Math.pow(10.0, (rmsdB - 10.0) / 20.0)).toFloat()
+            lastRmsLevel = rms
+            lastDbLevel = rmsdB
+            LiveTranscriptBus.updateLevel(rms, rmsdB)
+        }
 
         override fun onBufferReceived(buffer: ByteArray?) {}
 

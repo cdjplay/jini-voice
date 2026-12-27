@@ -134,12 +134,98 @@
             android:textColor="@color/text_muted"
             android:textSize="12sp" />
 
-        <!-- 3. 한국어 모델 (v3.0 sherpa-onnx) -->
+        <!-- 2-1. 호출 방식 (v3.1-kws) -->
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="18dp"
+            android:text="호출 방식 (엔진 선택)"
+            android:textColor="@color/text_main"
+            android:textSize="15sp"
+            android:textStyle="bold" />
+
+        <RadioGroup
+            android:id="@+id/rgWakeMode"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:orientation="vertical">
+
+            <RadioButton
+                android:id="@+id/rbWakeKws"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="전용 호출어 모드 (KeywordSpotter · 약 8.9MB · 권장)" />
+
+            <RadioButton
+                android:id="@+id/rbWakeAsr"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="기존 자유 받아쓰기 모드 (OnlineRecognizer · 약 132MB)" />
+        </RadioGroup>
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="전용 호출어 모드: kairess/ko-kws-zipformer-tiny (한국어 5,559시간 학습 · int8 약 8.9MB · Apache 2.0)로 위 호출어 목록만 정확히 잡아요. 호출어는 BPE 토큰으로 자동 변환해 keywords.txt로 등록하고, 위 민감도 슬라이더가 문턱값(threshold · 기본 0.75 → 0.25)에 연동돼요. / 자유 받아쓰기 모드: v3.0의 132MB 스트리밍 모델로 문장 전체를 받아써서 호출어(발음 유사 포함)를 찾아요. 두 모델은 따로 저장돼 모드를 바꿔도 서로 지우지 않아요."
+            android:textColor="@color/text_muted"
+            android:textSize="12sp" />
+
+        <!-- 3. 전용 호출어 모델 (v3.1-kws · 약 8.9MB) -->
         <TextView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="22dp"
-            android:text="3. 한국어 음성 모델 (sherpa-onnx streaming-zipformer-korean-2024-06-16 · 무료 · 가입 없음)"
+            android:text="3. 전용 호출어 모델 (sherpa-onnx KeywordSpotter · kairess/ko-kws-zipformer-tiny · 약 8.9MB · 무료)"
+            android:textColor="@color/section_title"
+            android:textSize="16sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:id="@+id/tvKwsModelStatus"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:text="전용 호출어 모델이 아직 없어요 — '전용 호출어 모델 다운로드'를 눌러 주세요 (약 8.9MB, 1회)"
+            android:textColor="@color/text_main"
+            android:textSize="14sp" />
+
+        <ProgressBar
+            android:id="@+id/pbKwsModel"
+            style="?android:attr/progressBarStyleHorizontal"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:max="100" />
+
+        <Button
+            android:id="@+id/btnKwsDownload"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:text="전용 호출어 모델 다운로드 (약 8.9MB · Wi-Fi 권장)" />
+
+        <Button
+            android:id="@+id/btnKwsPickFiles"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:text="전용 호출어 모델 파일 직접 선택 (zip 또는 4개 파일)" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:text="공식 주소: huggingface.co/kairess/ko-kws-zipformer-tiny — 파일 4개(encoder.int8.onnx / decoder.int8.onnx / joiner.int8.onnx / tokens.txt)를 받고, 앱에 내장된 bpe.model로 호출어 keywords.txt를 자동 생성해요. 받은 파일은 크기와 SHA-256 해시로 검증하고, 실패 후 다시 누르면 받은 곳부터 이어서 받아요. 자유 받아쓰기 모델(filesDir/sherpa-korean)과 폴더가 달라 서로 지우지 않아요."
+            android:textColor="@color/text_muted"
+            android:textSize="12sp" />
+
+        <!-- 4. 자유 받아쓰기 모델 (v3.0 · 기존 · 약 132MB) -->
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="22dp"
+            android:text="4. 자유 받아쓰기 모델 (기존 v3.0 · sherpa-onnx streaming-zipformer-korean-2024-06-16 · 약 132MB · 무료)"
             android:textColor="@color/section_title"
             android:textSize="16sp"
             android:textStyle="bold" />
@@ -183,12 +269,12 @@
             android:textColor="@color/text_muted"
             android:textSize="12sp" />
 
-        <!-- 4. 연속 대화 -->
+        <!-- 5. 연속 대화 -->
         <TextView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="22dp"
-            android:text="4. 연속 대화 · 목소리 · 종료음"
+            android:text="5. 연속 대화 · 목소리 · 종료음"
             android:textColor="@color/section_title"
             android:textSize="16sp"
             android:textStyle="bold" />
@@ -253,12 +339,12 @@
             android:layout_height="wrap_content"
             android:text="종료음 미리듣기" />
 
-        <!-- 5. 백그라운드 유지 -->
+        <!-- 6. 백그라운드 유지 -->
         <TextView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="22dp"
-            android:text="5. 백그라운드 유지 (먹통 방지)"
+            android:text="6. 백그라운드 유지 (먹통 방지)"
             android:textColor="@color/section_title"
             android:textSize="16sp"
             android:textStyle="bold" />
@@ -300,12 +386,12 @@
             android:layout_height="wrap_content"
             android:text="재부팅·앱 업데이트 후 자동 시작" />
 
-        <!-- 6. 마이크 입력 · 진단 로그 (v1.1) -->
+        <!-- 7. 마이크 입력 · 진단 로그 (v1.1) · 실시간 자막 오버레이 (v3.1-kws) -->
         <TextView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="22dp"
-            android:text="6. 마이크 입력 · 진단 로그"
+            android:text="7. 마이크 입력 · 진단 로그 · 실시간 자막"
             android:textColor="@color/section_title"
             android:textSize="16sp"
             android:textStyle="bold" />
@@ -350,6 +436,38 @@
             android:layout_height="wrap_content"
             android:layout_marginTop="10dp"
             android:text="Sherpa 들은 문장 로그 표시 ([Sherpa] 전사 · 마이크 볼륨 진단 · 기본 켜짐)" />
+
+        <!-- v3.1-kws: 실시간 자막 · 음량(RMS/dB) 오버레이 -->
+        <CheckBox
+            android:id="@+id/cbOverlay"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:text="실시간 자막 · 음량(RMS/dB) 오버레이 표시 (다른 앱 위에 표시 · 기본 켜짐)" />
+
+        <TextView
+            android:id="@+id/tvOverlayPermStatus"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:text="실시간 자막 오버레이: 확인 중…"
+            android:textColor="@color/text_main"
+            android:textSize="14sp" />
+
+        <Button
+            android:id="@+id/btnOverlayPerm"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:text="오버레이 권한 허용 (설정 열기)" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:text="켜면 호출어 대기·대화 중에 화면 위쪽에 듣는 글자 · 호출 감지 배지 · RMS/dB 레벨을 띄워요('호출 감지', '듣는 중…', 실시간 전사 글자). '다른 앱 위에 표시' 권한이 없으면 앱이 멈추지 않고 오버레이만 조용히 생략돼요. 체크할 때 권한이 없으면 설정 화면으로 안내해요."
+            android:textColor="@color/text_muted"
+            android:textSize="12sp" />
 
         <CheckBox
             android:id="@+id/cbDbGate"
