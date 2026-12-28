@@ -13,7 +13,6 @@ import com.k2fsa.sherpa.onnx.OnlineStream
 import com.k2fsa.sherpa.onnx.OnlineTransducerModelConfig
 import java.util.Locale
 import kotlin.math.log10
-import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
 /**
@@ -22,12 +21,10 @@ import kotlin.math.sqrt
  *  - 모델: `kairess/ko-kws-zipformer-tiny` (int8 · 약 8.9MB · Apache 2.0 · 오프라인)
  *  - 마이크 16kHz 모노 PCM16 (0.1초 = 1600 샘플) → OnlineStream.acceptWaveform → KeywordSpotter.decode
  *  - 호출어: 설정의 호출어 목록을 내장 bpe.model 로 BPE 토큰화해 `keywords.txt` 로 등록
- *      · 민감도 슬라이더 → threshold (기본 0.75 → 0.247), 가산점 boost 2.0
+ *      · 민감도 슬라이더 → threshold (기본 0.75 → 0.125), 가산점 boost 2.0
  *      · 키워드가 문턱값을 넘으면 `[호출어] 감지! … (전용 호출어(KeywordSpotter))` 로그 후 onText → VoiceService 대화 시작
- *  - v3.0 / v2.6 음량 보호 유지:
- *      · 거실 삼성 TV 전원 15초 폴링 (TV 켜짐 = 기준 발화 3000 / 꺼짐 = 1800)
- *      · dB 게이트 (기본 ON +6.5dB, 조용한 방 배경<300 자동 통과) · 최소 피크 800 · 쿨다운(설정 기본 2.5초)
- *      · 소리 입력 0 자동 재연결 (6→10→15초 · 최대 5회) · [마이크] 볼륨 헬스 로그
+ *  - 주변 소음에 맞춘 호출 기준. TV 상태를 조회하지 않는다.
+ *  - 무음 입력 재연결과 5초 단위 마이크 진단을 유지한다.
  *  - 마이크 레벨/상태는 LiveTranscriptBus 로도 발행 (실시간 자막·음량 오버레이)
  *  - 부팅 10초 대기 · WakeLock · 서비스 생명주기는 기존 VoiceService 그대로.
  */
@@ -40,41 +37,37 @@ class SherpaKwsWakeEngine(
         const val SAMPLE_RATE = 16000
         private const val FRAME_SAMPLES = 1600 // 0.1초
         private const val NUM_THREADS = 2
-        private const val MAX_ACTIVE_PATHS = 4
+        private const val MAX_ACTIVE_PATHS = 6
         private const val NUM_TRAILING_BLANKS = 1
 
-        private const val MIC_HEALTH_FIRST_DELAY_MS = 2000L
-        private const val MIC_HEALTH_INTERVAL_MS = 15000L
+        private const val MIC_HEALTH_FIRST_DELAY_MS = 5000L
+        private const val MIC_HEALTH_INTERVAL_MS = 5000L
 
         // ── v1.5: 소리 입력 0 자동 재연결 (SherpaWakeEngine v3.0 과 동일) ──
-        private const val ZERO_MIC_WAIT_FIRST_MS = 6000L
+        private const val ZERO_MIC_WAIT_FIRST_MS = 3000L
         private const val ZERO_MIC_WAIT_SECOND_MS = 10000L
         private const val ZERO_MIC_WAIT_MAX_MS = 15000L
         private const val ZERO_MIC_MAX_ATTEMPTS = 5
         private const val MIC_REOPEN_PAUSE_MS = 300L
 
-        /** 배경 RMS 가 이보다 작으면 TV 없는 조용한 방으로 보고 dB 게이트 자동 통과 */
-        const val DB_GATE_QUIET_AMBIENT_RMS = 300.0
         /** 최근 5초 배경 추적 창 (0.1초 프레임 50개) */
         const val AMBIENT_WINDOW_FRAMES = 50
-        /** 피크가 이보다 작으면 [호출어] 보류 로그를 찍지 않는다 */
-        const val QUIET_LOG_SUPPRESS_PEAK = 1200
         /** v1.4: 발화 구간 최소 피크 — 이보다 작으면 무음/초저소음으로 거부 */
-        const val MIN_PEAK = 800
+        const val MIN_PEAK = 400
+        // Digital PCM noise estimate, not an SPL measurement.
+        const val QUIET_RMS = 50.0
         /** 키워드가 잡히는 순간의 발화 음량/피크를 추정하는 최근 창 (0.1초 프레임 20개 = 2초) */
         const val UTTER_WINDOW_FRAMES = 20
         /** 오버레이에 '듣는 중…' 을 띄우기 시작하는 최소 RMS */
         const val OVERLAY_ACTIVE_RMS = 400.0
 
-        // ── v2.6: 거실 삼성 TV 전원 연동 자동 전환 ──
-        const val TV_ON_MIN_RMS = 3000
-        const val TV_OFF_MIN_RMS = 1800
-        const val TV_STATUS_POLL_INTERVAL_MS = 15000L
-        const val TV_STATUS_MAX_FAILURES = 3
+        // Estimate the noise floor from low-energy frames. The configured
+        // dB margin is applied separately and can raise this minimum.
+        fun adaptiveMinRms(ambient: Double): Int = 100 + 2 * ambient.toInt()
 
-        /** 발화 구간 RMS 가 배경 RMS 보다 얼마나 큰지(dB) — 20·log10(발화 / max(배경, 100)) */
+        /** 발화 구간 RMS 가 배경 RMS 보다 얼마나 큰지(dB) — 20·log10(발화 / max(배경, 50)) */
         fun relativeDb(utterRms: Double, ambientRms: Double): Double {
-            val ambient = Math.max(ambientRms, 100.0)
+            val ambient = Math.max(ambientRms, 50.0)
             val utter = Math.max(utterRms, 1.0)
             return 20.0 * log10(utter / ambient)
         }
@@ -102,18 +95,6 @@ class SherpaKwsWakeEngine(
 
     @Volatile
     private var record: AudioRecord? = null
-
-    /** 현재 적용 중인 동적 기준 발화 RMS — 거실 TV 켜짐/기본 3000, 꺼짐 1800 */
-    @Volatile
-    private var currentMinRms: Int = TV_ON_MIN_RMS
-
-    /** TV 전원 상태 폴링 스레드 (데몬 · stop() 시 종료) */
-    @Volatile
-    private var tvPoller: Thread? = null
-
-    /** 마지막으로 로그에 남긴 TV 상태 (같은 상태는 engine 재시작 후에도 다시 로그하지 않는다) */
-    @Volatile
-    private var lastLoggedTvOn: Boolean? = null
 
     @Synchronized
     private fun ensureSpotter(key: String, threshold: Float): KeywordSpotter {
@@ -177,7 +158,6 @@ class SherpaKwsWakeEngine(
     override fun start() {
         stop()
         running = true
-        currentMinRms = TV_ON_MIN_RMS // 시작 시 안전 기본값 3000 (첫 조회는 폴러가 즉시)
         val mySession = ++session
         val worker = Thread {
             var reported = false
@@ -201,10 +181,7 @@ class SherpaKwsWakeEngine(
                 val dbGateDeltaDb = cfg.dbGateDeltaDb
                 val cooldownMs = (cfg.cooldownSec * 1000f).toLong()
 
-                // v2.6: 거실 삼성 TV 전원 상태 폴링 시작 (듣는 동안 15초마다 · stop() 시 종료)
-                startTvStatusPoller(cfg.baseUrl, cfg.token, mySession)
-
-                val st = kws.createStream()
+                var st = kws.createStream()
                 stream = st
 
                 val source = audioSource()
@@ -251,11 +228,10 @@ class SherpaKwsWakeEngine(
                         KwsModelConfig.formatThreshold(threshold) + " · boost " + fmt1(KwsModelConfig.KEYWORD_BOOST) + ") · 쿨다운 " +
                         fmt1(cfg.cooldownSec) + "초 · dB 게이트 " +
                         (if (dbGateEnabled) {
-                            "ON(+" + fmt1(dbGateDeltaDb) + "dB, 배경<" + DB_GATE_QUIET_AMBIENT_RMS.roundToInt() + " 자동통과)"
+                            "ON(+" + fmt1(dbGateDeltaDb) + "dB)"
                         } else {
                             "OFF"
-                        }) +
-                        " · 기준 발화 ≥TV연동(꺼짐" + TV_OFF_MIN_RMS + "/켜짐" + TV_ON_MIN_RMS + "·현재 " + currentMinRms + ")"
+                        })
                 )
                 ar.startRecording()
 
@@ -306,6 +282,7 @@ class SherpaKwsWakeEngine(
 
                 fun currentAmbientRms(): Double = ambientPercentile(rmsWindow, rmsWindowCount)
 
+                var quietGain = 1.0
                 var lastWakeAt = 0L
                 var lastRejectLogAt = 0L
 
@@ -313,7 +290,6 @@ class SherpaKwsWakeEngine(
                 val startedAt = SystemClock.elapsedRealtime()
                 var nextMicCheckAt = startedAt + MIC_HEALTH_FIRST_DELAY_MS
                 var windowPeak = 0
-                var lastMicState = -1
 
                 // ── v1.5: 소리 입력 0 자동 재연결 상태 ──
                 var zeroSinceAt = 0L
@@ -322,12 +298,12 @@ class SherpaKwsWakeEngine(
 
                 while (running && session == mySession) {
                     val n = ar.read(frame, 0, frame.size)
-                    if (n < 0) {
+                    // 블로킹 읽기가 빈 버퍼를 반환해도 서비스의 재시도 경로로 보낸다.
+                    if (n <= 0) {
                         reported = true
                         onError("마이크 읽기 오류 (" + n + ")")
                         break
                     }
-                    if (n == 0) continue
 
                     var framePeak = 0
                     var sumSq = 0.0
@@ -336,10 +312,23 @@ class SherpaKwsWakeEngine(
                         val a = if (v < 0) -v else v
                         if (a > framePeak) framePeak = a
                         sumSq += v.toDouble() * v.toDouble()
-                        floats[i] = frame[i] / 32768.0f
+                    }
+                    // Use the previous noise estimate so the current syllable does
+                    // not raise its own floor. Keep all amplitude checks on raw PCM.
+                    val ambientBefore = currentAmbientRms()
+                    val frameRms = sqrt(sumSq / n.coerceAtLeast(1))
+                    val noiseScale = ambientBefore.toInt() * 400
+                    val divisor = maxOf(6800, framePeak, noiseScale).coerceAtMost(32768).toFloat()
+                    // Quiet-room boost only after the noise floor has settled.
+                    val quietSpeech = rmsWindowCount >= AMBIENT_WINDOW_FRAMES &&
+                        ambientBefore < QUIET_RMS && frameRms >= maxOf(12.0, ambientBefore * 1.8)
+                    val targetGain = if (quietSpeech) (180.0 / frameRms).coerceIn(1.0, 4.0) else 1.0
+                    quietGain += (targetGain - quietGain) * (if (targetGain > quietGain) 0.65 else 0.35)
+                    val safeGain = minOf(quietGain, divisor.toDouble() * 0.95 / maxOf(1, framePeak)).coerceAtLeast(1.0)
+                    for (i in 0 until n) {
+                        floats[i] = (frame[i] / divisor * safeGain).coerceIn(-1.0, 1.0).toFloat()
                     }
                     if (framePeak > windowPeak) windowPeak = framePeak
-                    val frameRms = sqrt(sumSq / n.coerceAtLeast(1))
                     pushFrame(frameRms, framePeak)
                     val ambientNow = currentAmbientRms()
                     val dbNow = relativeDb(frameRms, ambientNow)
@@ -356,12 +345,13 @@ class SherpaKwsWakeEngine(
                         val peak = utterPeakMax()
                         val amb = currentAmbientRms()
                         val deltaDb = relativeDb(utterRms, amb)
-                        val quietRoom = amb < DB_GATE_QUIET_AMBIENT_RMS
-                        val minRms = currentMinRms
+                        val minRms = adaptiveMinRms(amb)
 
+                        val quietRoom = amb < QUIET_RMS
                         val levelOk = !dbGateEnabled || quietRoom ||
                             (utterRms >= minRms.toDouble() && deltaDb >= dbGateDeltaDb)
-                        val peakOk = peak >= MIN_PEAK
+                        val quietPeak = if (rmsWindowCount >= AMBIENT_WINDOW_FRAMES) maxOf(60, (amb * 3.0).toInt()) else 180
+                        val peakOk = peak >= (if (quietRoom) quietPeak else MIN_PEAK)
                         val cooldownOk = lastWakeAt == 0L || now - lastWakeAt >= cooldownMs
 
                         if (levelOk && peakOk && cooldownOk) {
@@ -376,6 +366,7 @@ class SherpaKwsWakeEngine(
                                     (if (!dbGateEnabled) " · dB 게이트 꺼짐" else if (quietRoom) " · 조용한 방 자동 통과" else "") +
                                     " · threshold " + KwsModelConfig.formatThreshold(threshold)
                             )
+                            lastCommandAmbient = amb
                             onText(kw, true, 100)
                         } else {
                             val why = when {
@@ -388,7 +379,7 @@ class SherpaKwsWakeEngine(
                                 else -> "배경 대비 음량 부족 (" + String.format(Locale.US, "%+.1f", deltaDb) +
                                     "dB < +" + fmt1(dbGateDeltaDb) + "dB, 배경=" + String.format(Locale.US, "%.0f", amb) + ")"
                             }
-                            if (now - lastRejectLogAt >= 1000L && (peak >= QUIET_LOG_SUPPRESS_PEAK || utterRms >= 1000.0)) {
+                            if (now - lastRejectLogAt >= 1000L) {
                                 lastRejectLogAt = now
                                 LogBus.add("호출어", "후보 보류 \"" + kw + "\" — " + why)
                             }
@@ -398,7 +389,7 @@ class SherpaKwsWakeEngine(
                     }
 
                     // 실시간 자막/음량 오버레이 (0.1초마다 — 리스너가 있을 때만 메인으로 전달됨)
-                    if (frameRms >= OVERLAY_ACTIVE_RMS) {
+                    if (frameRms >= (if (ambientNow < QUIET_RMS) maxOf(12.0, ambientNow * 1.8) else OVERLAY_ACTIVE_RMS)) {
                         LiveTranscriptBus.updatePartial("듣는 중…", frameRms.toFloat(), dbNow.toFloat())
                     } else {
                         LiveTranscriptBus.updatePartial("", frameRms.toFloat(), dbNow.toFloat())
@@ -462,9 +453,9 @@ class SherpaKwsWakeEngine(
                                     ar = fresh
                                     record = fresh
                                     fresh.startRecording()
+                                    quietGain = 1.0
                                     resetUtter()
                                     windowPeak = 0
-                                    lastMicState = -1
                                     zeroSinceAt = SystemClock.elapsedRealtime()
                                     nextMicCheckAt = zeroSinceAt + MIC_HEALTH_FIRST_DELAY_MS
                                     LogBus.add(
@@ -478,17 +469,19 @@ class SherpaKwsWakeEngine(
                         }
                     }
 
-                    // 마이크 입력 볼륨 헬스: 첫 2초 뒤 1회 + 이후 15초마다, 상태가 바뀔 때만 로그
+                    // Check between decoder iterations on the audio worker.
+                    // Only replace after a loud interval ends on a quieter frame.
                     if (now >= nextMicCheckAt) {
-                        val state = if (windowPeak <= 0) 0 else 1
-                        if (state != lastMicState) {
-                            lastMicState = state
-                            if (state == 0) {
-                                LogBus.add("마이크", "소리 입력 0 (다른 앱 점유/무음 가능)")
-                            } else {
-                                LogBus.add("마이크", "정상 (피크=" + windowPeak + ")")
-                            }
+                        val tag = if (framePeak < 250 && windowPeak >= 3500) {
+                            val next = kws.createStream()
+                            st.release()
+                            st = next
+                            stream = next
+                            "KWS"
+                        } else {
+                            "마이크"
                         }
+                        LogBus.add(tag, "정상 (피크=" + windowPeak + ")")
                         windowPeak = 0
                         nextMicCheckAt = now + MIC_HEALTH_INTERVAL_MS
                     }
@@ -526,88 +519,13 @@ class SherpaKwsWakeEngine(
         worker.start()
     }
 
-    /**
-     * v2.6: 거실 삼성 TV 전원 상태 폴러 — 듣는 동안 15초마다 GET {baseUrl}/samsung/status 를 조회해
-     * 동적 기준 발화(currentMinRms)를 바꾼다.
-     *  - TV 켜짐(on)            → 3000 (TV 오탐 차단)
-     *  - TV 꺼짐(off / standby) → 1800 (작은 호출 즉시 통과)
-     *  - 최초 기본값 · 조회 실패 → 안전 기본값 3000 (유효한 직전 상태가 있으면 유지, 3회 연속 실패 시 3000 폴백)
-     */
-    private fun startTvStatusPoller(baseUrl: String, token: String, mySession: Int) {
-        val t = Thread {
-            var failStreak = 0
-            var errorLogged = false
-            while (running && session == mySession) {
-                val res = JiniClient.fetchSamsungStatus(baseUrl, token)
-                val tvOn: Boolean? = when {
-                    res.ok && res.power == "on" -> true
-                    res.ok && (res.power == "off" || res.power == "standby") -> false
-                    else -> null
-                }
-                if (tvOn != null) {
-                    failStreak = 0
-                    errorLogged = false
-                    val newMin = if (tvOn) TV_ON_MIN_RMS else TV_OFF_MIN_RMS
-                    currentMinRms = newMin
-                    if (lastLoggedTvOn != tvOn) {
-                        lastLoggedTvOn = tvOn
-                        if (tvOn) {
-                            LogBus.add("TV연동", "거실 TV 켜짐 → 기준 발화 " + newMin + " (TV 오탐 차단)")
-                        } else {
-                            LogBus.add("TV연동", "거실 TV 꺼짐 → 기준 발화 " + newMin + " (작은 호출 즉시 통과)")
-                        }
-                    }
-                } else {
-                    failStreak++
-                    val reason = if (res.ok) "power=" + res.power.ifBlank { "?" } else res.error.ifBlank { "조회 실패" }
-                    if (!errorLogged) {
-                        errorLogged = true
-                        LogBus.add("TV연동", "상태 조회 실패 (" + reason.take(120) + ") → 기준 발화 " + currentMinRms + " 유지")
-                    }
-                    if (failStreak >= TV_STATUS_MAX_FAILURES) {
-                        if (currentMinRms != TV_ON_MIN_RMS) {
-                            currentMinRms = TV_ON_MIN_RMS
-                            LogBus.add(
-                                "TV연동",
-                                "상태 조회 " + TV_STATUS_MAX_FAILURES + "회 연속 실패 → 안전 기준 발화 " + TV_ON_MIN_RMS +
-                                    " (TV 오탐 차단)"
-                            )
-                        }
-                        lastLoggedTvOn = true
-                    }
-                }
-                // 15초 간격 — 200ms 씩 끊어 잠가 stop() 시 즉시 종료
-                val until = SystemClock.elapsedRealtime() + TV_STATUS_POLL_INTERVAL_MS
-                while (running && session == mySession && SystemClock.elapsedRealtime() < until) {
-                    try {
-                        Thread.sleep(200L)
-                    } catch (e: InterruptedException) {
-                        Thread.currentThread().interrupt()
-                        return@Thread
-                    }
-                }
-            }
-        }
-        t.isDaemon = true
-        t.name = "jini-kws-tv-status"
-        tvPoller = t
-        t.start()
-    }
-
     /** 마이크·스트림만 정리하고 모델(KeywordSpotter)은 메모리에 남긴다. */
+    @Volatile var lastCommandAmbient: Double = -1.0
+        private set
+
     override fun stop() {
         running = false
         session++
-        val poller = tvPoller
-        tvPoller = null
-        if (poller != null && poller != Thread.currentThread()) {
-            poller.interrupt()
-            try {
-                poller.join(300)
-            } catch (e: InterruptedException) {
-                Thread.currentThread().interrupt()
-            }
-        }
         val ar = record
         if (ar != null) {
             try {

@@ -112,7 +112,7 @@ object Settings {
     }
 
     fun playEndSound(context: Context): Boolean =
-        sp(context).getBoolean("play_end_sound", true)
+        sp(context).getBoolean("play_end_sound", false)
 
     fun setPlayEndSound(context: Context, value: Boolean) {
         sp(context).edit().putBoolean("play_end_sound", value).apply()

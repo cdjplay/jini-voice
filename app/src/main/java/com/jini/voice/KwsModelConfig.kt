@@ -43,12 +43,12 @@ object KwsModelConfig {
 
     /**
      * 민감도 슬라이더(0.10 엄격 ~ 0.90 관대, 기본 0.75) → KeywordSpotter 문턱값(threshold)
-     *   0.10 → 0.45 · 0.75(기본) → 0.25 · 0.90 → 0.204
+     *   0.10 → 0.45 · 0.75(기본) → 0.125 · 0.90 → 0.075
      * 문턱값이 낮을수록 잘 잡고(놓침↓·오탐↑), 높을수록 엄격하다.
      */
     fun thresholdForSensitivity(sensitivity: Float): Float {
         val s = sensitivity.coerceIn(0.1f, 0.9f)
-        return (0.45f - (s - 0.1f) * (0.20f / 0.65f)).coerceIn(0.20f, 0.45f)
+        return (0.45f - (s - 0.1f) * 0.50f).coerceIn(0.075f, 0.45f)
     }
 
     fun formatThreshold(threshold: Float): String = String.format(Locale.US, "%.3f", threshold)

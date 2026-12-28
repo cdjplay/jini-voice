@@ -482,6 +482,7 @@ class VoiceService : Service() {
         // v3.0: SherpaWakeEngine 이 실시간 전사에서 호출어를 확인한 순간에만 onText 를 올려보낸다
         // (엔진이 이미 WakeMatcher 로 검증했으므로 여기서 다시 거르지 않고 대화를 시작한다)
         if (WakeMatcher.normalize(text).isEmpty()) return
+        commandAmbient = (wakeEngine as? SherpaKwsWakeEngine)?.lastCommandAmbient ?: -1.0
         lastWakeAt = now
         LogBus.add("호출어", "감지! \"" + text + "\" (일치도 " + score + "%) → 대화 시작")
         beginConversation()
@@ -546,6 +547,8 @@ class VoiceService : Service() {
         turnGen++
         val gen = turnGen
         conversation = true
+        quietFallback = false
+        pcmFailures = 0
         listeningActive = false
         silenceRetries = 0
         cancelRecognitionTimeout()
@@ -569,6 +572,14 @@ class VoiceService : Service() {
         }
     }
 
+    private var quietAudio: QuietCommandAudio? = null
+    private var quietFallback = false
+    private var commandAmbient = -1.0
+    private var speechBegan = false
+    private var pcmFailures = 0
+
+    private fun closeQuietAudio() { quietAudio?.close(); quietAudio = null }
+
     private fun startListening(gen: Int) {
         if (!isTurnActive(gen)) return
         val r = ensureRecognizer()
@@ -578,6 +589,7 @@ class VoiceService : Service() {
             return
         }
         listeningActive = true
+        speechBegan = false
         setPhase(VoicePhase.RECOGNIZING, "듣는 중… 말하세요")
         showOverlayIfNeeded()
         LiveTranscriptBus.updatePartial("듣는 중… 말하세요", lastRmsLevel, lastDbLevel)
@@ -588,14 +600,31 @@ class VoiceService : Service() {
             putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, packageName)
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1500L)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1500L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 2500L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 2500L)
             putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 1200L)
         }
+        closeQuietAudio()
+        if (Build.VERSION.SDK_INT >= 33 && !quietFallback) {
+            try {
+                val audio = QuietCommandAudio(commandAmbient)
+                quietAudio = audio
+                intent.putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE, audio.input)
+                intent.putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_CHANNEL_COUNT, 1)
+                intent.putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_ENCODING, android.media.AudioFormat.ENCODING_PCM_16BIT)
+                intent.putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_SAMPLING_RATE, 16000)
+                LogBus.add("명령마이크", "SDK=${Build.VERSION.SDK_INT} · ambient=$commandAmbient · PCM 시도")
+                LogBus.add("인식", "Adaptive Command PCM 요청 · quiet x10 / noise x2")
+            } catch (e: Exception) { closeQuietAudio(); quietFallback = true; LogBus.add("명령마이크", "PCM 준비 실패: ${e.javaClass.simpleName}") }
+        }
+        if (quietAudio == null) LogBus.add("명령마이크", "기본 SpeechRecognizer · 외부 PCM 미사용 · SDK=${Build.VERSION.SDK_INT} · fallback=$quietFallback · ambient=$commandAmbient")
         try {
             r.startListening(intent)
+            quietAudio?.start()
         } catch (t: Throwable) {
             listeningActive = false
+            if (quietAudio != null) quietFallback = true
+            closeQuietAudio()
             LogBus.add("인식", "듣기 시작 실패: " + (t.message ?: t.javaClass.simpleName))
             main.postDelayed({ if (isTurnActive(gen)) handleSilence(gen) }, 400L)
             return
@@ -604,6 +633,7 @@ class VoiceService : Service() {
             if (isTurnActive(gen) && listeningActive) {
                 listeningActive = false
                 LogBus.add("인식", "20초 동안 아무 반응이 없어 다시 들을게요")
+                if (quietAudio != null) quietFallback = true
                 destroyRecognizer()
                 handleSilence(gen)
             }
@@ -746,6 +776,7 @@ class VoiceService : Service() {
     }
 
     private fun destroyRecognizer() {
+        closeQuietAudio()
         val r = recognizer
         recognizer = null
         if (r != null) {
@@ -764,11 +795,23 @@ class VoiceService : Service() {
 
     private fun onRecognitionResults(results: Bundle?) {
         if (!listeningActive) return
+        val audio = quietAudio
+        val noisy = audio?.noisyMode ?: (commandAmbient >= 100.0)
+        val frames = audio?.acceptedFrames ?: 0
+        val sent = audio?.sentSamples ?: 0
+        closeQuietAudio()
         listeningActive = false
         cancelRecognitionTimeout()
         val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.trim().orEmpty()
         val gen = turnGen
         if (text.isEmpty()) {
+            handleSilence(gen)
+            return
+        }
+        val confidence = results?.getFloatArray(SpeechRecognizer.CONFIDENCE_SCORES)?.firstOrNull() ?: -1f
+        LogBus.add("인식", "결과 진단 · confidence=$confidence · noisy=$noisy · PCM samples=$sent · speechFrames=$frames · began=$speechBegan")
+        if (noisy && ((confidence >= 0f && confidence < .65f) || (audio != null && sent >= 3200 && frames < 8))) {
+            LogBus.add("인식", "소음 환경 불확실 발화 차단 · 서버 전송 안 함")
             handleSilence(gen)
             return
         }
@@ -781,6 +824,20 @@ class VoiceService : Service() {
         cancelRecognitionTimeout()
         LogBus.add("인식", "오류 코드 " + code + " (" + errorName(code) + ")")
         val gen = turnGen
+        val usedQuiet = quietAudio != null
+        closeQuietAudio()
+        if (usedQuiet && (code == SpeechRecognizer.ERROR_NO_MATCH || code == SpeechRecognizer.ERROR_SPEECH_TIMEOUT)) {
+            pcmFailures++
+            LogBus.add("인식", "PCM 무응답 · 실패=$pcmFailures · 일반 무음 처리")
+            if (pcmFailures < 2) { handleSilence(gen); return }
+        }
+        if (usedQuiet && code != SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) {
+            quietFallback = true
+            destroyRecognizer()
+            LogBus.add("인식", "Adaptive PCM 오류: 기본 인식으로 전환 (다음 호출 시 재시험)")
+            main.postDelayed({ if (isTurnActive(gen) && !listeningActive) startListening(gen) }, 500L)
+            return
+        }
         if (code == SpeechRecognizer.ERROR_RECOGNIZER_BUSY || code == SpeechRecognizer.ERROR_CLIENT) {
             destroyRecognizer()
         }
@@ -805,9 +862,9 @@ class VoiceService : Service() {
     }
 
     private val recognitionListener = object : RecognitionListener {
-        override fun onReadyForSpeech(params: Bundle?) {}
+        override fun onReadyForSpeech(params: Bundle?) { LogBus.add("인식", "인식기 준비 완료 · PCM 요청=${quietAudio != null}") }
 
-        override fun onBeginningOfSpeech() {}
+        override fun onBeginningOfSpeech() { speechBegan = true }
 
         override fun onRmsChanged(rmsdB: Float) {
             // v3.1-kws: SpeechRecognizer 음량(-2~10 dB)을 RMS 로 바꿔 오버레이에 표시
