@@ -19,7 +19,7 @@ internal class QuietCommandAudio(private val initialAmbient: Double) : AutoClose
         private set
     @Volatile var sentSamples = 0
         private set
-    fun start() {
+    fun start(onFirstSamples: () -> Unit) {
         Thread({
             var rec: AudioRecord? = null
             var frames = 0
@@ -95,6 +95,7 @@ internal class QuietCommandAudio(private val initialAmbient: Double) : AutoClose
                         val safe=min(gain,27000.0/peak)
                         for(i in 0 until n) { val v=(clean[i]*safe).toInt().coerceIn(-32768,32767); bytes[i*2]=v.toByte(); bytes[i*2+1]=(v shr 8).toByte() }
                         stream.write(bytes,0,n*2); sent+=n; sentSamples=sent
+                        if (frames == 1) onFirstSamples()
                         if(frames%50==0) LogBus.add("명령마이크", "${if(noisy) "소음" else "조용"} · RMS=${raw.toInt()} · floor=${ambient.toInt()} · gain=${String.format(java.util.Locale.US,"%.1f",safe)}x · PCM=$sent")
                         if(speechFrames>=8 && quietFrames>=125 && !noisy) break
                     }

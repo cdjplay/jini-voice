@@ -50,9 +50,27 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private lateinit var media: MediaPanel
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        media.receive(intent)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
+        media = MediaPanel(this)
+        findViewById<Button>(R.id.btnCapture).setOnClickListener { shareScreen() }
+        findViewById<Button>(R.id.btnDoc).setOnClickListener { media.choose(2) }
+        findViewById<Button>(R.id.btnPhoto).setOnClickListener { media.choose(0) }
+        findViewById<Button>(R.id.btnDetails).setOnClickListener {
+            val details=findViewById<View>(R.id.detailsPanel)
+            val show = details.visibility != View.VISIBLE
+            details.visibility = if (show) View.VISIBLE else View.GONE
+            (it as Button).text = if (show) "접기" else "상세"
+        }
+        findViewById<Button>(R.id.btnMedia).setOnClickListener { media.open() }
         LogBus.init(this)
 
         statusBadge = findViewById(R.id.statusBadge)
@@ -74,8 +92,26 @@ class MainActivity : AppCompatActivity() {
             }
         }
         btnTalkNow.setOnClickListener { requestMicThen("talk") }
+        findViewById<Button>(R.id.btnSchedule).setOnClickListener { SchedulePanel(this).open() }
         btnSettings.setOnClickListener { startActivity(Intent(this, SettingsActivity::class.java)) }
-        btnClearLog.setOnClickListener { LogBus.clear() }
+        btnClearLog.setOnClickListener {
+            LogBus.clear()
+            AppState.lastReply = ""
+            AppState.answerQuestion = ""
+            renderState()
+        }
+        findViewById<Button>(R.id.answerShare).setOnClickListener {
+            val report=AppState.answerQuestion+"\n\n"+AppState.lastReply
+            startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).apply {
+                type="text/plain"
+                putExtra(Intent.EXTRA_TEXT,report)
+            },"지니 답변 공유"))
+        }
+        findViewById<Button>(R.id.answerClose).setOnClickListener {
+            AppState.lastReply=""
+            AppState.answerQuestion=""
+            renderState()
+        }
         btnCopyLog.setOnClickListener { copyLogToClipboard() }
 
         // v1.8: 로그 ScrollView 위에서 손가락을 움직이는 동안 바깥 ScrollView 가 터치를 가로채지 않게 해
@@ -92,6 +128,9 @@ class MainActivity : AppCompatActivity() {
 
         renderState()
         renderLog()
+        if (savedInstanceState==null && (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) == 0) {
+            media.receive(intent)
+        }
     }
 
     override fun onStart() {
@@ -156,17 +195,23 @@ class MainActivity : AppCompatActivity() {
     // ───────────────────────────── 화면 갱신 ─────────────────────────────
 
     private fun renderState() {
+        val panel=findViewById<View>(R.id.answerCard)
+        val reply=AppState.lastReply
+        panel.visibility=if(reply.isBlank()) View.GONE else View.VISIBLE
+        val report=findViewById<TextView>(R.id.answerText)
+        if(report.text.toString()!=reply) report.text=reply
+        findViewById<TextView>(R.id.answerQuestion).text=AppState.answerQuestion
         val p = AppState.phase
         statusBadge.text = p.badge
         statusBadge.backgroundTintList = ColorStateList.valueOf(badgeColor(p))
         statusDetail.text = AppState.statusText
-        btnStartStop.text = if (AppState.serviceRunning) "정지" else "시작"
+        btnStartStop.text = if (AppState.serviceRunning) "대기 중지" else "대기 시작"
         renderConfigSummary()
     }
 
     private fun badgeColor(p: VoicePhase): Int = when (p) {
         VoicePhase.STOPPED -> ContextCompat.getColor(this, R.color.badge_idle)
-        VoicePhase.IDLE -> ContextCompat.getColor(this, R.color.badge_idle)
+        VoicePhase.PREPARING, VoicePhase.IDLE -> ContextCompat.getColor(this, R.color.badge_idle)
         VoicePhase.WAKEWORD -> ContextCompat.getColor(this, R.color.badge_listening)
         VoicePhase.RECOGNIZING -> ContextCompat.getColor(this, R.color.badge_listening)
         VoicePhase.THINKING -> ContextCompat.getColor(this, R.color.badge_answering)

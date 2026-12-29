@@ -18,7 +18,9 @@ data class JiniReply(
     val ok: Boolean,
     val text: String,
     val error: String = "",
-    val errorSpeech: String = ""
+    val errorSpeech: String = "",
+    val paidAnswer: Boolean = false,
+    val evidence: String = ""
 )
 
 /**
@@ -31,6 +33,19 @@ data class TvStatusResult(
     val ok: Boolean,
     val power: String,
     val error: String = ""
+)
+
+/**
+ * R11-HOTFIX6: 8095 GPT 공개 설정 API 결과 (GET/POST /voice/ai/config)
+ * - config: 서버가 돌려준 공개 설정 JSON (gpt_* 6개 · token_configured · enabled · updated_at 등)
+ * - error: 기계용 코드, message: 화면에 그대로 보여 줄 한국어 안내
+ */
+data class GptConfigResult(
+    val ok: Boolean,
+    val httpCode: Int = 0,
+    val config: JSONObject? = null,
+    val error: String = "",
+    val message: String = ""
 )
 
 /**
@@ -60,7 +75,8 @@ object JiniClient {
         if (base.isEmpty()) {
             return JiniReply(false, "", "8095 주소가 비어 있어요.", "설정에서 주소를 확인해 주세요.")
         }
-        val endpoint = base.trimEnd('/') + "/voice"
+        val schedule = SchedulePanel.isSchedule(text)
+        val endpoint = base.trimEnd('/') + if (schedule) "/voice/schedule" else "/voice"
         val payload = JSONObject().put("text", text).put("session_id", sessionId).toString()
         var conn: HttpURLConnection? = null
         val startedAt = SystemClock.elapsedRealtime()
@@ -68,6 +84,7 @@ object JiniClient {
         try {
             val c = URL(endpoint).openConnection() as HttpURLConnection
             conn = c
+            c.instanceFollowRedirects = false
             c.requestMethod = "POST"
             c.connectTimeout = CONNECT_TIMEOUT_MS
             c.readTimeout = READ_TIMEOUT_MS
@@ -93,6 +110,7 @@ object JiniClient {
                 BufferedReader(InputStreamReader(s, Charsets.UTF_8)).use { r -> r.readText() }
             }.orEmpty()
             val elapsed = elapsedText(SystemClock.elapsedRealtime() - startedAt)
+            if (schedule && code == 404) return JiniReply(false, "8095 예약 모듈을 R2로 업데이트해 주세요.")
             when {
                 code == 401 -> return JiniReply(
                     false, "", "토큰이 맞지 않아요 (HTTP 401 · " + elapsed + ").",
@@ -200,12 +218,94 @@ object JiniClient {
         }
     }
 
+    /** R11-HOTFIX6: GPT 스위치·상한 설정 조회 — GET {baseUrl}/voice/ai/config, Bearer 토큰 */
+    private const val GPT_CONFIG_TIMEOUT_MS = 12000
+
+    fun fetchGptConfig(baseUrl: String, token: String): GptConfigResult =
+        gptConfigRequest(baseUrl, token, "GET", null)
+
+    /** R11-HOTFIX6: GPT 스위치·상한 저장 — POST {baseUrl}/voice/ai/config, Bearer 토큰 */
+    fun saveGptConfig(baseUrl: String, token: String, patch: JSONObject): GptConfigResult =
+        gptConfigRequest(baseUrl, token, "POST", patch)
+
+    private fun gptConfigRequest(baseUrl: String, token: String, method: String, payload: JSONObject?): GptConfigResult {
+        val trimmedToken = token.trim()
+        if (trimmedToken.isEmpty()) return GptConfigResult(false, 0, null, "no_token", "8095 토큰을 확인해 주세요.")
+        val base = normalizeBaseUrl(baseUrl.trim())
+        if (base.isEmpty()) return GptConfigResult(false, 0, null, "no_url", "8095 주소를 확인해 주세요.")
+        val endpoint = base.trimEnd('/') + "/voice/ai/config"
+        var conn: HttpURLConnection? = null
+        try {
+            val c = URL(endpoint).openConnection() as HttpURLConnection
+            conn = c
+            c.instanceFollowRedirects = false
+            c.requestMethod = method
+            c.connectTimeout = GPT_CONFIG_TIMEOUT_MS
+            c.readTimeout = GPT_CONFIG_TIMEOUT_MS
+            c.setRequestProperty("Authorization", "Bearer " + trimmedToken)
+            c.setRequestProperty("Accept", "application/json")
+            if (payload != null) {
+                c.doOutput = true
+                c.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                val bytes = payload.toString().toByteArray(Charsets.UTF_8)
+                c.setFixedLengthStreamingMode(bytes.size)
+                c.outputStream.use { out ->
+                    out.write(bytes)
+                    out.flush()
+                }
+            }
+            val code = c.responseCode
+            val stream = if (code in 200..299) c.inputStream else c.errorStream
+            val raw = stream?.let { s ->
+                BufferedReader(InputStreamReader(s, Charsets.UTF_8)).use { r -> r.readText() }
+            }.orEmpty()
+            val obj: JSONObject? = try {
+                JSONObject(raw.trim())
+            } catch (e: Exception) {
+                null
+            }
+            if (code == 404) {
+                return GptConfigResult(false, code, null, "not_updated", "8095 서버 업데이트(HOTFIX6)가 필요합니다.")
+            }
+            if (code == 401) {
+                return GptConfigResult(false, code, null, "unauthorized", "8095 토큰을 확인해 주세요.")
+            }
+            if (code == 429) {
+                return GptConfigResult(false, code, obj, "too_many", "로그인 실패가 많아 잠시 막혔어요. 잠시 후 다시 시도해 주세요.")
+            }
+            if (code !in 200..299) {
+                val msg = obj?.optString("message", "")?.trim().orEmpty()
+                val err = obj?.optString("error", "")?.trim().orEmpty()
+                val shown = msg.ifEmpty { err }.ifEmpty { raw.trim().take(200) }
+                return GptConfigResult(false, code, obj, err.ifEmpty { "http_" + code }, "서버 오류 (HTTP " + code + "): " + shown)
+            }
+            if (obj == null) return GptConfigResult(false, code, null, "bad_json", "서버 응답을 읽지 못했어요.")
+            if (!obj.optBoolean("ok", false)) {
+                val msg = obj.optString("message", "").trim()
+                val err = obj.optString("error", "").trim()
+                return GptConfigResult(false, code, obj, err.ifEmpty { "server_error" }, msg.ifEmpty { "서버가 설정을 거부했어요." })
+            }
+            return GptConfigResult(true, code, obj, "", "")
+        } catch (e: SocketTimeoutException) {
+            return GptConfigResult(false, 0, null, "timeout", "8095 시간 초과 — Wi-Fi와 8095 주소를 확인해 주세요.")
+        } catch (e: Exception) {
+            val detail = (e.message ?: "").ifBlank { e.javaClass.simpleName }
+            return GptConfigResult(false, 0, null, "network", "8095 연결 실패: " + detail)
+        } finally {
+            try {
+                conn?.disconnect()
+            } catch (t: Throwable) {
+                // 무시
+            }
+        }
+    }
+
     /** 실제 걸린 시간을 ms/초로 표시 (예: 812ms → "812ms (0.8초)") */
     private fun elapsedText(ms: Long): String =
         if (ms < 1000) ms.toString() + "ms"
         else String.format(Locale.US, "%.1f초(%dms)", ms / 1000.0, ms)
 
-    private fun normalizeBaseUrl(input: String): String {
+    internal fun normalizeBaseUrl(input: String): String {
         if (input.isEmpty()) return ""
         return if (input.startsWith("http://") || input.startsWith("https://")) input else "https://" + input
     }
@@ -224,12 +324,43 @@ object JiniClient {
             // JSON 이 아니면(format=text 같은 일반 텍스트 응답) 본문을 그대로 답으로 사용
             return JiniReply(true, t.take(1200), "", "")
         }
+        val route = obj.optString("routed_to", "local")
+        val failure = obj.optString("error", "")
+        val reason = obj.optString("g1_error", "")
+        LogBus.add("응답 경로", "경로=$route · 오류=$failure · 무료 AI 결과=$reason")
+        obj.optJSONObject("diagnostic")?.let { info ->
+            val count = info.optInt("prior",0)
+            val plan = info.optString("plan","")
+            val service = VoicePrivacy.safe(info.optString("service",""))
+            val quality = info.optString("quality","")
+            LogBus.add("문맥", "참조 가능 " + count + "쌍 · 처리=" + plan + " · AI=" + service + " · 검증=" + quality)
+            LogBus.add("보정 질문", VoicePrivacy.safe(info.optString("question","")))
+            val search = info.optString("search","")
+            if (search.isNotBlank()) LogBus.add("검색 요청",VoicePrivacy.safe(search))
+        }
+        if (failure == "free_only") return JiniReply(false, "질문을 처음부터 다시 말씀해 주세요.")
         val reply = firstNonBlank(obj, "reply", "text", "message")
         if (reply.isEmpty()) {
             return JiniReply(false, "", "8095 응답에 답장이 없어요: " + t.take(200), "대답을 받지 못했어요.")
         }
         val ok = obj.optBoolean("ok", true)
-        return JiniReply(ok, reply, "", "")
+        val evidence = buildString {
+            val items = obj.optJSONArray("evidence")
+            if (items != null) {
+                for (i in 0 until minOf(3,items.length())) {
+                    val row = items.optJSONObject(i) ?: continue
+                    val host = row.optString("host","").take(120)
+                    val quote = row.optString("excerpt","").take(115)
+                    if (host.isBlank() || quote.isBlank()) continue
+                    if (isEmpty()) append("\n\n검색 근거")
+                    append("\n\n").append(host)
+                    val count = row.optInt("domains",1)
+                    if (count > 1) append(" · 상호 일치 ").append(count).append("개 도메인")
+                    append("\n").append(quote)
+                }
+            }
+        }
+        return JiniReply(ok, reply, "", "", ok && obj.optString("routed_to")=="gpt_fallback" && obj.optString("provider")=="openai", evidence)
     }
 
     private fun firstNonBlank(obj: JSONObject, vararg keys: String): String {

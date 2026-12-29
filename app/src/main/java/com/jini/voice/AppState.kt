@@ -8,7 +8,8 @@ import java.util.concurrent.CopyOnWriteArraySet
 enum class VoicePhase(val badge: String) {
     STOPPED("중지됨"),
     IDLE("대기"),
-    WAKEWORD("듣는 중"),
+    WAKEWORD("호출 대기"),
+    PREPARING("준비 중"),
     RECOGNIZING("듣는 중"),
     THINKING("답변 중"),
     SPEAKING("답변 중"),
@@ -29,6 +30,9 @@ object AppState {
 
     @Volatile
     var lastHeard: String = ""
+
+    @Volatile
+    var answerQuestion: String = ""
 
     @Volatile
     var lastReply: String = ""

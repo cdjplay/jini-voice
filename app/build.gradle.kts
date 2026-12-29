@@ -49,8 +49,8 @@ android {
         applicationId = "com.jini.voice"
         minSdk = 26
         targetSdk = 34
-        versionCode = 30
-        versionName = "3.2.1-adaptive-voice"
+        versionCode = 43
+        versionName = "3.5.0-gpt-control"
 
         // 갤럭시 S10+(arm64) + 구형 32비트 기기까지 커버하되 APK 용량은 줄입니다.
         ndk {
@@ -109,6 +109,7 @@ android {
 }
 
 dependencies {
+    implementation("com.tom-roush:pdfbox-android:2.0.27.0")
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("androidx.appcompat:appcompat:1.7.0")
     implementation("com.google.android.material:material:1.12.0")

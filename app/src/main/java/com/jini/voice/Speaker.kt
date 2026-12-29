@@ -158,6 +158,7 @@ class Speaker(private val context: Context) {
     }
 
     fun stopSpeaking() {
+        pendingOnInit = null
         currentUtteranceId = null
         currentTimeout?.let { main.removeCallbacks(it) }
         currentTimeout = null

@@ -1,0 +1,4 @@
+Jini 3.1.8 Quiet Test — 전체 소스 시험판 (APK 미포함)
+기존 3.1.7 기반. KWS 조용한 환경 추가 증폭 최대 4배, 원본 PCM 기준 피크 문턱 완화, 표시 기준 완화. 명령 인식 무음 요청 2초. Android SpeechRecognizer 자체의 감도 및 증폭은 변경하지 않음. 기존 마이크 선택, 서버, 인증, 호출어 모델 유지.
+빌드: JDK 17, Android SDK 34, Gradle 8.7 환경에서 gradle assembleDebug. 기존 서명 키 필요(덮어쓰기 설치). 기존 GitHub Actions 워크플로 사용 가능. 빌드 및 실기기 검증 미실시. 기존 APK 삭제 금지. 설치 전 서명 일치 확인.
+테스트: 조용한 방 5초 대기 후 30cm/1m에서 작은 호출어 각 20회, 일반 음성 및 TV 환경 오탐 비교. 설정의 MIC와 VOICE_RECOGNITION 각각 비교. 명령 인식 무음 요청은 서비스가 무시할 수 있음.

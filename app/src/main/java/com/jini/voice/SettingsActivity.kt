@@ -20,7 +20,9 @@ import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.appcompat.widget.SwitchCompat
 import androidx.core.widget.doAfterTextChanged
+import org.json.JSONObject
 import java.io.File
 import java.util.Locale
 
@@ -67,6 +69,20 @@ class SettingsActivity : AppCompatActivity() {
     private lateinit var cbOverlay: CheckBox
     private lateinit var tvOverlayPermStatus: TextView
     private lateinit var btnOverlayPerm: Button
+
+    // R11-HOTFIX6: 8095 GPT 스위치 설정 (스위치 3개 · 상한 3개 · 불러오기/프리셋/저장)
+    private lateinit var swGptCollab: SwitchCompat
+    private lateinit var swGptFallback: SwitchCompat
+    private lateinit var swGptSuggest: SwitchCompat
+    private lateinit var etGptDailyLimit: EditText
+    private lateinit var etGptHourlyLimit: EditText
+    private lateinit var etGptInputMax: EditText
+    private lateinit var btnGptLoad: Button
+    private lateinit var btnGptPresetSafe: Button
+    private lateinit var btnGptPresetOff: Button
+    private lateinit var btnGptSave: Button
+    private lateinit var tvGptStatus: TextView
+    private var gptBusy = false
 
     private var loading = true
     private var modelBusy = false
@@ -128,6 +144,18 @@ class SettingsActivity : AppCompatActivity() {
         cbOverlay = findViewById(R.id.cbOverlay)
         tvOverlayPermStatus = findViewById(R.id.tvOverlayPermStatus)
         btnOverlayPerm = findViewById(R.id.btnOverlayPerm)
+
+        swGptCollab = findViewById(R.id.swGptCollab)
+        swGptFallback = findViewById(R.id.swGptFallback)
+        swGptSuggest = findViewById(R.id.swGptSuggest)
+        etGptDailyLimit = findViewById(R.id.etGptDailyLimit)
+        etGptHourlyLimit = findViewById(R.id.etGptHourlyLimit)
+        etGptInputMax = findViewById(R.id.etGptInputMax)
+        btnGptLoad = findViewById(R.id.btnGptLoad)
+        btnGptPresetSafe = findViewById(R.id.btnGptPresetSafe)
+        btnGptPresetOff = findViewById(R.id.btnGptPresetOff)
+        btnGptSave = findViewById(R.id.btnGptSave)
+        tvGptStatus = findViewById(R.id.tvGptStatus)
 
         loadValues()
         bindListeners()
@@ -311,6 +339,20 @@ class SettingsActivity : AppCompatActivity() {
         btnOverlayPerm.setOnClickListener { openOverlayPermissionSettings() }
         btnKwsDownload.setOnClickListener { confirmDownloadKwsModel() }
         btnKwsPickFiles.setOnClickListener { pickKwsFiles() }
+
+        // R11-HOTFIX6: 8095 GPT 스위치 설정 버튼
+        btnGptLoad.setOnClickListener { loadGptConfigFromServer() }
+        btnGptPresetSafe.setOnClickListener {
+            applyGptUi(true, false, false, 5, 2, 1500)
+            tvGptStatus.text = "추천 안전 세팅을 채웠어요 · 저장하기를 눌러 서버에 적용하세요"
+        }
+        btnGptPresetOff.setOnClickListener {
+            swGptCollab.isChecked = false
+            swGptFallback.isChecked = false
+            swGptSuggest.isChecked = false
+            tvGptStatus.text = "전부 끄기(무료 전용)를 채웠어요 · 저장하기를 눌러 서버에 적용하세요"
+        }
+        btnGptSave.setOnClickListener { saveGptConfigToServer() }
     }
 
     private fun updateSliderLabels() {
@@ -646,11 +688,128 @@ class SettingsActivity : AppCompatActivity() {
             } catch (t2: Throwable) {
                 Toast.makeText(
                     this,
-                    "설정 → 앱 → AI음성비서 → 다른 앱 위에 표시에서 허용해 주세요.",
+                    "설정 → 앱 → 지니 AI → 다른 앱 위에 표시에서 허용해 주세요.",
                     Toast.LENGTH_LONG
                 ).show()
             }
         }
+    }
+
+    // ───────────────────────────── R11-HOTFIX6: 8095 GPT 스위치 설정 ─────────────────────────────
+
+    private fun applyGptUi(collab: Boolean, fallback: Boolean, suggest: Boolean, daily: Int, hourly: Int, inputMax: Int) {
+        swGptCollab.isChecked = collab
+        swGptFallback.isChecked = fallback
+        swGptSuggest.isChecked = suggest
+        etGptDailyLimit.setText(daily.toString())
+        etGptHourlyLimit.setText(hourly.toString())
+        etGptInputMax.setText(inputMax.toString())
+    }
+
+    private fun applyGptServerObject(obj: JSONObject) {
+        applyGptUi(
+            obj.optBoolean("gpt_collab_enabled", false),
+            obj.optBoolean("fallback_to_gpt", false),
+            obj.optBoolean("gpt_supplement_suggest", false),
+            obj.optInt("gpt_daily_limit", 5),
+            obj.optInt("gpt_hourly_limit", 2),
+            obj.optInt("gpt_input_max", 1500)
+        )
+    }
+
+    private fun gptUpdatedSuffix(obj: JSONObject?): String {
+        val at = obj?.optString("updated_at", "").orEmpty().trim()
+        if (at.isEmpty()) return ""
+        return " · " + at.replace("T", " ").take(16)
+    }
+
+    private fun setGptBusy(busy: Boolean) {
+        gptBusy = busy
+        btnGptLoad.isEnabled = !busy
+        btnGptSave.isEnabled = !busy
+        btnGptPresetSafe.isEnabled = !busy
+        btnGptPresetOff.isEnabled = !busy
+        swGptCollab.isEnabled = !busy
+        swGptFallback.isEnabled = !busy
+        swGptSuggest.isEnabled = !busy
+        etGptDailyLimit.isEnabled = !busy
+        etGptHourlyLimit.isEnabled = !busy
+        etGptInputMax.isEnabled = !busy
+    }
+
+    private fun loadGptConfigFromServer() {
+        if (gptBusy) return
+        val baseUrl = Settings.baseUrl(this)
+        val token = Settings.token(this)
+        setGptBusy(true)
+        tvGptStatus.text = "8095에서 GPT 설정을 불러오는 중…"
+        Thread {
+            val res = JiniClient.fetchGptConfig(baseUrl, token)
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                setGptBusy(false)
+                val cfg = res.config
+                if (res.ok && cfg != null) {
+                    applyGptServerObject(cfg)
+                    tvGptStatus.text = "서버에서 불러왔어요" + gptUpdatedSuffix(cfg)
+                } else {
+                    tvGptStatus.text = "불러오기 실패 — " + res.message
+                    Toast.makeText(this, res.message, Toast.LENGTH_LONG).show()
+                }
+            }
+        }.start()
+    }
+
+    private fun saveGptConfigToServer() {
+        if (gptBusy) return
+        val daily = etGptDailyLimit.text.toString().trim().toIntOrNull()
+        val hourly = etGptHourlyLimit.text.toString().trim().toIntOrNull()
+        val inputMax = etGptInputMax.text.toString().trim().toIntOrNull()
+        if (daily == null || daily !in 0..100) {
+            val m = "하루 상한은 0~100 사이 숫자로 입력해 주세요."
+            tvGptStatus.text = m
+            Toast.makeText(this, m, Toast.LENGTH_LONG).show()
+            return
+        }
+        if (hourly == null || hourly !in 0..20) {
+            val m = "시간당 상한은 0~20 사이 숫자로 입력해 주세요."
+            tvGptStatus.text = m
+            Toast.makeText(this, m, Toast.LENGTH_LONG).show()
+            return
+        }
+        if (inputMax == null || inputMax !in 200..4000) {
+            val m = "입력 제한은 200~4000 사이 숫자로 입력해 주세요."
+            tvGptStatus.text = m
+            Toast.makeText(this, m, Toast.LENGTH_LONG).show()
+            return
+        }
+        val patch = JSONObject()
+            .put("gpt_collab_enabled", swGptCollab.isChecked)
+            .put("fallback_to_gpt", swGptFallback.isChecked)
+            .put("gpt_supplement_suggest", swGptSuggest.isChecked)
+            .put("gpt_daily_limit", daily)
+            .put("gpt_hourly_limit", hourly)
+            .put("gpt_input_max", inputMax)
+        val baseUrl = Settings.baseUrl(this)
+        val token = Settings.token(this)
+        setGptBusy(true)
+        tvGptStatus.text = "8095에 저장하는 중…"
+        Thread {
+            val res = JiniClient.saveGptConfig(baseUrl, token, patch)
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                setGptBusy(false)
+                val cfg = res.config
+                if (res.ok && cfg != null) {
+                    applyGptServerObject(cfg)
+                    tvGptStatus.text = "저장 완료" + gptUpdatedSuffix(cfg)
+                    Toast.makeText(this, "저장 완료", Toast.LENGTH_SHORT).show()
+                } else {
+                    tvGptStatus.text = "저장 실패 — " + res.message
+                    Toast.makeText(this, res.message, Toast.LENGTH_LONG).show()
+                }
+            }
+        }.start()
     }
 
     // ───────────────────────────── 기타 설정 화면 열기 ─────────────────────────────
@@ -692,7 +851,7 @@ class SettingsActivity : AppCompatActivity() {
             } catch (t2: Throwable) {
                 Toast.makeText(
                     this,
-                    "설정 → 배터리 → 백그라운드 사용 제한에서 'AI음성비서'를 예외로 추가해 주세요.",
+                    "설정 → 배터리 → 백그라운드 사용 제한에서 '지니 AI'를 예외로 추가해 주세요.",
                     Toast.LENGTH_LONG
                 ).show()
             }

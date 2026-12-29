@@ -43,8 +43,9 @@ object LogBus {
 
     fun add(tag: String, message: String) {
         val stamp = synchronized(timeFormat) { timeFormat.format(Date()) }
-        val line = stamp + " [" + tag + "] " + message
-        Log.i(TAG, tag + ": " + message)
+        val safeMessage = VoicePrivacy.safe(message)
+        val line = stamp + " [" + tag + "] " + safeMessage
+        Log.i(TAG, tag + ": " + safeMessage)
         synchronized(lines) {
             lines.addLast(line)
             while (lines.size > MAX_LINES) lines.removeFirst()

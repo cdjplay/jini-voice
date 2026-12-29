@@ -2,7 +2,7 @@
 <ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:background="#FFFFFF"
+    android:background="#F4F5FB"
     android:fillViewport="true">
 
     <LinearLayout
@@ -20,11 +20,12 @@
             android:textStyle="bold" />
 
         <!-- 1. 8095 연결 -->
-        <TextView
+        <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="14dp"  android:orientation="vertical" android:gravity="center_vertical" android:padding="16dp" android:background="@drawable/surface_jini">
+<TextView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="18dp"
-            android:text="1. 8095 연결"
+            android:layout_marginTop="0dp"
+            android:text="서버 연결"
             android:textColor="@color/section_title"
             android:textSize="16sp"
             android:textStyle="bold" />
@@ -41,7 +42,7 @@
             android:id="@+id/etBaseUrl"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:hint="https://myhome8095.duckdns.org"
+            android:hint="http://192.168.x.x:8095 또는 HTTPS 주소"
             android:inputType="textUri"
             android:textSize="16sp" />
 
@@ -62,11 +63,191 @@
             android:textSize="16sp" />
 
         <!-- 2. 호출어 -->
-        <TextView
+        </LinearLayout>
+        <!-- R11-HOTFIX6: 8095 GPT 스위치 설정 (스위치 3개 · 상한 3개 · 불러오기/프리셋/저장) -->
+<LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="14dp"  android:orientation="vertical" android:gravity="center_vertical" android:padding="16dp" android:background="@drawable/surface_jini">
+<TextView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="22dp"
-            android:text="2. 호출어 (오프라인 sherpa-onnx 한국어)"
+            android:text="GPT 스위치 설정 (8095 서버)"
+            android:textColor="@color/section_title"
+            android:textSize="16sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:text="위의 8095 주소·토큰으로 연결해 서버의 GPT 설정을 켜고 끕니다. 화면에서 바꾼 값은 '저장하기'를 눌러야 서버에 적용돼요."
+            android:textColor="@color/text_muted"
+            android:textSize="12sp" />
+
+        <androidx.appcompat.widget.SwitchCompat
+            android:id="@+id/swGptCollab"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="10dp"
+            android:text="협업 스위치 (gpt_collab_enabled)" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="무료 3모델(Gemini·Groq·Cloudflare)이 모두 실패할 때만 GPT가 1회 정리"
+            android:textColor="@color/text_muted"
+            android:textSize="12sp" />
+
+        <androidx.appcompat.widget.SwitchCompat
+            android:id="@+id/swGptFallback"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="10dp"
+            android:text="장애 자동 전환 (fallback_to_gpt)" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="8096 장애·무료 200건 소진 시 GPT로 직접 답변 전환"
+            android:textColor="@color/text_muted"
+            android:textSize="12sp" />
+
+        <androidx.appcompat.widget.SwitchCompat
+            android:id="@+id/swGptSuggest"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="10dp"
+            android:text="보완 제안 (gpt_supplement_suggest)" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="답이 부족할 때 'GPT로 보완할까요?' 표시만 (자동 과금 X)"
+            android:textColor="@color/text_muted"
+            android:textSize="12sp" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="14dp"
+            android:text="하루 상한 (gpt_daily_limit)"
+            android:textColor="@color/text_main"
+            android:textSize="14sp" />
+
+        <EditText
+            android:id="@+id/etGptDailyLimit"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:hint="0~100"
+            android:inputType="number"
+            android:maxLength="3"
+            android:textSize="16sp" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="하루에 GPT를 부를 수 있는 최대 횟수 (0~100)"
+            android:textColor="@color/text_muted"
+            android:textSize="12sp" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="10dp"
+            android:text="시간당 상한 (gpt_hourly_limit)"
+            android:textColor="@color/text_main"
+            android:textSize="14sp" />
+
+        <EditText
+            android:id="@+id/etGptHourlyLimit"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:hint="0~20"
+            android:inputType="number"
+            android:maxLength="2"
+            android:textSize="16sp" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="1시간에 GPT를 부를 수 있는 최대 횟수 (0~20)"
+            android:textColor="@color/text_muted"
+            android:textSize="12sp" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="10dp"
+            android:text="입력 제한 (gpt_input_max)"
+            android:textColor="@color/text_main"
+            android:textSize="14sp" />
+
+        <EditText
+            android:id="@+id/etGptInputMax"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:hint="200~4000"
+            android:inputType="number"
+            android:maxLength="4"
+            android:textSize="16sp" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="GPT에 넘길 검색 본문 최대 글자 수 (200~4000)"
+            android:textColor="@color/text_muted"
+            android:textSize="12sp" />
+
+        <Button
+            android:id="@+id/btnGptLoad"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:text="서버에서 불러오기" />
+
+        <Button
+            android:id="@+id/btnGptPresetSafe"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:text="추천 안전 세팅" />
+
+        <Button
+            android:id="@+id/btnGptPresetOff"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:text="전부 끄기 (무료 전용)" />
+
+        <Button
+            android:id="@+id/btnGptSave"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:text="저장하기" />
+
+        <TextView
+            android:id="@+id/tvGptStatus"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:text="8095 서버에서 설정을 불러오거나, 값을 바꾼 뒤 저장하기를 눌러 주세요."
+            android:textColor="@color/text_main"
+            android:textSize="14sp" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:text="추천 안전 세팅: 협업 ON · 자동전환/보완 OFF · 하루 5회 · 시간당 2회 · 1500자. 전부 끄기(무료 전용)는 스위치 3개를 모두 OFF로 채워요(저장 전에는 서버에 반영되지 않음)."
+            android:textColor="@color/text_muted"
+            android:textSize="12sp" />
+</LinearLayout>
+<LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="14dp"  android:orientation="vertical" android:gravity="center_vertical" android:padding="16dp" android:background="@drawable/surface_jini">
+<TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="22dp"
+            android:text="호출어"
             android:textColor="@color/section_title"
             android:textSize="16sp"
             android:textStyle="bold" />
@@ -172,11 +353,13 @@
             android:textSize="12sp" />
 
         <!-- 3. 전용 호출어 모델 (v3.1-kws · 약 8.9MB) -->
-        <TextView
+        </LinearLayout>
+<LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="14dp"  android:orientation="vertical" android:gravity="center_vertical" android:padding="16dp" android:background="@drawable/surface_jini">
+<TextView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="22dp"
-            android:text="3. 전용 호출어 모델 (sherpa-onnx KeywordSpotter · kairess/ko-kws-zipformer-tiny · 약 8.9MB · 무료)"
+            android:text="전용 호출어 모델 · 8.9MB"
             android:textColor="@color/section_title"
             android:textSize="16sp"
             android:textStyle="bold" />
@@ -221,11 +404,13 @@
             android:textSize="12sp" />
 
         <!-- 4. 자유 받아쓰기 모델 (v3.0 · 기존 · 약 132MB) -->
-        <TextView
+        </LinearLayout>
+<LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="14dp"  android:orientation="vertical" android:gravity="center_vertical" android:padding="16dp" android:background="@drawable/surface_jini">
+<TextView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="22dp"
-            android:text="4. 자유 받아쓰기 모델 (기존 v3.0 · sherpa-onnx streaming-zipformer-korean-2024-06-16 · 약 132MB · 무료)"
+            android:text="한국어 받아쓰기 모델 · 132MB"
             android:textColor="@color/section_title"
             android:textSize="16sp"
             android:textStyle="bold" />
@@ -270,11 +455,13 @@
             android:textSize="12sp" />
 
         <!-- 5. 연속 대화 -->
-        <TextView
+        </LinearLayout>
+<LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="14dp"  android:orientation="vertical" android:gravity="center_vertical" android:padding="16dp" android:background="@drawable/surface_jini">
+<TextView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="22dp"
-            android:text="5. 연속 대화 · 목소리 · 종료음"
+            android:text="대화와 목소리"
             android:textColor="@color/section_title"
             android:textSize="16sp"
             android:textStyle="bold" />
@@ -340,11 +527,13 @@
             android:text="종료음 미리듣기" />
 
         <!-- 6. 백그라운드 유지 -->
-        <TextView
+        </LinearLayout>
+<LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="14dp"  android:orientation="vertical" android:gravity="center_vertical" android:padding="16dp" android:background="@drawable/surface_jini">
+<TextView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="22dp"
-            android:text="6. 백그라운드 유지 (먹통 방지)"
+            android:text="백그라운드 실행"
             android:textColor="@color/section_title"
             android:textSize="16sp"
             android:textStyle="bold" />
@@ -387,11 +576,13 @@
             android:text="재부팅·앱 업데이트 후 자동 시작" />
 
         <!-- 7. 마이크 입력 · 진단 로그 (v1.1) · 실시간 자막 오버레이 (v3.1-kws) -->
-        <TextView
+        </LinearLayout>
+<LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="14dp"  android:orientation="vertical" android:gravity="center_vertical" android:padding="16dp" android:background="@drawable/surface_jini">
+<TextView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="22dp"
-            android:text="7. 마이크 입력 · 진단 로그 · 실시간 자막"
+            android:text="마이크와 자막"
             android:textColor="@color/section_title"
             android:textSize="16sp"
             android:textStyle="bold" />
@@ -538,5 +729,6 @@
             android:layout_marginBottom="20dp"
             android:text="저장하고 닫기"
             android:textSize="17sp" />
+</LinearLayout>
     </LinearLayout>
 </ScrollView>
