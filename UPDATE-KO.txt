@@ -1,3 +1,20 @@
+Jini 3.6.0 wake-guard (versionCode 53) — 3.5.9-bargein-end 전체 포함 + 본문 듣기 중 짧은 호출어 단독("지니야?" · 오인식 "기미야?")을 AI로 보내지 않고 질문 다시 듣기
+기존 3.5.9(bee84b8) 위 추가 변경. 답변 중 "지니야" 바지인, 종료어 판정 보강, 통합 '서버 주소', GPT 사용 스위치 하나, 호출 응답음 선택·볼륨·미리 듣기, 1.14 호출부·배터리 절약·호출 감도 2단, 상세 진단·멀티모달·8095 연동은 100% 그대로입니다.
+1) 본문 중 호출어 단독 방어 (신규 WakeWordGuard.kt / 수정 VoiceService.kt)
+   - 실사고(2026-12-31 08:11:40 · v3.5.9): 무음 재시도 뒤 "지니야?"라고 부른 말을 오프라인 한국어 STT 가 "기미야?"로 전사 → 8096 AI 가 피부 '기미(멜라닌)' 질문으로 착각 → 다낭 여행 문맥이 끊기고(참조 가능 0쌍) 4문장 설명이 나왔습니다.
+   - 앞뒤 공백·문장부호(. , ! ? ~ 따옴표 …)를 떼고 공백을 무시한 문장 전체가 짧은 호출어 한마디(길이 4자 이하)일 때만 가로챕니다.
+     · 정확·분명한 호출어: 지니 · 지니야 · 지니아 · 진이야 · 지니님 · 지니요
+     · "지니야" STT 오인식 12종: 기미야 · 김이야 · 지미야 · 지니여 · 진니야 · 진이아 · 지냐 · 치니야 · 시니야 · 디니야 · 지니예 · 지리야
+     · 설정 호출어(Settings.wakeWords — 기본 '뚱이 대답' · '지니야 나와' · '둥이 대답' · '지니 나와')와 문장 전체가 통째로 같을 때도 호출어 단독으로 봅니다.
+   - 거짓 양성 방어 — 절대 가로채지 않음: "기미 없애는 법" · "기미가 뭐야?" · "기미 원인 알려 줘" · "기미" · "김이야 뭐야" · "지니야 오늘 날씨 어때" · "지니야 불 켜" · "이게 기미야?" · "갑자기 김이? 다낭 얘기해달라니까?" 처럼 다른 말이 붙거나 문장 속에 있는 질문·기기 제어는 그대로 AI로 전달.
+   - 가로채면 8095/8096 AI 호출 0회(문맥 삭제 · API 0회) → [대화] 본문 중 호출어 인식("원문") → 질문 다시 듣기 로그 → 설정에서 고른 호출 응답음 → 바로 질문 다시 듣기(1.14 캡처는 QuietCommand 다음 문장 캡처, SpeechRecognizer 경로는 듣기 시작).
+   - 호출어만 연달아 들리면 2번까지 다시 듣고 그다음엔 대화를 끝내고 호출어 대기로 돌아갑니다(MAX_WAKE_RETRIES = 2) — 무한 반복 없음.
+2) 버전 3.6.0-wake-guard / versionCode 53 — app/build.gradle.kts · VoiceDiagnostic.kt(APP_VERSION).
+수정 파일: 신규 WakeWordGuard.kt / 수정 VoiceService.kt · VoiceDiagnostic.kt · app/build.gradle.kts · README.md · UPDATE-KO.txt.
+검증: checks/WakeWordGuardTest.kt 신규(319 checks — 정확한 호출어 6종 · STT 오인식 12종 · 거짓 방어(피부과 기미 질문·날씨·기기 제어·긴 문장) · 설정 호출어 · 경계값) · checks/EndCommandTest.kt(297) · checks/SimpleGptTest.kt(123) · checks/ChimeTest.kt(141) · checks/Wake114Test.kt(1,689,548) · checks/VoiceDiagnosticTest.kt(269) · checks/QuietWakePolicyTest.kt(125,078) ALL PASS · GitHub Actions assembleDebug · apksigner verify(고정 서명 3cb82c26…8ae0e8) · zipalign.
+미검증(실기기): 보조폰(S10+)·S23+ 실설치·덮어쓰기, 실제 오프라인 STT 오인식("기미야?" 등) 뒤 다시 듣기·응답음 체감, 1.14 QuietCommand 재진입과 SpeechRecognizer 경로 실동작, 호출어 연속 2회 초과 뒤 대화 종료. 기존 APK 삭제 금지(같은 고정 서명 키라 덮어쓰기 설치 가능).
+
+---
 Jini 3.5.9 bargein-end (versionCode 52) — 3.5.8-unified-url 전체 포함 + 답변 낭독 중 '지니야'로 말 끊기(바지인) + 종료어 판정 보강
 기존 3.5.8(b671a20) 위 추가 변경. 통합 '서버 주소', GPT 사용 스위치 하나, 호출 응답음 선택·볼륨·미리 듣기, 1.14 호출부·배터리 절약·호출 감도 2단, 상세 진단·멀티모달·8095 연동은 100% 그대로입니다.
 1) 답변 중 '지니야'로 말 끊기 — 바지인 (신규 BargeInListener.kt · BargeInPolicy.kt / 수정 VoiceService.kt · KwsModelManager.kt · KwsModelConfig.kt · Settings.kt)

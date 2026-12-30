@@ -70,6 +70,8 @@ class VoiceService : Service() {
         const val NOTIF_ID = 1001
 
         private const val MAX_SILENCE_RETRIES = 2
+        /** v3.6.0-wake-guard: 본문 중 호출어 단독("지니야?" · 오인식 "기미야?")으로 다시 듣기를 반복할 수 있는 최대 횟수 (무음 재시도와 같은 2) */
+        private const val MAX_WAKE_RETRIES = 2
         private const val RECOG_TIMEOUT_MS = 20000L
         private const val WATCHDOG_MS = 30000L
         private const val THINKING_TIMEOUT_MS = 70000L
@@ -142,6 +144,8 @@ class VoiceService : Service() {
     private var turnGen = 0
     private var requestSeq = 0
     private var silenceRetries = 0
+    /** v3.6.0-wake-guard: 본문 중 호출어 단독(또는 오인식)이 연달아 들린 횟수 — AI로 보내지 않고 다시 듣기 */
+    private var wakeRetries = 0
     private var lastWakeAt = 0L
     private var backoffMs = BACKOFF_MIN_MS
 
@@ -623,6 +627,7 @@ class VoiceService : Service() {
         pcmFailures = 0
         listeningActive = false
         silenceRetries = 0
+        wakeRetries = 0
         cueChimePlayedByBargeIn = false
         stopBargeIn()
         cancelRecognitionTimeout()
@@ -806,7 +811,38 @@ class VoiceService : Service() {
             finishConversation("", gen)
             return
         }
+        // v3.6.0-wake-guard: 본문 듣기 중 짧은 호출어 단독("지니야?" · 오인식 "기미야?")은 8095/8096 AI로 보내지 않고 다시 듣는다
+        if (WakeWordGuard.isWakeOnly(text, config.wakeWords)) {
+            handleWakeOnly(text, gen)
+            return
+        }
         askJini(text, gen)
+    }
+
+    /**
+     * v3.6.0-wake-guard: 본문 듣기 중 짧은 호출어 단독이 들리면 AI 호출 없이(문맥 삭제 0 · API 0회) 응답음을 울리고
+     * 바로 질문을 다시 듣는다. 호출어만 연달아 들리면 MAX_WAKE_RETRIES 번까지 다시 듣고 대화를 끝낸다.
+     */
+    private fun handleWakeOnly(text: String, gen: Int) {
+        if (!isTurnActive(gen)) return
+        wakeRetries++
+        if (wakeRetries > MAX_WAKE_RETRIES) {
+            LogBus.add("대화", "본문 중 호출어 인식(\"" + VoicePrivacy.safe(text) + "\") → 호출어만 계속 들려 대화를 끝낼게요")
+            finishConversation("", gen)
+            return
+        }
+        LogBus.add("대화", "본문 중 호출어 인식(\"" + VoicePrivacy.safe(text) + "\") → 질문 다시 듣기")
+        val cfg = config
+        val chime = WakeChime.normalizeOption(cfg.wakeChime)
+        val chimeVolume = WakeChime.normalizeVolume(cfg.wakeChimeVolume)
+        val played = runCatching { WakeChimePlayer.play(chime, chimeVolume) }.getOrDefault(false)
+        cueChimePlayedByBargeIn = played && chime != WakeChime.OPTION_OFF
+        setPhase(VoicePhase.RECOGNIZING, "다시 말씀해 주세요")
+        LiveTranscriptBus.updatePartial("다시 말씀해 주세요", lastRmsLevel, lastDbLevel)
+        val waitMs = if (played) WakeChime.durationMs(chime).toLong() + 60L else 120L
+        main.postDelayed({
+            if (isTurnActive(gen)) startListening(gen)
+        }, waitMs)
     }
 
     /** v3.5.9-bargein-end: 종료어 판정은 EndCommandMatcher(순수 Kotlin · 단위시험 가능)에 맡긴다 */
@@ -820,6 +856,7 @@ class VoiceService : Service() {
     private fun askJini(text: String, gen: Int) {
         val cfg = config
         silenceRetries = 0
+        wakeRetries = 0
         val seq = ++requestSeq
         thinkingStartedAt = SystemClock.elapsedRealtime()
         setPhase(VoicePhase.THINKING, "지니가 생각 중…")
@@ -952,6 +989,7 @@ class VoiceService : Service() {
         conversation = false
         captureConversation = false
         listeningActive = false
+        wakeRetries = 0
         cueChimePlayedByBargeIn = false
         stopBargeIn()
         cancelRecognitionTimeout()
@@ -1059,6 +1097,7 @@ class VoiceService : Service() {
         quietFallback = false
         pcmFailures = 0
         silenceRetries = 0
+        wakeRetries = 0
         cueChimePlayedByBargeIn = false
         stopBargeIn()
         cancelRecognitionTimeout()
