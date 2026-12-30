@@ -1,0 +1,207 @@
+package com.jini.voice
+
+/**
+ * v3.5.1-quiet-wake: 조용한 방(TV OFF) 호출 인식 정책 — 순수 계산 함수 모음(Android 의존 없음).
+ *
+ *  - v3.2.1~v3.5.0 은 배경 RMS < 50 일 때만 '조용한 방'으로 봤다. 실제 거실 TV OFF 측정값은
+ *    배경 RMS 97~127 이라(2026-12-27~29 로그) 조용한 방 정책이 거의 켜지지 않았고,
+ *    KeywordSpotter 입력도 `ambient×400`(ambient ≥ 82 면 32768 로 포화) 기준으로 나뉘어
+ *    작은 목소리가 원본/32768 수준의 아주 작은 파형으로 모델에 들어갔다.
+ *  - v3.5.1 은 배경 RMS 가 낮을수록 완화 강도를 키우는 연속 계수 [quietFactor] 를 둔다.
+ *      · amb ≤ [QUIET_FULL_RMS](130) → 1.0 (완화 100%)
+ *      · 130 < amb < [QUIET_ROOM_RMS](150) → 1.0~0.0 선형 (경계 완충 — 조용한 TV 소리 방어)
+ *      · amb ≥ 150 (시끄러운 방/TV ON) → 0.0 (v3.5.0 과 100% 동일)
+ *  - 완화 내용(계수 f 만큼 적용):
+ *      1) 입력 정규화 기준 max(6800, framePeak) ~ ambient×400 를 f 로 보간 — 배경 기준선을 덜어 낸다.
+ *      2) 발화 프레임에만 최대 [QUIET_BOOST_MAX](4배) 소프트 게인 + 피크 클리핑 방지 상한.
+ *      3) 최소 발화 RMS(adaptiveMinRms: 100+2·amb → 80+amb) · dB 게이트(설정값 − [QUIET_DB_RELIEF]dB) ·
+ *         피크 하한(max(60, amb×2), 최대 400) 을 f 만큼 완만하게 낮춘다.
+ *  - 5초 배경 학습 전(settled=false)과 매우 조용한 방(amb < 50) 자동 통과는 기존 그대로.
+ */
+object QuietWakePolicy {
+    /** 최근 5초 배경 추적 창 (0.1초 프레임 50개) */
+    const val AMBIENT_WINDOW_FRAMES = 50
+    /** 배경 RMS 가 이보다 작으면 '매우 조용한 방' — v3.2.1~v3.5.0 처럼 dB 게이트 자동 통과 */
+    const val QUIET_RMS = 50.0
+    /** v3.5.1: 배경 RMS 가 이보다 작으면 조용한 방 정책(경계 완충) 적용 — 이상은 v3.5.0 그대로 */
+    const val QUIET_ROOM_RMS = 150.0
+    /** v3.5.1: 배경 RMS 가 이 이하이면 완화 100% */
+    const val QUIET_FULL_RMS = 130.0
+    /** 최소 발화 피크 — 시끄러운 방 하한 (v1.4~ 그대로) */
+    const val MIN_PEAK = 400
+    /** v3.5.1: 조용한 방 소프트 게인 최대 배수 */
+    const val QUIET_BOOST_MAX = 4.0
+    /** v3.5.1: 조용한 방에서 KeywordSpotter 로 넘길 목표 정규화 RMS (0~1 스케일) */
+    const val QUIET_NORMALIZE_RMS = 0.09
+    /** 조용한 방 입력 정규화 바닥 (raw PCM peak 기준 · v3.2.1 의 6800 유지) */
+    const val QUIET_INPUT_FLOOR = 6800.0
+    /** 시끄러운 방 입력 정규화 최소 기준 (raw PCM peak · v3.2.1 그대로) */
+    const val NOISY_INPUT_FLOOR = 6800.0
+    /** 시끄러운 방 배경 기준선 배율 (v3.2.1 그대로: ambient × 400) */
+    const val NOISY_AMBIENT_SCALE = 400.0
+    /** 정규화 최대 기준 (raw PCM full scale) */
+    const val MAX_DIVISOR = 32768.0
+    /** v3.5.1: 조용한 방 dB 게이트 완화 최대 폭 (설정값 − 2.0dB, 최소 바닥은 설정 최소값 유지) */
+    const val QUIET_DB_RELIEF = 2.0
+    /** 발화 후보 최소 프레임 RMS 바닥 */
+    const val MIN_SPEECH_FLOOR_RMS = 12.0
+    /** 조용한 방 발화 판정: 배경 RMS × 1.8 이상 (v3.2.1 quietSpeech 그대로) */
+    const val SPEECH_OVER_AMBIENT = 1.8
+
+    /** 배경 RMS 가 조용한 방 구간(정책 완화 적용)인가 */
+    fun isQuietZone(ambient: Double): Boolean = ambient < QUIET_ROOM_RMS
+
+    /** 배경 RMS 가 매우 조용한 방(자동 통과)인가 */
+    fun isVeryQuiet(ambient: Double): Boolean = ambient < QUIET_RMS
+
+    /**
+     * 완화 계수 0.0~1.0 — amb ≤ 130 이면 1.0, 130~150 은 선형 감소, 150 이상은 0.0.
+     */
+    fun quietFactor(ambient: Double): Double {
+        if (ambient >= QUIET_ROOM_RMS) return 0.0
+        if (ambient <= QUIET_FULL_RMS) return 1.0
+        return (QUIET_ROOM_RMS - ambient) / (QUIET_ROOM_RMS - QUIET_FULL_RMS)
+    }
+
+    /** v3.5.0 최소 발화 RMS (100 + 2×amb) */
+    fun baseMinRms(ambient: Double): Int = 100 + 2 * ambient.toInt()
+
+    /** v3.5.1 조용한 방 최소 발화 RMS 바닥 (80 + amb) */
+    fun quietMinRms(ambient: Double): Int = 80 + ambient.toInt()
+
+    /**
+     * 최소 발화 RMS — 완화 계수만큼 100+2·amb → 80+amb 로 보간.
+     *  amb 100 → 179, 127 → 207, 140 → 300, 150 이상 → 100+2·amb (v3.5.0 그대로)
+     *  settled=false(배경 5초 학습 전)는 v3.5.0 값(100+2·amb) 그대로.
+     */
+    fun adaptiveMinRms(ambient: Double, settled: Boolean = true): Int {
+        val base = baseMinRms(ambient)
+        val f = if (settled) quietFactor(ambient) else 0.0
+        if (f <= 0.0) return base
+        val quiet = quietMinRms(ambient)
+        return Math.round(base + (quiet - base) * f).toInt()
+    }
+
+    /** 발화 RMS 가 배경 RMS 보다 얼마나 큰지(dB) — 20·log10(발화 / max(배경, 50)) */
+    fun relativeDb(utterRms: Double, ambientRms: Double): Double {
+        val ambient = Math.max(ambientRms, 50.0)
+        val utter = Math.max(utterRms, 1.0)
+        return 20.0 * Math.log10(utter / ambient)
+    }
+
+    /** v3.5.1 dB 게이트 기준 — 설정값에서 최대 2.0dB 낮추되 최소 바닥(minDeltaDb)은 유지 */
+    fun quietDbGateDelta(userDeltaDb: Float, minDeltaDb: Float, factor: Double = 1.0): Float {
+        val relief = QUIET_DB_RELIEF * factor.coerceIn(0.0, 1.0)
+        return Math.max(minDeltaDb, userDeltaDb - relief.toFloat())
+    }
+
+    /** v3.5.0 피크 하한 (amb < 50 → max(60, amb×3), 그 외 400 / 학습 전 180) */
+    fun basePeakFloor(ambient: Double, settled: Boolean): Int =
+        if (!settled) 180
+        else if (ambient < QUIET_RMS) Math.max(60, (ambient * 3.0).toInt())
+        else MIN_PEAK
+
+    /** v3.5.1 조용한 방 피크 하한 (max(60, amb×2), 최대 400) */
+    fun quietPeakFloor(ambient: Double, settled: Boolean): Int =
+        if (!settled) 180
+        else Math.max(60, (ambient * 2.0).toInt()).coerceAtMost(MIN_PEAK)
+
+    /** 배경 RMS 에 따른 최소 피크 하한 — 완화 계수만큼 보간 */
+    fun peakFloor(ambient: Double, settled: Boolean): Int {
+        val base = basePeakFloor(ambient, settled)
+        val f = if (settled) quietFactor(ambient) else 0.0
+        if (f <= 0.0) return base
+        val quiet = quietPeakFloor(ambient, settled)
+        return Math.round(base + (quiet - base) * f).toInt()
+    }
+
+    /**
+     * KeywordSpotter 입력 정규화 기준(divisor).
+     *  - v3.5.0: max(6800, framePeak, amb×400), 최대 32768
+     *  - v3.5.1 조용한 방: max(6800, framePeak) — 배경 기준선을 f 만큼 덜어 낸다.
+     *    (배경 100 인 방에서도 작은 발화가 6800 기준으로 정규화되어 모델에 들어간다)
+     */
+    fun inputDivisor(ambientBefore: Double, framePeak: Int, settled: Boolean): Double {
+        val f = if (settled) quietFactor(ambientBefore) else 0.0
+        val noiseScale = ambientBefore.toInt() * NOISY_AMBIENT_SCALE * (1.0 - f)
+        val raw = maxOf(NOISY_INPUT_FLOOR, framePeak.toDouble(), noiseScale)
+        return raw.coerceAtMost(MAX_DIVISOR)
+    }
+
+    /**
+     * 조용한 방에서만 적용하는 소프트 게인 목표 배수.
+     *  - 배경 학습 후 + 발화 프레임(frameRms ≥ max(12, amb×1.8)) 일 때만
+     *  - 정규화 RMS 가 QUIET_NORMALIZE_RMS(0.09) 가 되는 배수 (1.0 ~ 1+3×f 배)
+     *  - 시끄러운 방·학습 전·조용한 배경 프레임은 1.0 (증폭 없음)
+     */
+    fun targetGain(ambientBefore: Double, frameRms: Double, divisor: Double, settled: Boolean): Double {
+        if (!settled) return 1.0
+        val f = quietFactor(ambientBefore)
+        if (f <= 0.0) return 1.0
+        if (frameRms < Math.max(MIN_SPEECH_FLOOR_RMS, ambientBefore * SPEECH_OVER_AMBIENT)) return 1.0
+        val cap = 1.0 + (QUIET_BOOST_MAX - 1.0) * f
+        val desired = QUIET_NORMALIZE_RMS * divisor / Math.max(frameRms, 1.0)
+        return desired.coerceIn(1.0, cap)
+    }
+
+    /** 게인 평활(상승 0.65 · 하강 0.35, v3.2.1 그대로) */
+    fun smoothGain(current: Double, target: Double): Double {
+        val rate = if (target > current) 0.65 else 0.35
+        return current + (target - current) * rate
+    }
+
+    /** 피크 클리핑 방지 상한(divisor×0.95/framePeak)을 포함한 최종 게인 (1.0 이상) */
+    fun safeGain(quietGain: Double, divisor: Double, framePeak: Int): Double =
+        minOf(quietGain, divisor * 0.95 / Math.max(1, framePeak)).coerceAtLeast(1.0)
+
+    /** 호출 판정 결과 */
+    data class GateDecision(
+        val quietZone: Boolean,
+        val veryQuiet: Boolean,
+        val factor: Double,
+        val minRms: Int,
+        val effectiveDeltaDb: Float,
+        val peakFloor: Int,
+        val levelOk: Boolean,
+        val peakOk: Boolean,
+        val pass: Boolean
+    )
+
+    /**
+     * 호출 후보 판정.
+     *  - 시끄러운 방(amb ≥ 150)은 v3.5.0 과 동일: dB 게이트 설정값 그대로 · adaptiveMinRms=100+2amb · MIN_PEAK=400
+     *  - 조용한 방(amb < 150): 완화 계수만큼 dB 게이트·최소 발화 RMS·피크 하한을 낮춘다.
+     *  - 매우 조용한 방(amb < 50): dB 게이트 자동 통과 (v3.2.1~ 그대로)
+     */
+    fun decide(
+        utterRms: Double,
+        peak: Int,
+        amb: Double,
+        dbGateEnabled: Boolean,
+        userDeltaDb: Float,
+        minDeltaDb: Float,
+        settled: Boolean,
+        cooldownOk: Boolean
+    ): GateDecision {
+        val quietZone = isQuietZone(amb)
+        val veryQuiet = isVeryQuiet(amb)
+        val f = if (settled) quietFactor(amb) else 0.0
+        val minRms = adaptiveMinRms(amb, settled)
+        val effectiveDelta = if (f > 0.0) quietDbGateDelta(userDeltaDb, minDeltaDb, f) else userDeltaDb
+        val deltaDb = relativeDb(utterRms, amb)
+        val levelOk = !dbGateEnabled || veryQuiet || (utterRms >= minRms.toDouble() && deltaDb >= effectiveDelta)
+        val pFloor = peakFloor(amb, settled)
+        val peakOk = peak >= pFloor
+        return GateDecision(
+            quietZone = quietZone,
+            veryQuiet = veryQuiet,
+            factor = f,
+            minRms = minRms,
+            effectiveDeltaDb = effectiveDelta,
+            peakFloor = pFloor,
+            levelOk = levelOk,
+            peakOk = peakOk,
+            pass = cooldownOk && levelOk && peakOk
+        )
+    }
+}

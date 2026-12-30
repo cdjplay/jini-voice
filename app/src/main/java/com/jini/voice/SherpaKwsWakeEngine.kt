@@ -12,7 +12,6 @@ import com.k2fsa.sherpa.onnx.OnlineModelConfig
 import com.k2fsa.sherpa.onnx.OnlineStream
 import com.k2fsa.sherpa.onnx.OnlineTransducerModelConfig
 import java.util.Locale
-import kotlin.math.log10
 import kotlin.math.sqrt
 
 /**
@@ -24,6 +23,9 @@ import kotlin.math.sqrt
  *      · 민감도 슬라이더 → threshold (기본 0.75 → 0.125), 가산점 boost 2.0
  *      · 키워드가 문턱값을 넘으면 `[호출어] 감지! … (전용 호출어(KeywordSpotter))` 로그 후 onText → VoiceService 대화 시작
  *  - 주변 소음에 맞춘 호출 기준. TV 상태를 조회하지 않는다.
+ *  - v3.5.1-quiet-wake: 조용한 방(배경 RMS<150, TV OFF) 구간에서만 PCM 입력 정규화 기준 완화(6800)
+ *      + 발화 프레임 소프트 게인(최대 4배·피크 클리핑 방지) + dB 게이트 2.0dB 완화 + 피크 하한 완화.
+ *      배경 RMS ≥ 150(시끄러운 방/TV ON)과 5초 학습 전 구간은 v3.5.0 과 동일한 수식·판정을 쓴다(QuietWakePolicy).
  *  - 무음 입력 재연결과 5초 단위 마이크 진단을 유지한다.
  *  - 마이크 레벨/상태는 LiveTranscriptBus 로도 발행 (실시간 자막·음량 오버레이)
  *  - 부팅 10초 대기 · WakeLock · 서비스 생명주기는 기존 VoiceService 그대로.
@@ -51,11 +53,9 @@ class SherpaKwsWakeEngine(
         private const val MIC_REOPEN_PAUSE_MS = 300L
 
         /** 최근 5초 배경 추적 창 (0.1초 프레임 50개) */
-        const val AMBIENT_WINDOW_FRAMES = 50
-        /** v1.4: 발화 구간 최소 피크 — 이보다 작으면 무음/초저소음으로 거부 */
-        const val MIN_PEAK = 400
-        // Digital PCM noise estimate, not an SPL measurement.
-        const val QUIET_RMS = 50.0
+        const val AMBIENT_WINDOW_FRAMES = QuietWakePolicy.AMBIENT_WINDOW_FRAMES
+        /** v3.5.1: 배경 RMS 가 이보다 작으면 조용한 방 정책 적용(이상은 v3.5.0 그대로) */
+        const val QUIET_ROOM_RMS = QuietWakePolicy.QUIET_ROOM_RMS
         /** 키워드가 잡히는 순간의 발화 음량/피크를 추정하는 최근 창 (0.1초 프레임 20개 = 2초) */
         const val UTTER_WINDOW_FRAMES = 20
         /** 오버레이에 '듣는 중…' 을 띄우기 시작하는 최소 RMS */
@@ -63,14 +63,12 @@ class SherpaKwsWakeEngine(
 
         // Estimate the noise floor from low-energy frames. The configured
         // dB margin is applied separately and can raise this minimum.
-        fun adaptiveMinRms(ambient: Double): Int = 100 + 2 * ambient.toInt()
+        // v3.5.1: 조용한 방(배경<150) 완화 계수만큼 100+2·amb → 80+amb 로 보간
+        fun adaptiveMinRms(ambient: Double): Int = QuietWakePolicy.adaptiveMinRms(ambient)
 
         /** 발화 구간 RMS 가 배경 RMS 보다 얼마나 큰지(dB) — 20·log10(발화 / max(배경, 50)) */
-        fun relativeDb(utterRms: Double, ambientRms: Double): Double {
-            val ambient = Math.max(ambientRms, 50.0)
-            val utter = Math.max(utterRms, 1.0)
-            return 20.0 * log10(utter / ambient)
-        }
+        fun relativeDb(utterRms: Double, ambientRms: Double): Double =
+            QuietWakePolicy.relativeDb(utterRms, ambientRms)
 
         /** 최근 5초 프레임 RMS 배열에서 25th percentile(배경 소음 추정) */
         fun ambientPercentile(samples: DoubleArray, count: Int): Double {
@@ -231,7 +229,10 @@ class SherpaKwsWakeEngine(
                             "ON(+" + fmt1(dbGateDeltaDb) + "dB)"
                         } else {
                             "OFF"
-                        })
+                        }) +
+                        " · 조용한 방(배경<" + QUIET_ROOM_RMS.toInt() + ") 완화 v3.5.1: 정규화 " +
+                        QuietWakePolicy.QUIET_INPUT_FLOOR.toInt() + " · 게인 ≤" + fmt1(QuietWakePolicy.QUIET_BOOST_MAX.toFloat()) +
+                        "배 · dB -" + fmt1(QuietWakePolicy.QUIET_DB_RELIEF.toFloat()) + "dB"
                 )
                 ar.startRecording()
 
@@ -317,14 +318,13 @@ class SherpaKwsWakeEngine(
                     // not raise its own floor. Keep all amplitude checks on raw PCM.
                     val ambientBefore = currentAmbientRms()
                     val frameRms = sqrt(sumSq / n.coerceAtLeast(1))
-                    val noiseScale = ambientBefore.toInt() * 400
-                    val divisor = maxOf(6800, framePeak, noiseScale).coerceAtMost(32768).toFloat()
-                    // Quiet-room boost only after the noise floor has settled.
-                    val quietSpeech = rmsWindowCount >= AMBIENT_WINDOW_FRAMES &&
-                        ambientBefore < QUIET_RMS && frameRms >= maxOf(12.0, ambientBefore * 1.8)
-                    val targetGain = if (quietSpeech) (180.0 / frameRms).coerceIn(1.0, 4.0) else 1.0
-                    quietGain += (targetGain - quietGain) * (if (targetGain > quietGain) 0.65 else 0.35)
-                    val safeGain = minOf(quietGain, divisor.toDouble() * 0.95 / maxOf(1, framePeak)).coerceAtLeast(1.0)
+                    // v3.5.1: 조용한 방(배경<150)에서만 입력 정규화 기준을 낮추고 발화 프레임에 소프트 게인(≤4배)을 적용.
+                    // 시끄러운 방·배경 학습 전(5초)은 v3.5.0 수식 그대로(QuietWakePolicy).
+                    val settled = rmsWindowCount >= AMBIENT_WINDOW_FRAMES
+                    val divisor = QuietWakePolicy.inputDivisor(ambientBefore, framePeak, settled)
+                    val targetGain = QuietWakePolicy.targetGain(ambientBefore, frameRms, divisor, settled)
+                    quietGain = QuietWakePolicy.smoothGain(quietGain, targetGain)
+                    val safeGain = QuietWakePolicy.safeGain(quietGain, divisor, framePeak)
                     for (i in 0 until n) {
                         floats[i] = (frame[i] / divisor * safeGain).coerceIn(-1.0, 1.0).toFloat()
                     }
@@ -345,16 +345,25 @@ class SherpaKwsWakeEngine(
                         val peak = utterPeakMax()
                         val amb = currentAmbientRms()
                         val deltaDb = relativeDb(utterRms, amb)
-                        val minRms = adaptiveMinRms(amb)
-
-                        val quietRoom = amb < QUIET_RMS
-                        val levelOk = !dbGateEnabled || quietRoom ||
-                            (utterRms >= minRms.toDouble() && deltaDb >= dbGateDeltaDb)
-                        val quietPeak = if (rmsWindowCount >= AMBIENT_WINDOW_FRAMES) maxOf(60, (amb * 3.0).toInt()) else 180
-                        val peakOk = peak >= (if (quietRoom) quietPeak else MIN_PEAK)
                         val cooldownOk = lastWakeAt == 0L || now - lastWakeAt >= cooldownMs
+                        // v3.5.1: 조용한 방(배경<150) 완화 정책 · 시끄러운 방(≥150)은 v3.5.0 과 동일 판정
+                        val decision = QuietWakePolicy.decide(
+                            utterRms = utterRms,
+                            peak = peak,
+                            amb = amb,
+                            dbGateEnabled = dbGateEnabled,
+                            userDeltaDb = dbGateDeltaDb,
+                            minDeltaDb = Settings.MIN_DB_GATE_DELTA_DB,
+                            settled = rmsWindowCount >= AMBIENT_WINDOW_FRAMES,
+                            cooldownOk = cooldownOk
+                        )
+                        val quietRoom = decision.veryQuiet
+                        val quietZone = decision.quietZone
+                        val minRms = decision.minRms
+                        val effectiveDeltaDb = decision.effectiveDeltaDb
+                        val peakOk = decision.peakOk
 
-                        if (levelOk && peakOk && cooldownOk) {
+                        if (decision.pass) {
                             lastWakeAt = now
                             LiveTranscriptBus.onWakeDetected(kw, frameRms.toFloat(), dbNow.toFloat())
                             LogBus.add(
@@ -363,7 +372,11 @@ class SherpaKwsWakeEngine(
                                     String.format(Locale.US, "%.0f", utterRms) + " · " +
                                     String.format(Locale.US, "%+.1f", deltaDb) + "dB (배경=" +
                                     String.format(Locale.US, "%.0f", amb) + " · 피크=" + peak + ")" +
-                                    (if (!dbGateEnabled) " · dB 게이트 꺼짐" else if (quietRoom) " · 조용한 방 자동 통과" else "") +
+                                    (if (!dbGateEnabled) " · dB 게이트 꺼짐"
+                                    else if (quietRoom) " · 조용한 방 자동 통과"
+                                    else if (quietZone) " · 조용한 방 완화(+" + fmt1(effectiveDeltaDb) +
+                                        "dB · 최소 발화 " + minRms + " · 피크≥" + decision.peakFloor + ")"
+                                    else "") +
                                     " · threshold " + KwsModelConfig.formatThreshold(threshold)
                             )
                             lastCommandAmbient = amb
@@ -372,12 +385,12 @@ class SherpaKwsWakeEngine(
                             val why = when {
                                 !cooldownOk -> "쿨다운 (남은 " +
                                     String.format(Locale.US, "%.1f", (cooldownMs - (now - lastWakeAt)) / 1000.0) + "초)"
-                                !peakOk -> "소리 너무 작음 (피크=" + peak + ")"
+                                !peakOk -> "소리 너무 작음 (피크=" + peak + " < " + decision.peakFloor + ")"
                                 utterRms < minRms.toDouble() -> "발화 부족 (발화=" +
                                     String.format(Locale.US, "%.0f", utterRms) + " < " + minRms + ", " +
                                     String.format(Locale.US, "%+.1f", deltaDb) + "dB)"
                                 else -> "배경 대비 음량 부족 (" + String.format(Locale.US, "%+.1f", deltaDb) +
-                                    "dB < +" + fmt1(dbGateDeltaDb) + "dB, 배경=" + String.format(Locale.US, "%.0f", amb) + ")"
+                                    "dB < +" + fmt1(effectiveDeltaDb) + "dB, 배경=" + String.format(Locale.US, "%.0f", amb) + ")"
                             }
                             if (now - lastRejectLogAt >= 1000L) {
                                 lastRejectLogAt = now
@@ -389,7 +402,7 @@ class SherpaKwsWakeEngine(
                     }
 
                     // 실시간 자막/음량 오버레이 (0.1초마다 — 리스너가 있을 때만 메인으로 전달됨)
-                    if (frameRms >= (if (ambientNow < QUIET_RMS) maxOf(12.0, ambientNow * 1.8) else OVERLAY_ACTIVE_RMS)) {
+                    if (frameRms >= (if (ambientNow < QUIET_ROOM_RMS) maxOf(12.0, ambientNow * 1.8) else OVERLAY_ACTIVE_RMS)) {
                         LiveTranscriptBus.updatePartial("듣는 중…", frameRms.toFloat(), dbNow.toFloat())
                     } else {
                         LiveTranscriptBus.updatePartial("", frameRms.toFloat(), dbNow.toFloat())
