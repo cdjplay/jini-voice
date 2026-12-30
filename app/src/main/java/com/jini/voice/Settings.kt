@@ -26,7 +26,10 @@ data class AppConfig(
     // v3.5.5-wake114-eco
     val ecoMode: String,
     val wakeSensitivity: String,
-    val autoUrlEnabled: Boolean
+    val autoUrlEnabled: Boolean,
+    // v3.5.6-chime
+    val wakeChime: String,
+    val wakeChimeVolume: Int
 )
 
 /** SharedPreferences 저장소 — 비밀값(토큰)은 이 폰 앱 내부에만 저장된다. */
@@ -71,6 +74,19 @@ object Settings {
 
     /** 자동 주소 전환(내부 LAN ↔ 외부 DuckDNS) — 기본 꺼짐(보조폰은 3.5.4 와 100% 동일하게 동작) */
     const val DEFAULT_AUTO_URL_ENABLED = false
+
+    // ── v3.5.6-chime: 호출 응답음(시작음) 선택 · 볼륨 ──
+    /** 호출 응답음 종류 — dingdong(기본) / tingting / beep(기존 단음) / off(끄기) */
+    const val WAKE_CHIME_DINGDONG = WakeChime.OPTION_DINGDONG
+    const val WAKE_CHIME_TINGTING = WakeChime.OPTION_TINGTING
+    const val WAKE_CHIME_BEEP = WakeChime.OPTION_BEEP
+    const val WAKE_CHIME_OFF = WakeChime.OPTION_OFF
+    const val DEFAULT_WAKE_CHIME = WakeChime.DEFAULT_OPTION
+
+    /** 호출 응답음 볼륨 — 20~100, 기본 80 (기존 ToneGenerator 45 보다 크게) */
+    const val WAKE_CHIME_VOLUME_MIN = WakeChime.VOLUME_MIN
+    const val WAKE_CHIME_VOLUME_MAX = WakeChime.VOLUME_MAX
+    const val DEFAULT_WAKE_CHIME_VOLUME = WakeChime.DEFAULT_VOLUME
 
     private fun sp(context: Context): SharedPreferences =
         context.applicationContext.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
@@ -290,6 +306,25 @@ object Settings {
         sp(context).edit().putString("external_url", value.trim()).apply()
     }
 
+    /** v3.5.6-chime: 호출 응답음 종류 (dingdong 기본 · tingting · beep · off) — 잘못된 값은 dingdong 으로 정리 */
+    fun wakeChime(context: Context): String =
+        WakeChime.normalizeOption(sp(context).getString("wake_chime", DEFAULT_WAKE_CHIME))
+
+    fun setWakeChime(context: Context, value: String) {
+        sp(context).edit().putString("wake_chime", WakeChime.normalizeOption(value)).apply()
+    }
+
+    /** v3.5.6-chime: 호출 응답음 볼륨 (20~100 · 기본 80) */
+    fun wakeChimeVolume(context: Context): Int =
+        WakeChime.normalizeVolume(sp(context).getInt("wake_chime_volume", DEFAULT_WAKE_CHIME_VOLUME))
+
+    fun setWakeChimeVolume(context: Context, value: Int) {
+        sp(context).edit().putInt("wake_chime_volume", WakeChime.normalizeVolume(value)).apply()
+    }
+
+    /** v3.5.6-chime: 호출 응답음 이름 (설정 화면 · 로그) */
+    fun wakeChimeLabel(value: String): String = WakeChime.label(value)
+
     fun get(context: Context): AppConfig = AppConfig(
         baseUrl = AutoUrl.effectiveBaseUrl(context),
         token = token(context),
@@ -310,6 +345,8 @@ object Settings {
         detailedDiagnostics = detailedDiagnostics(context),
         ecoMode = ecoMode(context),
         wakeSensitivity = wakeSensitivity(context),
-        autoUrlEnabled = autoUrlEnabled(context)
+        autoUrlEnabled = autoUrlEnabled(context),
+        wakeChime = wakeChime(context),
+        wakeChimeVolume = wakeChimeVolume(context)
     )
 }

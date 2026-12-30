@@ -22,6 +22,25 @@
 
 ---
 
+## v3.5.6-chime 변경 (2026-12-30 · `versionCode 49`) — 호출 응답음 선택(딩동/띵띵/기존 단음/끄기) + 볼륨 + 미리 듣기
+
+> v3.5.5-wake114-eco(`df92706`) 전체가 그대로 들어 있습니다. 1.14 호출부·배터리 절약·호출 감도 2단·자동 주소 전환·GPT 안전 가드·상세 진단·멀티모달·8095 연동은 **무변경**이며,
+> 호출어에 반응했을 때 나던 하드코딩 단음(`ToneGenerator(STREAM_MUSIC, 45)` · `TONE_PROP_BEEP` 75ms)만 설정에서 고른 응답음으로 바꿨습니다.
+
+- **호출 응답음 4가지 (`WakeChime.kt` 신규 · `WakeChimePlayer.kt` 신규 · `Settings.kt · SettingsActivity.kt · activity_settings.xml · VoiceService.kt`)**
+  - `dingdong`(기본) **"딩동 (부드러운 2음)"** — G5 784Hz → E5 659Hz, 사인+2·3배음 + 짧은 페이드 인/아웃(클릭·팝 없음) PCM 260ms, 44100Hz 모노 `AudioTrack`(USAGE_MEDIA · CONTENT_TYPE_SONIFICATION · MODE_STATIC)
+  - `tingting` **"띵띵 (경쾌한 2음)"** — A5 880Hz 두 번(2연타), 짧고 또렷한 PCM 210ms
+  - `beep` **"기존 단음 (삐)"** — 기존과 같은 `ToneGenerator.TONE_PROP_BEEP` 80ms
+  - `off` **"끄기"** — 시작음 없음
+- **볼륨 슬라이더 `20 ~ 100` (기본 `80`)** — 파형 최대 진폭이 볼륨에 정비례(`FULL_VOLUME_PEAK = 32767 × 0.90` → 100에서도 클리핑 없음). 예전 45보다 확실히 큰 소리.
+- **"호출 응답음 미리 듣기" 버튼** — 설정 → 대화와 목소리에서 '지니야' 없이 바로 들어 봅니다.
+- **안전 재생** — 재생은 작업 스레드에서 비동기로 하고(메인 스레드 차단 없음), 소리 길이 + 180ms 뒤 메인 Handler가 `AudioTrack`/`ToneGenerator`를 반드시 release합니다. 새 소리를 요청하면 이전 소리는 먼저 멈추고 해제하며, 오디오 출력이 없어도 예외 없이 조용히 넘어갑니다.
+- **로그** — 기존 줄이 `준비 완료 · 시작음 요청=true · 응답음=딩동 (부드러운 2음) · 볼륨=80 · 준비시간=190ms · PCM=false` 로 응답음 이름·볼륨을 함께 남깁니다.
+- `versionCode = 49`, `versionName = "3.5.6-chime"` — 같은 고정 서명 키(`jini-release.jks`)로 덮어쓰기 설치.
+- 수치 검증: `checks/ChimeTest.kt`(신규) + `checks/Wake114Test.kt` + `checks/VoiceDiagnosticTest.kt` + `checks/QuietWakePolicyTest.kt` ALL PASS.
+
+---
+
 ## v3.5.5-wake114-eco 변경 (2026-12-30 · `versionCode 48`) — 1.14 호출부 이식 + 배터리 절약 + 자동 주소 전환
 
 > v3.5.4-safety-guard(`5c339ea`) 전체가 그대로 들어 있습니다. GPT 안전 가드 · 상속 확인창 · 상세 진단 로그 · 멀티모달 · 8095 연동 ·

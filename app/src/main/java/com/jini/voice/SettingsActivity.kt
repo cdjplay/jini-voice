@@ -103,6 +103,16 @@ class SettingsActivity : AppCompatActivity() {
     private lateinit var etInternalUrl: EditText
     private lateinit var etExternalUrl: EditText
     private lateinit var tvAutoUrlStatus: TextView
+
+    // v3.5.6-chime: 호출 응답음 (딩동/띵띵/기존 단음/끄기 · 볼륨 20~100 · 미리 듣기)
+    private lateinit var rgWakeChime: RadioGroup
+    private lateinit var rbChimeDingDong: RadioButton
+    private lateinit var rbChimeTingTing: RadioButton
+    private lateinit var rbChimeBeep: RadioButton
+    private lateinit var rbChimeOff: RadioButton
+    private lateinit var tvWakeChimeVolume: TextView
+    private lateinit var sbWakeChimeVolume: SeekBar
+    private lateinit var btnPreviewWakeChime: Button
     private var gptBusy = false
     private var gptBypassSupported = false
     private var gptCfg: JSONObject? = null
@@ -203,6 +213,15 @@ class SettingsActivity : AppCompatActivity() {
         etExternalUrl = findViewById(R.id.etExternalUrl)
         tvAutoUrlStatus = findViewById(R.id.tvAutoUrlStatus)
 
+        rgWakeChime = findViewById(R.id.rgWakeChime)
+        rbChimeDingDong = findViewById(R.id.rbChimeDingDong)
+        rbChimeTingTing = findViewById(R.id.rbChimeTingTing)
+        rbChimeBeep = findViewById(R.id.rbChimeBeep)
+        rbChimeOff = findViewById(R.id.rbChimeOff)
+        tvWakeChimeVolume = findViewById(R.id.tvWakeChimeVolume)
+        sbWakeChimeVolume = findViewById(R.id.sbWakeChimeVolume)
+        btnPreviewWakeChime = findViewById(R.id.btnPreviewWakeChime)
+
         loadValues()
         bindListeners()
         loading = false
@@ -251,6 +270,16 @@ class SettingsActivity : AppCompatActivity() {
         etInternalUrl.setText(Settings.internalUrl(this))
         etExternalUrl.setText(Settings.externalUrl(this))
         updateAutoUrlStatus()
+        // v3.5.6-chime: 호출 응답음 · 볼륨 (20~100 → SeekBar 0~80)
+        when (Settings.wakeChime(this)) {
+            Settings.WAKE_CHIME_TINGTING -> rbChimeTingTing.isChecked = true
+            Settings.WAKE_CHIME_BEEP -> rbChimeBeep.isChecked = true
+            Settings.WAKE_CHIME_OFF -> rbChimeOff.isChecked = true
+            else -> rbChimeDingDong.isChecked = true
+        }
+        sbWakeChimeVolume.max = Settings.WAKE_CHIME_VOLUME_MAX - Settings.WAKE_CHIME_VOLUME_MIN
+        sbWakeChimeVolume.progress = (Settings.wakeChimeVolume(this) - Settings.WAKE_CHIME_VOLUME_MIN)
+            .coerceIn(0, sbWakeChimeVolume.max)
         updateSliderLabels()
     }
 
@@ -510,6 +539,47 @@ class SettingsActivity : AppCompatActivity() {
                 configDirty = true
             }
         }
+
+        // ── v3.5.6-chime: 호출 응답음 선택 · 볼륨 · 미리 듣기 ──
+        rgWakeChime.setOnCheckedChangeListener { _, checkedId ->
+            if (!loading) {
+                val value = when (checkedId) {
+                    R.id.rbChimeTingTing -> Settings.WAKE_CHIME_TINGTING
+                    R.id.rbChimeBeep -> Settings.WAKE_CHIME_BEEP
+                    R.id.rbChimeOff -> Settings.WAKE_CHIME_OFF
+                    else -> Settings.WAKE_CHIME_DINGDONG
+                }
+                Settings.setWakeChime(this, value)
+                configDirty = true // 닫을 때 VoiceService.reload → 다음 호출부터 새 응답음 적용
+                updateSliderLabels()
+            }
+        }
+        sbWakeChimeVolume.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                updateSliderLabels()
+                if (!loading && fromUser) {
+                    Settings.setWakeChimeVolume(this@SettingsActivity, Settings.WAKE_CHIME_VOLUME_MIN + progress)
+                    configDirty = true
+                }
+            }
+
+            override fun onStartTrackingTouch(seekBar: SeekBar?) {}
+            override fun onStopTrackingTouch(seekBar: SeekBar?) {}
+        })
+        btnPreviewWakeChime.setOnClickListener { previewWakeChime() }
+    }
+
+    /** v3.5.6-chime: 설정 화면에서 호출 응답음을 바로 들어 본다 (지니야 하지 않아도 됨) */
+    private fun previewWakeChime() {
+        val option = Settings.wakeChime(this)
+        if (option == Settings.WAKE_CHIME_OFF) {
+            Toast.makeText(this, "호출 응답음이 '끄기'로 되어 있어요", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val played = runCatching { WakeChimePlayer.play(option, Settings.wakeChimeVolume(this)) }.getOrDefault(false)
+        if (!played) {
+            Toast.makeText(this, "소리를 낼 수 없어요 — 미디어 볼륨을 확인해 주세요", Toast.LENGTH_SHORT).show()
+        }
     }
 
     /** v3.5.5-wake114-eco: 자동 주소 전환 현재 상태 문구 */
@@ -529,6 +599,8 @@ class SettingsActivity : AppCompatActivity() {
         tvTtsRate.text = "TTS 속도: " + String.format(Locale.US, "%.1f", 0.5f + sbTtsRate.progress * 0.1f) + "배"
         // v1.8: 실시간 라벨 — TV 대비 데시벨 기준: +6.5dB
         tvDbGateDelta.text = "TV 대비 데시벨 기준: +" + String.format(Locale.US, "%.1f", 2.0f + sbDbGateDelta.progress * 0.5f) + "dB"
+        // v3.5.6-chime: 호출 응답음 볼륨 라벨 (20~100)
+        tvWakeChimeVolume.text = "호출 응답음 볼륨: " + (Settings.WAKE_CHIME_VOLUME_MIN + sbWakeChimeVolume.progress)
     }
 
     override fun onResume() {

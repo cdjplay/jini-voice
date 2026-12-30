@@ -631,7 +631,6 @@ class VoiceService : Service() {
 
     private var gate: ReadyGate? = null
     private var listenStart = 0L
-    private var tone: android.media.ToneGenerator? = null
     private val readyCheck: Runnable = Runnable {
         val active = gate
         if (listeningActive && active != null && !active.ready() && !active.early()) {
@@ -644,20 +643,25 @@ class VoiceService : Service() {
         main.removeCallbacks(readyCheck)
         gate?.close()
         gate = null
-        val prior = tone
-        tone = null
-        runCatching { prior?.release() }
+        // v3.5.6-chime: 호출 응답음 재생기 정리 (재생 중이면 멈추고 AudioTrack/ToneGenerator 해제)
+        runCatching { WakeChimePlayer.cancel() }
     }
 
     private fun signalReady(active: ReadyGate) {
         if (!listeningActive || gate !== active || !active.ready()) return
         main.removeCallbacks(readyCheck)
-        val played = runCatching {
-            tone?.startTone(android.media.ToneGenerator.TONE_PROP_BEEP, 75) == true
-        }.getOrDefault(false)
+        // v3.5.6-chime: 하드코딩된 ToneGenerator(45 · TONE_PROP_BEEP 75ms) 대신 설정에서 고른 호출 응답음·볼륨으로 재생
+        val cfg = config
+        val chime = WakeChime.normalizeOption(cfg.wakeChime)
+        val chimeVolume = WakeChime.normalizeVolume(cfg.wakeChimeVolume)
+        val played = runCatching { WakeChimePlayer.play(chime, chimeVolume) }.getOrDefault(false)
         setPhase(VoicePhase.RECOGNIZING, "지금 말씀해 주세요")
         LiveTranscriptBus.updatePartial("지금 말씀해 주세요", lastRmsLevel, lastDbLevel)
-        LogBus.add("인식", "준비 완료 · 시작음 요청=$played · 준비시간=${SystemClock.elapsedRealtime()-listenStart}ms · PCM=${quietAudio != null}")
+        LogBus.add(
+            "인식",
+            "준비 완료 · 시작음 요청=$played · 응답음=" + WakeChime.label(chime) + " · 볼륨=" + chimeVolume +
+                " · 준비시간=${SystemClock.elapsedRealtime()-listenStart}ms · PCM=${quietAudio != null}"
+        )
     }
 
     private var quietAudio: QuietCommandAudio? = null
@@ -726,7 +730,6 @@ class VoiceService : Service() {
         try {
             val active = ReadyGate(quietAudio != null)
             gate = active
-            tone = runCatching { android.media.ToneGenerator(android.media.AudioManager.STREAM_MUSIC, 45) }.getOrNull()
             r.setRecognitionListener(listenerFor(active, gen))
             main.postDelayed(readyCheck, 5000L)
             r.startListening(intent)

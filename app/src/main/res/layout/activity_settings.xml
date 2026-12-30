@@ -728,6 +728,76 @@
             android:layout_height="wrap_content"
             android:text="종료음 미리듣기" />
 
+        <!-- v3.5.6-chime: 호출 응답음(시작음) 선택 · 볼륨 · 미리 듣기 -->
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="16dp"
+            android:text="호출 응답음 (호출어에 반응했을 때 나는 시작음)"
+            android:textColor="@color/text_main"
+            android:textSize="14sp"
+            android:textStyle="bold" />
+
+        <RadioGroup
+            android:id="@+id/rgWakeChime"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical">
+
+            <RadioButton
+                android:id="@+id/rbChimeDingDong"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="딩동 (부드러운 2음)" />
+
+            <RadioButton
+                android:id="@+id/rbChimeTingTing"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="띵띵 (경쾌한 2음)" />
+
+            <RadioButton
+                android:id="@+id/rbChimeBeep"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="기존 단음 (삐)" />
+
+            <RadioButton
+                android:id="@+id/rbChimeOff"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="끄기" />
+        </RadioGroup>
+
+        <TextView
+            android:id="@+id/tvWakeChimeVolume"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:text="호출 응답음 볼륨: 80"
+            android:textColor="@color/text_main"
+            android:textSize="14sp" />
+
+        <SeekBar
+            android:id="@+id/sbWakeChimeVolume"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:max="80"
+            android:progress="60" />
+
+        <Button
+            android:id="@+id/btnPreviewWakeChime"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="호출 응답음 미리 듣기" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="기본은 '딩동 (부드러운 2음)' · 볼륨 80 이에요. 미리 듣기를 눌러 바로 들어 보고, 볼륨은 20~100 범위에서 조절할 수 있어요. '끄기'를 고르면 시작음 없이 바로 듣기만 해요."
+            android:textColor="@color/text_muted"
+            android:textSize="12sp" />
+
         <!-- 6. 백그라운드 유지 -->
         </LinearLayout>
 <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="14dp"  android:orientation="vertical" android:gravity="center_vertical" android:padding="16dp" android:background="@drawable/surface_jini">

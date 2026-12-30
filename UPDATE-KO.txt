@@ -1,3 +1,21 @@
+Jini 3.5.6 chime (versionCode 49) — 3.5.5-wake114-eco 전체 포함 + 호출 응답음 선택(딩동 · 띵띵 · 기존 단음 · 끄기) + 볼륨(20~100 · 기본 80) + 미리 듣기
+기존 3.5.5(df92706) 위 추가 변경. 1.14 호출부 캡처 · 배터리 절약(StandbyGate) · 호출 감도 2단 · 자동 주소 전환 · GPT 안전 가드 · 상속 확인창 · 상세 진단 로그 · 멀티모달 · 8095 연동 · 조용한 방 호출은 100% 그대로입니다.
+1) 호출 응답음 선택 (신규 WakeChime.kt · WakeChimePlayer.kt · Settings.kt · SettingsActivity.kt · activity_settings.xml · VoiceService.kt)
+   - dingdong(기본) "딩동 (부드러운 2음)": G5 784Hz → E5 659Hz, 사인+2·3배음 + 짧은 페이드 인/아웃(클릭·팝 없음) PCM 260ms, 44100Hz 모노 AudioTrack(USAGE_MEDIA · CONTENT_TYPE_SONIFICATION · MODE_STATIC).
+   - tingting "띵띵 (경쾌한 2음)": A5 880Hz 두 번(2연타), 짧고 또렷한 PCM 210ms.
+   - beep "기존 단음 (삐)": 기존과 같은 ToneGenerator.TONE_PROP_BEEP 80ms (볼륨은 선택한 20~100).
+   - off "끄기": 시작음 없음.
+   - 하드코딩된 ToneGenerator(STREAM_MUSIC, 45) · TONE_PROP_BEEP 75ms 두 곳을 모두 설정에서 고른 응답음·볼륨으로 교체했습니다.
+2) 볼륨 슬라이더 20~100 (기본 80) — 파형 최대 진폭이 볼륨에 정비례(FULL_VOLUME_PEAK = 32767 × 0.90 → 100에서도 클리핑 없음). 기존 45보다 확실히 큰 소리.
+3) "호출 응답음 미리 듣기" 버튼 — 설정 → 대화와 목소리에서 '지니야' 없이 바로 들어 봅니다.
+4) 안전 재생 — 재생은 작업 스레드에서 비동기(메인 스레드 차단 없음), 소리 길이 + 180ms 뒤 메인 Handler 가 AudioTrack/ToneGenerator 를 반드시 release. 새 소리 요청 시 이전 소리는 먼저 멈추고 해제. 오디오 출력이 없어도 예외 없이 조용히 false.
+5) 로그 — "준비 완료 · 시작음 요청=true · 응답음=딩동 (부드러운 2음) · 볼륨=80 · 준비시간=190ms · PCM=false" 처럼 응답음 이름·볼륨을 함께 기록.
+6) 버전 3.5.6-chime / versionCode 49 — app/build.gradle.kts · VoiceDiagnostic.kt(APP_VERSION).
+수정 파일: 신규 WakeChime.kt · WakeChimePlayer.kt / 수정 Settings.kt · SettingsActivity.kt · activity_settings.xml · VoiceService.kt · VoiceDiagnostic.kt · app/build.gradle.kts · README.md · UPDATE-KO.txt.
+검증: checks/ChimeTest.kt 신규(옵션 정규화 · 문구 · 길이/샘플 수 · 볼륨 비례 진폭 · NaN/클리핑 없음 · 클릭 없는 시작/끝 · 두 음 주파수) · checks/Wake114Test.kt · checks/VoiceDiagnosticTest.kt · checks/QuietWakePolicyTest.kt 재실행 ALL PASS · GitHub Actions assembleDebug · apksigner verify(고정 서명 3cb82c26…8ae0e8) · zipalign.
+미검증(실기기): 보조폰·S23+ 실설치와 실제 스피커 음량·음색, STT 마이크에 응답음이 들어갈 때의 에코 영향(재질문 여부)·미리 듣기 체감 볼륨.
+
+---
 Jini 3.5.5 wake114-eco (versionCode 48) — 3.5.4-safety-guard 전체 포함 + Jini-WakeCheck-1.14 호출부 이식(배터리 절약 · 호출 감도 2단 · LeadIn · QuietCommand 3단계 · CommandEnd · ShortResult) + 자동 주소 전환(선택 · 기본 꺼짐)
 기존 3.5.4(5c339ea) 위 추가 변경. GPT 안전 가드 · 상속 확인창 · 상세 진단 로그 · 멀티모달 · 8095 연동 · 조용한 방 호출(QuietWakePolicy.kt · DocumentName.java)은 100% 그대로입니다.
 1) 배터리 절약 모드 (1.14 StandbyGate 이식 · StandbyGate.kt 신규 · SherpaKwsWakeEngine.kt · Settings.kt · SettingsActivity.kt)
