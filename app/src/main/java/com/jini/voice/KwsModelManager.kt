@@ -70,6 +70,9 @@ object KwsModelManager {
     fun tokensPath(context: Context): String = File(modelDir(context), KwsModelConfig.TOKENS_FILE).absolutePath
     fun keywordsPath(context: Context): String = File(modelDir(context), KwsModelConfig.KEYWORDS_FILE).absolutePath
 
+    /** v3.5.9-bargein-end: 답변 낭독 중 바지인(중단) 전용 호출어 파일 경로 */
+    fun bargeInKeywordsPath(context: Context): String = File(modelDir(context), KwsModelConfig.BARGEIN_KEYWORDS_FILE).absolutePath
+
     fun missingFiles(context: Context): List<String> {
         val d = modelDir(context)
         return KwsModelConfig.FILES.filter { f ->
@@ -459,7 +462,8 @@ object KwsModelManager {
         context: Context,
         wakeWords: List<String>,
         threshold: Float,
-        boostValue: Float = KwsModelConfig.KEYWORD_BOOST
+        boostValue: Float = KwsModelConfig.KEYWORD_BOOST,
+        keywordsFileName: String = KwsModelConfig.KEYWORDS_FILE
     ): KeywordBuildResult {
         val app = context.applicationContext
         val dir = modelDir(app)
@@ -499,8 +503,8 @@ object KwsModelManager {
             )
         }
         val text = lines.joinToString("\n") + "\n"
-        val dest = File(dir, KwsModelConfig.KEYWORDS_FILE)
-        val part = File(dir, KwsModelConfig.KEYWORDS_FILE + ".part")
+        val dest = File(dir, keywordsFileName)
+        val part = File(dir, keywordsFileName + ".part")
         try {
             FileOutputStream(part).use { out ->
                 out.write(text.toByteArray(Charsets.UTF_8))

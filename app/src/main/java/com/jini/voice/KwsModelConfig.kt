@@ -19,6 +19,8 @@ object KwsModelConfig {
     const val TOKENS_FILE = "tokens.txt"
     const val BPE_ASSET = "bpe.model"
     const val KEYWORDS_FILE = "keywords.txt"
+    /** v3.5.9-bargein-end: 답변 낭독 중 "지니야" 바지인 전용 호출어 파일 (평소 keywords.txt 와 분리) */
+    const val BARGEIN_KEYWORDS_FILE = "keywords-bargein.txt"
 
     /** 앱 assets 에 들어 있는 SentencePiece 모델 (tokens.txt 와 같은 2,000토큰) */
     const val BPE_BYTES = 27_393L

@@ -1,3 +1,24 @@
+Jini 3.5.9 bargein-end (versionCode 52) — 3.5.8-unified-url 전체 포함 + 답변 낭독 중 '지니야'로 말 끊기(바지인) + 종료어 판정 보강
+기존 3.5.8(b671a20) 위 추가 변경. 통합 '서버 주소', GPT 사용 스위치 하나, 호출 응답음 선택·볼륨·미리 듣기, 1.14 호출부·배터리 절약·호출 감도 2단, 상세 진단·멀티모달·8095 연동은 100% 그대로입니다.
+1) 답변 중 '지니야'로 말 끊기 — 바지인 (신규 BargeInListener.kt · BargeInPolicy.kt / 수정 VoiceService.kt · KwsModelManager.kt · KwsModelConfig.kt · Settings.kt)
+   - 답변을 읽는 동안(SPEAKING) 전용 호출어 모델(ko-kws-zipformer-tiny 약 8.9MB)이 있으면 별도 KeywordSpotter 로 "지니야"(+설정 호출어)를 감시합니다. 모델이 없으면 조용히 생략(낭독은 그대로).
+   - 감지하면 → TTS 즉시 정지 → [호출어] 답변 중 중단("지니야") → 다시 듣기 로그 → 설정에서 고른 호출 응답음 → 바로 다시 듣기(1.14 캡처는 다음 문장 캡처, SpeechRecognizer 경로는 듣기 시작). 응답음은 한 번만.
+   - 폰 스피커 소리(TTS)로 스스로를 끊지 않도록 보수적으로: 낭독 시작 350ms 에코 무시 · 문턱값 +0.12(최소 0.200·최대 0.450) · 가산점 -1.0(최소 1.0) · 배경 대비 +3.0dB 더 높은 기준(조용한 방 완화가 평소 기준 아래로 내려가지 않음) · 피크 1200 이상 · 쿨다운 2.5초.
+   - 바지인 전용 호출어 파일 keywords-bargein.txt — 평소 keywords.txt 는 그대로. 다음 듣기(CommandCapture·SpeechRecognizer)를 열기 전에 감시를 완전히 끄고 AudioRecord 를 놓아 마이크 충돌 0. 서비스 종료·일시정지·대화 종료 때도 반드시 해제.
+   - 마이크를 열지 못하거나 읽기 오류가 나도 앱을 죽이지 않고 낭독을 그대로 계속. 기본 켜짐(설정 화면 스위치 없음 · barge_in_enabled 기본 true).
+2) 종료어 판정 보강 (신규 EndCommandMatcher.kt / 수정 VoiceService.kt · Settings.kt)
+   - 앞뒤 공백·문장부호(. , ! ? ~ 따옴표 …)를 떼고 띄어쓰기를 무시한 문장 전체로 판정 — "그만." · "종료!" · "대화  끝" 모두 종료.
+   - 자연스러운 변형 60여 개: "이제 그만" · "그만해" · "그만하자" · "그만해줘" · "그만할게" · "종료해" · "종료해줘" · "끄자" · "꺼줘" · "대화 그만" · "대화 종료" · "잘 자" · "됐어 그만" · "수고했어 끝" 등.
+   - STT 오인식 변형(금안 · 크만 · 그먼 · 그마 · 종노 · 종뇨 · 종류해 · 끔 · 끄 등 33개)은 공백·문장부호를 뺀 6자 이하 짧은 한마디일 때만 인정.('종류' 단독은 제외)
+   - 질문·기기 제어는 절대 종료하지 않음: "종료 시간 언제야?" · "영업 종료 몇 시야?" · "그만 먹을까?" · "끝나고 뭐 할까?" · "음식 종류 알려 줘" · "불 꺼" · "불 꺼줘" · "히터 꺼줘" · "조명 꺼" · "스위치 꺼 줘" · "TV 꺼" 등.
+   - 설정에서 종료어 정규식을 기본값이 아닌 다른 식으로 바꿨으면 그 정규식만 따름(잘못된 정규식이면 기본 판정으로 대체).
+   - 종료 로그: [대화] 종료 명령 인식("원문") → 대기 모드로 돌아가요.
+3) 버전 3.5.9-bargein-end / versionCode 52 — app/build.gradle.kts · VoiceDiagnostic.kt(APP_VERSION).
+수정 파일: 신규 BargeInListener.kt · BargeInPolicy.kt · EndCommandMatcher.kt / 수정 VoiceService.kt · Settings.kt · KwsModelConfig.kt · KwsModelManager.kt · VoiceDiagnostic.kt · app/build.gradle.kts · README.md · UPDATE-KO.txt.
+검증: checks/EndCommandTest.kt 신규(297 checks — 종료어 변형 66 · 오인식 33 · 거짓 방어 42 · 사용자 정규식 · 바지인 정책) · checks/SimpleGptTest.kt(123) · checks/ChimeTest.kt(141) · checks/Wake114Test.kt(1,689,548) · checks/VoiceDiagnosticTest.kt(269) · checks/QuietWakePolicyTest.kt(125,078) ALL PASS · GitHub Actions assembleDebug · apksigner verify(고정 서명 3cb82c26…8ae0e8) · zipalign.
+미검증(실기기): 보조폰(S10+)·S23+ 실설치·덮어쓰기, 실제 스피커 에코 속에서 "지니야" 바지인 감도·오탐(문턱값/가산점/에코 무시 실측 조정), 바지인 뒤 CommandCapture·SpeechRecognizer 마이크 인계 실동작, 실제 종료어 발화·STT 오인식 체감.
+
+---
 Jini 3.5.8 unified-url (versionCode 51) — 3.5.7-simple-gpt 전체 포함 + 설정의 '8095 주소'·'자동 주소 전환' 중복을 '서버 주소' 카드 하나로 통합(스위치 없이 항상 자동)
 기존 3.5.7(f96194d) 위 추가 변경. GPT 사용 스위치 하나, 호출 응답음 선택·볼륨·미리 듣기, 1.14 호출부·배터리 절약·호출 감도 2단, 상세 진단·멀티모달·8095 연동은 100% 그대로입니다.
 1) 설정 화면 '서버 주소' 하나로 통합 (activity_settings.xml · SettingsActivity.kt)

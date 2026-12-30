@@ -42,7 +42,8 @@ object Settings {
     const val DEFAULT_LAN_URL = AutoUrlPolicy.DEFAULT_INTERNAL_URL
     const val DEFAULT_WAN_URL = AutoUrlPolicy.DEFAULT_EXTERNAL_URL
     const val DEFAULT_WAKE_WORDS = "뚱이 대답, 지니야 나와, 둥이 대답, 지니 나와"
-    const val DEFAULT_END_REGEX = "^(끝|그만|종료|대화 끝|대화 종료|)$"
+    // v3.5.9-bargein-end: 기본 정규식은 그대로 두되, 기본값일 때는 EndCommandMatcher 가 문장부호·자연스러운 변형·STT 오인식까지 판정한다
+    const val DEFAULT_END_REGEX = EndCommandMatcher.DEFAULT_END_REGEX
     // v1.5: 기본 민감도 0.75. (v1.6 단어별 확률 평균 점수 기준 → 기준 점수 60)
     const val DEFAULT_SENSITIVITY = 0.75f
     const val DEFAULT_COOLDOWN = 2.5f
@@ -91,6 +92,9 @@ object Settings {
     const val WAKE_CHIME_VOLUME_MIN = WakeChime.VOLUME_MIN
     const val WAKE_CHIME_VOLUME_MAX = WakeChime.VOLUME_MAX
     const val DEFAULT_WAKE_CHIME_VOLUME = WakeChime.DEFAULT_VOLUME
+
+    // ── v3.5.9-bargein-end: 답변 낭독 중 "지니야" 로 말을 끊는 바지인 (기본 켜짐 · 설정 화면 스위치 없음) ──
+    const val DEFAULT_BARGE_IN_ENABLED = BargeInPolicy.DEFAULT_ENABLED
 
     private fun sp(context: Context): SharedPreferences =
         context.applicationContext.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
@@ -349,6 +353,14 @@ object Settings {
             .putString("base_url", external)
             .putBoolean("auto_url_enabled", true)
             .apply()
+    }
+
+    /** v3.5.9-bargein-end: 답변 낭독 중 호출어("지니야")로 말을 끊는 바지인 — 기본 켜짐 */
+    fun bargeInEnabled(context: Context): Boolean =
+        sp(context).getBoolean("barge_in_enabled", DEFAULT_BARGE_IN_ENABLED)
+
+    fun setBargeInEnabled(context: Context, value: Boolean) {
+        sp(context).edit().putBoolean("barge_in_enabled", value).apply()
     }
 
     /** v3.5.6-chime: 호출 응답음 종류 (dingdong 기본 · tingting · beep · off) — 잘못된 값은 dingdong 으로 정리 */

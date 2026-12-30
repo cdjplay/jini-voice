@@ -133,6 +133,12 @@ class VoiceService : Service() {
     /** v3.5.5-wake114-eco: 자동 주소 전환 — 네트워크 변경 때만 내부 /health 재확인 */
     private var autoUrlNetworkCallback: ConnectivityManager.NetworkCallback? = null
 
+    /** v3.5.9-bargein-end: 답변 낭독(SPEAKING) 중 "지니야" 로 말을 끊는 바지인 감시기 */
+    private var bargeIn: BargeInListener? = null
+    private var bargeInUnavailableLogged = false
+    /** v3.5.9-bargein-end: 바지인 때 호출 응답음을 이미 울렸으면 signalReady 가 또 울리지 않게 한다 */
+    private var cueChimePlayedByBargeIn = false
+
     private var turnGen = 0
     private var requestSeq = 0
     private var silenceRetries = 0
@@ -186,6 +192,7 @@ class VoiceService : Service() {
         running = false
         foregroundStarted = false
         captureConversation = false
+        stopBargeIn()
         unregisterAutoUrlNetworkCallback()
         main.removeCallbacksAndMessages(null)
         try {
@@ -304,6 +311,7 @@ class VoiceService : Service() {
         conversation = false
         captureConversation = false
         listeningActive = false
+        stopBargeIn()
         cancelRecognitionTimeout()
         cancelWakeRetry()
         main.removeCallbacks(watchdog)
@@ -332,6 +340,7 @@ class VoiceService : Service() {
             conversation = false
             captureConversation = false
             listeningActive = false
+            stopBargeIn()
             cancelRecognitionTimeout()
             cancelWakeRetry()
             hideOverlay()
@@ -540,6 +549,7 @@ class VoiceService : Service() {
                 captureConversation = false
                 conversation = false
                 listeningActive = false
+                stopBargeIn()
                 cancelRecognitionTimeout()
                 try {
                     wakeEngine?.stop()
@@ -613,6 +623,8 @@ class VoiceService : Service() {
         pcmFailures = 0
         listeningActive = false
         silenceRetries = 0
+        cueChimePlayedByBargeIn = false
+        stopBargeIn()
         cancelRecognitionTimeout()
         cancelWakeRetry()
         main.removeCallbacks(wakeStableCheck)
@@ -654,12 +666,16 @@ class VoiceService : Service() {
         val cfg = config
         val chime = WakeChime.normalizeOption(cfg.wakeChime)
         val chimeVolume = WakeChime.normalizeVolume(cfg.wakeChimeVolume)
-        val played = runCatching { WakeChimePlayer.play(chime, chimeVolume) }.getOrDefault(false)
+        val cueFromBargeIn = cueChimePlayedByBargeIn
+        cueChimePlayedByBargeIn = false
+        // v3.5.9-bargein-end: 바지인 때 이미 호출 응답음을 울렸으면 여기서 또 울리지 않는다
+        val played = if (cueFromBargeIn) true else runCatching { WakeChimePlayer.play(chime, chimeVolume) }.getOrDefault(false)
         setPhase(VoicePhase.RECOGNIZING, "지금 말씀해 주세요")
         LiveTranscriptBus.updatePartial("지금 말씀해 주세요", lastRmsLevel, lastDbLevel)
         LogBus.add(
             "인식",
             "준비 완료 · 시작음 요청=$played · 응답음=" + WakeChime.label(chime) + " · 볼륨=" + chimeVolume +
+                (if (cueFromBargeIn) " · 바지인 재생분" else "") +
                 " · 준비시간=${SystemClock.elapsedRealtime()-listenStart}ms · PCM=${quietAudio != null}"
         )
     }
@@ -680,6 +696,7 @@ class VoiceService : Service() {
             val eng = wakeEngine as? SherpaKwsWakeEngine
             if (eng != null && eng.captureNext()) {
                 listeningActive = true
+                cueChimePlayedByBargeIn = false
                 setPhase(VoicePhase.RECOGNIZING, "문장을 듣고 있어요")
                 showOverlayIfNeeded()
                 LogBus.add("인식", "다음 문장 캡처 요청 (1.14 QuietCommand)")
@@ -785,25 +802,19 @@ class VoiceService : Service() {
         LiveTranscriptBus.updateFinal(text, lastRmsLevel, lastDbLevel)
         config = Settings.get(this)
         if (isEndPhrase(text, config.endRegex)) {
-            finishConversation("종료어 \"" + text + "\" → 대화 종료", gen)
+            LogBus.add("대화", "종료 명령 인식(\"" + VoicePrivacy.safe(text) + "\") → 대기 모드로 돌아가요")
+            finishConversation("", gen)
             return
         }
         askJini(text, gen)
     }
 
+    /** v3.5.9-bargein-end: 종료어 판정은 EndCommandMatcher(순수 Kotlin · 단위시험 가능)에 맡긴다 */
     private fun isEndPhrase(text: String, regex: String): Boolean {
-        val candidate = text.trim()
-        try {
-            if (Regex(regex).matches(candidate)) return true
-        } catch (t: Throwable) {
-            LogBus.add("대화", "종료어 정규식이 올바르지 않아 기본값을 씁니다: " + (t.message ?: ""))
-            try {
-                if (Regex(Settings.DEFAULT_END_REGEX).matches(candidate)) return true
-            } catch (t2: Throwable) {
-                // 무시
-            }
+        if (!EndCommandMatcher.isValidRegex(regex)) {
+            LogBus.add("대화", "종료어 정규식이 올바르지 않아 기본 종료어로 판단합니다: " + regex)
         }
-        return false
+        return EndCommandMatcher.isEnd(text, regex)
     }
 
     private fun askJini(text: String, gen: Int) {
@@ -840,11 +851,99 @@ class VoiceService : Service() {
         if (!isTurnActive(gen)) return
         val cfg = config
         setPhase(VoicePhase.SPEAKING, "답변 중…")
+        // v3.5.9-bargein-end: 답변을 읽는 동안 "지니야" 하면 바로 멈추고 다시 듣는다
+        startBargeIn()
         speaker?.speak(text, cfg.ttsRate) {
             main.postDelayed({
-                if (isTurnActive(gen)) startListening(gen)
+                if (isTurnActive(gen)) {
+                    stopBargeIn()
+                    startListening(gen)
+                }
             }, 100L)
         }
+    }
+
+    // ───────────────────────────── v3.5.9-bargein-end: 답변 중 중단(바지인) ─────────────────────────────
+
+    /** 답변 낭독이 시작될 때 호출어("지니야") 감시를 켠다 — 전용 호출어 모델이 없으면 조용히 생략. */
+    private fun startBargeIn() {
+        if (mediaOwner != null) return
+        if (!Settings.bargeInEnabled(this)) return
+        if (!KwsModelManager.isReady(this)) {
+            if (!bargeInUnavailableLogged) {
+                bargeInUnavailableLogged = true
+                LogBus.add("호출어", "답변 중 중단(바지인) 생략 — 전용 호출어 모델이 없어요")
+            }
+            return
+        }
+        // 마이크가 겹치지 않게 이전 감시를 먼저 완전히 내린다
+        stopBargeIn()
+        // SpeechRecognizer 경로: 결과를 받은 뒤 마이크를 쥐고 있을 수 있어 바지인 감시 전에 놓아 준다
+        if (!captureConversation) {
+            try {
+                destroyRecognizer()
+            } catch (t: Throwable) {
+                // 무시
+            }
+        }
+        val listener = BargeInListener(applicationContext) { keyword, detail ->
+            handleBargeIn(turnGen, keyword, detail)
+        }
+        bargeIn = listener
+        val started = try {
+            listener.start()
+        } catch (t: Throwable) {
+            LogBus.add("호출어", "답변 중 중단 대기 시작 실패 · " + t.javaClass.simpleName)
+            false
+        }
+        if (!started) {
+            bargeIn = null
+            try {
+                listener.stop()
+            } catch (t: Throwable) {
+                // 무시
+            }
+        }
+    }
+
+    /** 바지인 감시를 멈추고 마이크를 놓는다 (다음 듣기 · 대화 종료 · 일시중지 · 서비스 정지 전에 항상 호출). */
+    private fun stopBargeIn() {
+        val l = bargeIn
+        bargeIn = null
+        if (l != null) {
+            try {
+                l.stop()
+            } catch (t: Throwable) {
+                // 무시
+            }
+        }
+    }
+
+    /** 답변 낭독 중 "지니야" 감지 (메인 스레드) — TTS 즉시 정지 → 응답음 → 바로 다시 듣기 */
+    private fun handleBargeIn(gen: Int, keyword: String, detail: String) {
+        if (!isTurnActive(gen)) return
+        if (phase != VoicePhase.SPEAKING) return
+        val cfg = Settings.get(this)
+        stopBargeIn()
+        // TTS 즉시 정지 — stopSpeaking 이 완료 콜백을 지워 다음 듣기가 중복으로 열리지 않는다
+        try {
+            speaker?.stopSpeaking()
+        } catch (t: Throwable) {
+            // 무시
+        }
+        LogBus.add("호출어", "답변 중 중단(\"" + keyword + "\") → 다시 듣기")
+        if (detail.isNotEmpty()) LogBus.add("호출어", "중단 근거 · " + detail)
+        // 선택한 호출 응답음(또는 짧은 준비음)을 울린 뒤 바로 다음 문장을 듣는다
+        val chime = WakeChime.normalizeOption(cfg.wakeChime)
+        val chimeVolume = WakeChime.normalizeVolume(cfg.wakeChimeVolume)
+        val played = runCatching { WakeChimePlayer.play(chime, chimeVolume) }.getOrDefault(false)
+        cueChimePlayedByBargeIn = played && chime != WakeChime.OPTION_OFF
+        setPhase(VoicePhase.RECOGNIZING, "다시 말씀해 주세요")
+        LiveTranscriptBus.updatePartial("다시 말씀해 주세요", lastRmsLevel, lastDbLevel)
+        val waitMs = if (played) WakeChime.durationMs(chime).toLong() + 60L else 120L
+        main.postDelayed({
+            if (isTurnActive(gen)) startListening(gen)
+        }, waitMs)
     }
 
     private fun finishConversation(reason: String, gen: Int) {
@@ -853,6 +952,8 @@ class VoiceService : Service() {
         conversation = false
         captureConversation = false
         listeningActive = false
+        cueChimePlayedByBargeIn = false
+        stopBargeIn()
         cancelRecognitionTimeout()
         cancelWakeRetry()
         destroyRecognizer()
@@ -958,6 +1059,8 @@ class VoiceService : Service() {
         quietFallback = false
         pcmFailures = 0
         silenceRetries = 0
+        cueChimePlayedByBargeIn = false
+        stopBargeIn()
         cancelRecognitionTimeout()
         cancelWakeRetry()
         main.removeCallbacks(wakeStableCheck)
