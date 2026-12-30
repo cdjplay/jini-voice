@@ -42,7 +42,7 @@
             android:id="@+id/etBaseUrl"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:hint="http://192.168.x.x:8095 또는 HTTPS 주소"
+            android:hint="https://myhome8095.duckdns.org 또는 http://192.168.75.130:8095"
             android:inputType="textUri"
             android:textSize="16sp" />
 
@@ -50,7 +50,7 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="10dp"
-            android:text="8095 토큰 (비밀번호처럼 가려져 저장됩니다)"
+            android:text="8095 토큰 (가려서 저장)"
             android:textColor="@color/text_muted"
             android:textSize="13sp" />
 
@@ -70,7 +70,7 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="6dp"
-            android:text="호출·절전 (1.14 호출부)"
+            android:text="호출·절전"
             android:textColor="@color/section_title"
             android:textSize="16sp"
             android:textStyle="bold" />
@@ -93,19 +93,19 @@
                 android:id="@+id/rbWakeSensSoft"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:text="작은 목소리 (기본 · 2.4 / 0.080)" />
+                android:text="작은 목소리 (기본)" />
 
             <RadioButton
                 android:id="@+id/rbWakeSensStandard"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:text="기존 (2.0 / 0.125 · 민감도 슬라이더 사용)" />
+                android:text="기존 (민감도 슬라이더 사용)" />
         </RadioGroup>
 
         <TextView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:text="작은 목소리는 1.14 호출 시험과 같은 값(가산점 2.4 · 문턱값 0.080)으로 작은 목소리도 잘 잡아요. 기존은 지금 쓰시던 3.5.4 값(가산점 2.0 · 민감도 슬라이더) 그대로예요."
+            android:text="작은 목소리도 잘 잡아요. 기존은 예전 그대로예요."
             android:textColor="@color/text_muted"
             android:textSize="12sp" />
 
@@ -145,7 +145,7 @@
         <TextView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:text="절전이 켜지면(배터리 사용 중 또는 항상) 호출어 엔진을 1스레드로 돌리고, 1.6초 넘게 조용하면 추론을 멈춰요. 잠든 동안에는 0.2초씩 묶어 읽으며 0.5초 프리롤을 채워 두고, 소리가 들리면 그 0.5초를 그대로 이어 붙여 바로 깨어요. 충전 중(자동)은 기존처럼 2스레드로 동작해요."
+            android:text="배터리 사용 중엔 조용할 때 쉬어서 전력을 아껴요. 충전 중엔 그대로 동작해요."
             android:textColor="@color/text_muted"
             android:textSize="12sp" />
 
@@ -154,12 +154,12 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="14dp"
-            android:text="자동 주소 전환 (집 Wi-Fi ↔ 외부 DuckDNS · 기본 꺼짐)" />
+            android:text="자동 주소 전환 (기본 켜짐)" />
 
         <TextView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:text="내부 주소 (집 Wi-Fi 안 · 예: http://192.168.0.10:8095)"
+            android:text="내부 주소 (집 Wi-Fi)"
             android:textColor="@color/text_muted"
             android:textSize="13sp" />
 
@@ -167,7 +167,7 @@
             android:id="@+id/etInternalUrl"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:hint="http://192.168.x.x:8095"
+            android:hint="http://192.168.75.130:8095"
             android:inputType="textUri"
             android:textSize="16sp" />
 
@@ -175,7 +175,7 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="10dp"
-            android:text="외부 주소 (밖 · 예: https://myhome8095.duckdns.org)"
+            android:text="외부 주소 (밖)"
             android:textColor="@color/text_muted"
             android:textSize="13sp" />
 
@@ -192,257 +192,71 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="8dp"
-            android:text="자동 주소 전환: 꺼짐"
+            android:text="자동 주소 전환: 확인 중…"
             android:textColor="@color/text_main"
             android:textSize="14sp" />
 
         <TextView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:text="켜면 앱 시작 · 서비스 시작 · 네트워크가 바뀔 때만 내부 /health 를 1초 제한으로 한 번 확인해요(계속 확인하지 않음). 집 Wi-Fi면 내부 주소, 아니면 외부 주소를 써요. 꺼져 있으면(기본) 위 '8095 주소'를 그대로 써서 보조폰은 아무것도 바꾸지 않아도 돼요."
+            android:text="폰 구분 없이 집 Wi-Fi면 내부 주소, 밖이면 외부 주소를 자동으로 써요."
             android:textColor="@color/text_muted"
             android:textSize="12sp" />
 
         </LinearLayout>
-        <!-- R11-HOTFIX6: 8095 GPT 스위치 설정 (스위치 3개 · 상한 3개 · 불러오기/프리셋/저장) -->
+        <!-- v3.5.7-simple-gpt: GPT 사용 ON/OFF 한 개 스위치 (복잡한 스위치·상한·확인 창 제거) -->
 <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="14dp"  android:orientation="vertical" android:gravity="center_vertical" android:padding="16dp" android:background="@drawable/surface_jini">
 <TextView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="22dp"
-            android:text="GPT 스위치 설정 (8095 서버)"
+            android:layout_marginTop="6dp"
+            android:text="GPT"
             android:textColor="@color/section_title"
             android:textSize="16sp"
             android:textStyle="bold" />
 
+        <androidx.appcompat.widget.SwitchCompat
+            android:id="@+id/swGptUse"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="10dp"
+            android:enabled="false"
+            android:text="GPT 사용"
+            android:textSize="16sp" />
+
         <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="꺼짐: 무료 AI만 사용 · 켜짐: 부족하거나 실패할 때 GPT 함께 사용"
+            android:textColor="@color/text_muted"
+            android:textSize="12sp" />
+
+        <TextView
+            android:id="@+id/tvGptState"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="8dp"
-            android:text="위의 8095 주소·토큰으로 연결해 서버의 GPT 설정을 켜고 끕니다. 화면에서 바꾼 값은 '저장하기'를 눌러야 서버에 적용돼요."
-            android:textColor="@color/text_muted"
-            android:textSize="12sp" />
-
-        <!-- v3.5.2: 서버 실제 적용값 · 상속 여부 · 환경변수 우선 · OpenAI 상태 -->
-        <TextView
-            android:id="@+id/tvGptEffective"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="10dp"
-            android:text="서버 최종값: 불러오기 전"
+            android:text="GPT: 확인 중…"
             android:textColor="@color/text_main"
-            android:textSize="13sp"
+            android:textSize="15sp"
             android:textStyle="bold" />
-
-        <TextView
-            android:id="@+id/tvGptInherit"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="4dp"
-            android:text="상속·최종 적용: 서버에서 불러오면 확인돼요"
-            android:textColor="@color/text_main"
-            android:textSize="13sp" />
-
-        <TextView
-            android:id="@+id/tvGptEnv"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="2dp"
-            android:text="환경변수 우선 적용: 서버에서 불러오면 확인돼요"
-            android:textColor="@color/text_muted"
-            android:textSize="12sp" />
-
-        <TextView
-            android:id="@+id/tvGptOpenAi"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="2dp"
-            android:text="OpenAI API 상태: 서버에서 불러오면 확인돼요"
-            android:textColor="@color/text_muted"
-            android:textSize="12sp" />
-
-        <androidx.appcompat.widget.SwitchCompat
-            android:id="@+id/swGptCollab"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="12dp"
-            android:text="GPT 자동 협업 (gpt_collab_enabled)" />
-
-        <TextView
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:text="켜면 별도 승인 없이 설정 상한 안에서 유료 GPT가 자동으로 검토·보완에 함께 쓰여요 (켤 때 확인 창 1회)"
-            android:textColor="@color/text_muted"
-            android:textSize="12sp" />
-
-        <androidx.appcompat.widget.SwitchCompat
-            android:id="@+id/swGptFallback"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="10dp"
-            android:text="GPT 대체 기능 (fallback_to_gpt)" />
-
-        <TextView
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:text="8096 장애·무료 200건 소진 시 GPT로 직접 답변 전환"
-            android:textColor="@color/text_muted"
-            android:textSize="12sp" />
-
-        <androidx.appcompat.widget.SwitchCompat
-            android:id="@+id/swGptSuggest"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="10dp"
-            android:text="GPT 보완 제안 (gpt_supplement_suggest)" />
-
-        <TextView
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:text="답이 부족할 때 'GPT로 보완할까요?' 표시만 (자동 과금 X)"
-            android:textColor="@color/text_muted"
-            android:textSize="12sp" />
-
-        <!-- v3.5.2: GPT 일일/시간당 제한 해제 (gpt_limits_bypass) -->
-        <androidx.appcompat.widget.SwitchCompat
-            android:id="@+id/swGptBypass"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="10dp"
-            android:text="GPT 일일/시간당 제한 해제 (gpt_limits_bypass)" />
-
-        <TextView
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:text="켜면 시간당·일일 호출 상한을 잠시 건너뛰어요. 아래 상한 숫자는 그대로 보존되고, 끄면 즉시 원래 상한으로 돌아가요. (입력 제한·승인 조건은 그대로 · 켤 때 확인 창 1회)"
-            android:textColor="@color/text_muted"
-            android:textSize="12sp" />
-
-        <TextView
-            android:id="@+id/tvGptBypassState"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="4dp"
-            android:text="제한 해제: 서버에서 불러오면 확인돼요"
-            android:textColor="@color/text_main"
-            android:textSize="13sp" />
-
-        <TextView
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="14dp"
-            android:text="하루 상한 (gpt_daily_limit)"
-            android:textColor="@color/text_main"
-            android:textSize="14sp" />
-
-        <EditText
-            android:id="@+id/etGptDailyLimit"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:hint="0~100"
-            android:inputType="number"
-            android:maxLength="3"
-            android:textSize="16sp" />
-
-        <TextView
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:text="하루에 GPT를 부를 수 있는 최대 횟수 (0~100)"
-            android:textColor="@color/text_muted"
-            android:textSize="12sp" />
-
-        <TextView
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="10dp"
-            android:text="시간당 상한 (gpt_hourly_limit)"
-            android:textColor="@color/text_main"
-            android:textSize="14sp" />
-
-        <EditText
-            android:id="@+id/etGptHourlyLimit"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:hint="0~20"
-            android:inputType="number"
-            android:maxLength="2"
-            android:textSize="16sp" />
-
-        <TextView
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:text="1시간에 GPT를 부를 수 있는 최대 횟수 (0~20)"
-            android:textColor="@color/text_muted"
-            android:textSize="12sp" />
-
-        <TextView
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="10dp"
-            android:text="입력 제한 (gpt_input_max)"
-            android:textColor="@color/text_main"
-            android:textSize="14sp" />
-
-        <EditText
-            android:id="@+id/etGptInputMax"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:hint="200~4000"
-            android:inputType="number"
-            android:maxLength="4"
-            android:textSize="16sp" />
-
-        <TextView
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:text="GPT에 넘길 검색 본문 최대 글자 수 (200~4000)"
-            android:textColor="@color/text_muted"
-            android:textSize="12sp" />
-
-        <Button
-            android:id="@+id/btnGptLoad"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="12dp"
-            android:text="서버에서 불러오기" />
-
-        <Button
-            android:id="@+id/btnGptPresetSafe"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="6dp"
-            android:text="추천 안전 세팅" />
-
-        <Button
-            android:id="@+id/btnGptPresetOff"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="6dp"
-            android:text="전부 끄기 (무료 전용)" />
-
-        <Button
-            android:id="@+id/btnGptSave"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="6dp"
-            android:text="저장하기" />
 
         <TextView
             android:id="@+id/tvGptStatus"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="8dp"
-            android:text="8095 서버에서 설정을 불러오거나, 값을 바꾼 뒤 저장하기를 눌러 주세요."
-            android:textColor="@color/text_main"
-            android:textSize="14sp" />
-
-        <TextView
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="4dp"
-            android:text="추천 안전 세팅: 협업 ON · 자동전환/보완 OFF · 하루 5회 · 시간당 2회 · 1500자. 전부 끄기(무료 전용)는 스위치 3개를 모두 OFF로 채워요(저장 전에는 서버에 반영되지 않음)."
+            android:layout_marginTop="2dp"
+            android:text="서버 설정을 확인하는 중…"
             android:textColor="@color/text_muted"
             android:textSize="12sp" />
+
+        <Button
+            android:id="@+id/btnGptReload"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:text="다시 불러오기"
+            android:visibility="gone" />
 </LinearLayout>
 <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="14dp"  android:orientation="vertical" android:gravity="center_vertical" android:padding="16dp" android:background="@drawable/surface_jini">
 <TextView
@@ -458,7 +272,7 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="8dp"
-            android:text="호출어 목록 — 쉼표(,)로 구분해 여러 개를 넣을 수 있어요. 실시간 한국어 전사에서 공백을 지우고 정확히 같으면 즉시 깨우고, 발음이 비슷해도(예: 둥이 대답·동의대답) 민감도 기준 안이면 깨워요"
+            android:text="호출어 목록 · 쉼표로 여러 개를 넣을 수 있어요."
             android:textColor="@color/text_muted"
             android:textSize="13sp" />
 
@@ -490,7 +304,7 @@
         <TextView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:text="낮추면 똑같이 발음해야 알아듣고, 높이면 비슷한 발음도 호출어로 인정해요"
+            android:text="낮추면 엄격하게, 높이면 비슷한 발음도 인정해요."
             android:textColor="@color/text_muted"
             android:textSize="12sp" />
 
@@ -513,7 +327,7 @@
         <TextView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:text="호출어를 한 번 잡은 뒤 이 시간 동안은 중복으로 다시 잡지 않아요"
+            android:text="한 번 잡은 뒤 이 시간 동안은 다시 잡지 않아요."
             android:textColor="@color/text_muted"
             android:textSize="12sp" />
 
@@ -522,7 +336,7 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="18dp"
-            android:text="호출 방식 (엔진 선택)"
+            android:text="호출 방식"
             android:textColor="@color/text_main"
             android:textSize="15sp"
             android:textStyle="bold" />
@@ -538,19 +352,19 @@
                 android:id="@+id/rbWakeKws"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:text="전용 호출어 모드 (KeywordSpotter · 약 8.9MB · 권장)" />
+                android:text="전용 호출어 모드 (약 8.9MB · 권장)" />
 
             <RadioButton
                 android:id="@+id/rbWakeAsr"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:text="기존 자유 받아쓰기 모드 (OnlineRecognizer · 약 132MB)" />
+                android:text="자유 받아쓰기 모드 (약 132MB)" />
         </RadioGroup>
 
         <TextView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:text="전용 호출어 모드: kairess/ko-kws-zipformer-tiny (한국어 5,559시간 학습 · int8 약 8.9MB · Apache 2.0)로 위 호출어 목록만 정확히 잡아요. 호출어는 BPE 토큰으로 자동 변환해 keywords.txt로 등록하고, 위 민감도 슬라이더가 문턱값(threshold · 기본 0.75 → 0.25)에 연동돼요. / 자유 받아쓰기 모드: v3.0의 132MB 스트리밍 모델로 문장 전체를 받아써서 호출어(발음 유사 포함)를 찾아요. 두 모델은 따로 저장돼 모드를 바꿔도 서로 지우지 않아요."
+            android:text="전용 호출어는 가볍고 정확해요. 자유 받아쓰기는 문장 전체를 받아써요."
             android:textColor="@color/text_muted"
             android:textSize="12sp" />
 
@@ -571,7 +385,7 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="8dp"
-            android:text="전용 호출어 모델이 아직 없어요 — '전용 호출어 모델 다운로드'를 눌러 주세요 (약 8.9MB, 1회)"
+            android:text="전용 호출어 모델이 아직 없어요 — 아래 다운로드를 눌러 주세요"
             android:textColor="@color/text_main"
             android:textSize="14sp" />
 
@@ -595,13 +409,13 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="6dp"
-            android:text="전용 호출어 모델 파일 직접 선택 (zip 또는 4개 파일)" />
+            android:text="전용 호출어 모델 파일 직접 선택" />
 
         <TextView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="4dp"
-            android:text="공식 주소: huggingface.co/kairess/ko-kws-zipformer-tiny — 파일 4개(encoder.int8.onnx / decoder.int8.onnx / joiner.int8.onnx / tokens.txt)를 받고, 앱에 내장된 bpe.model로 호출어 keywords.txt를 자동 생성해요. 받은 파일은 크기와 SHA-256 해시로 검증하고, 실패 후 다시 누르면 받은 곳부터 이어서 받아요. 자유 받아쓰기 모델(filesDir/sherpa-korean)과 폴더가 달라 서로 지우지 않아요."
+            android:text="받은 파일은 크기·해시로 확인하고, 실패하면 이어서 받아요."
             android:textColor="@color/text_muted"
             android:textSize="12sp" />
 
@@ -622,7 +436,7 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="8dp"
-            android:text="모델이 아직 없어요 — '한국어 모델 다운로드'를 눌러 주세요 (약 126MB, 1회)"
+            android:text="모델이 아직 없어요 — 아래 다운로드를 눌러 주세요"
             android:textColor="@color/text_main"
             android:textSize="14sp" />
 
@@ -646,13 +460,13 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="6dp"
-            android:text="모델 파일 직접 선택 (4개 파일 또는 tar.bz2)" />
+            android:text="모델 파일 직접 선택" />
 
         <TextView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="4dp"
-            android:text="공식 주소: huggingface.co/k2-fsa/sherpa-onnx-streaming-zipformer-korean-2024-06-16 — 파일 4개(encoder / decoder / joiner .int8.onnx, tokens.txt)를 순차 다운로드해요. 실패 후 다시 누르면 이미 받은 파일은 건너뛰고 받다 만 파일은 이어서 받아요. 다운로드가 안 되면 PC에서 받아 폰에 복사한 뒤 '모델 파일 직접 선택'으로 골라 주세요 (공식 GitHub 배포본 sherpa-onnx-streaming-zipformer-korean-2024-06-16.tar.bz2 도 가능)."
+            android:text="실패하면 이어서 받고, PC에서 받은 파일도 직접 고를 수 있어요."
             android:textColor="@color/text_muted"
             android:textSize="12sp" />
 
@@ -705,13 +519,13 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="6dp"
-            android:text="남성/여성 보이스 선택 (Android TTS 설정 열기)" />
+            android:text="보이스 선택 (Android TTS 설정)" />
 
         <TextView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="4dp"
-            android:text="삼성 폰: 설정 → 일반 → 언어 및 입력 → 텍스트 음성 변환 → 삼성 TTS → 음성 선택(남/여)에서 바꿀 수 있어요."
+            android:text="삼성 폰: 설정 → 텍스트 음성 변환에서 음성을 바꿔요."
             android:textColor="@color/text_muted"
             android:textSize="12sp" />
 
@@ -720,7 +534,7 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="12dp"
-            android:text="종료어 후 종료음 재생 (내장 lamp_end — 뾰로롱 50%)" />
+            android:text="종료어 후 종료음 재생" />
 
         <Button
             android:id="@+id/btnPreviewEnd"
@@ -733,7 +547,7 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="16dp"
-            android:text="호출 응답음 (호출어에 반응했을 때 나는 시작음)"
+            android:text="호출 응답음 (호출 시 시작음)"
             android:textColor="@color/text_main"
             android:textSize="14sp"
             android:textStyle="bold" />
@@ -794,7 +608,7 @@
         <TextView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:text="기본은 '딩동 (부드러운 2음)' · 볼륨 80 이에요. 미리 듣기를 눌러 바로 들어 보고, 볼륨은 20~100 범위에서 조절할 수 있어요. '끄기'를 고르면 시작음 없이 바로 듣기만 해요."
+            android:text="기본은 '딩동' · 볼륨 80이에요. 미리 듣기로 바로 확인해요."
             android:textColor="@color/text_muted"
             android:textSize="12sp" />
 
@@ -824,13 +638,13 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="6dp"
-            android:text="배터리 제한 해제 (제한 없음으로 설정)" />
+            android:text="배터리 제한 해제" />
 
         <TextView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="4dp"
-            android:text="삼성 폰: 설정 → 배터리 → 백그라운드 사용 제한 → 절전 예외 앱에 'AI음성비서' 추가"
+            android:text="삼성 폰: 설정 → 배터리에서 '제한 없음'을 골라요."
             android:textColor="@color/text_muted"
             android:textSize="12sp" />
 
@@ -839,7 +653,7 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="10dp"
-            android:text="화면이 꺼져도 계속 듣기 (WakeLock · 충전 중 보조폰에 권장)" />
+            android:text="화면이 꺼져도 계속 듣기" />
 
         <CheckBox
             android:id="@+id/cbAutoStart"
@@ -889,7 +703,7 @@
         <TextView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:text="기본은 일반 마이크(MIC)예요. 호출어에 반응이 없거나 로그에 '소리 입력 0'이 보이면 '음성 인식용(VOICE_RECOGNITION)'으로 바꿔 보세요."
+            android:text="호출이 잘 안 되면 음성 인식용으로 바꿔 보세요."
             android:textColor="@color/text_muted"
             android:textSize="12sp" />
 
@@ -898,7 +712,7 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="10dp"
-            android:text="Sherpa 들은 문장 로그 표시 ([Sherpa] 전사 · 마이크 볼륨 진단 · 기본 켜짐)" />
+            android:text="들은 문장 로그 표시 (기본 켜짐)" />
 
         <!-- v3.5.2: 상세 진단 로그 토글 -->
         <CheckBox
@@ -906,12 +720,12 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="10dp"
-            android:text="상세 진단 로그 표시 (STT 원문·검색·AI별 응답시간·GPT 상태·G1 사용량·버전 · 기본 켜짐)" />
+            android:text="상세 진단 로그 표시 (기본 켜짐)" />
 
         <TextView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:text="켜면 답변 때 8095 서버가 보내주는 상세 진단(검색 종류·언어·검색어·재검색, 참여/제외 AI, AI별 성공·실패·응답시간, 종합 모델, 사실 검증·부분 제외, GPT 사용 여부·사유·남은 한도, G1 실제 차감량·오늘 누적/잔여, 응답시간, 앱·8095·8096·HOTFIX 버전)을 로그에 함께 남겨요. 끄면 기존 문맥·질문·검색어 3줄만 남아요. 구버전 서버에서는 '미지원'으로 표시돼요."
+            android:text="검색·AI·GPT·한도·버전을 로그에 함께 남겨요. 끄면 3줄만 남아요."
             android:textColor="@color/text_muted"
             android:textSize="12sp" />
 
@@ -921,14 +735,14 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="12dp"
-            android:text="실시간 자막 · 음량(RMS/dB) 오버레이 표시 (다른 앱 위에 표시 · 기본 켜짐)" />
+            android:text="실시간 자막·음량 오버레이 (기본 켜짐)" />
 
         <TextView
             android:id="@+id/tvOverlayPermStatus"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="6dp"
-            android:text="실시간 자막 오버레이: 확인 중…"
+            android:text="자막 오버레이: 확인 중…"
             android:textColor="@color/text_main"
             android:textSize="14sp" />
 
@@ -937,13 +751,13 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="6dp"
-            android:text="오버레이 권한 허용 (설정 열기)" />
+            android:text="오버레이 권한 허용" />
 
         <TextView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="4dp"
-            android:text="켜면 호출어 대기·대화 중에 화면 위쪽에 듣는 글자 · 호출 감지 배지 · RMS/dB 레벨을 띄워요('호출 감지', '듣는 중…', 실시간 전사 글자). '다른 앱 위에 표시' 권한이 없으면 앱이 멈추지 않고 오버레이만 조용히 생략돼요. 체크할 때 권한이 없으면 설정 화면으로 안내해요."
+            android:text="화면 위에 듣는 글자와 음량을 띄워요. 권한이 없으면 표시만 생략돼요."
             android:textColor="@color/text_muted"
             android:textSize="12sp" />
 
@@ -952,7 +766,7 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="10dp"
-            android:text="배경(TV) 대비 데시벨 게이트 (기본 ON · 기본 +6.5dB)" />
+            android:text="TV 대비 데시벨 게이트 (기본 켜짐)" />
 
         <!-- v1.8: TV 대비 데시벨 기준 슬라이더 (2.0~15.0dB, 0.5dB 단위) -->
         <TextView
@@ -974,29 +788,21 @@
         <TextView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:text="왼쪽(+2.0dB)은 TV 소리보다 조금만 커도 잡고, 오른쪽(+15.0dB)은 TV보다 훨씬 커야 인정해요. 2.0~15.0dB · 0.5dB 단위 · 기본 +6.5dB(TV보다 약 2.1배 커야 통과)"
+            android:text="낮추면 작은 소리도 잡고, 높이면 TV보다 커야 인정해요. 기본 +6.5dB."
             android:textColor="@color/text_muted"
             android:textSize="12sp" />
 
         <TextView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:text="켜면 최근 5초 배경 소리(TV)보다 내 목소리가 위 기준(기본 +6.5dB · 약 2.1배) 이상 큰 때만 호출어로 인정해요. 조용한 방(배경 RMS 300 미만)에서는 자동으로 통과하니 그냥 두셔도 돼요."
+            android:text="켜면 TV 소리보다 내 목소리가 클 때만 호출어로 인정해요."
             android:textColor="@color/text_muted"
             android:textSize="12sp" />
 
         <TextView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:text="마이크 점검 로그는 녹음 시작 2초 뒤 1회, 그다음 15초마다 입력 상태가 바뀔 때만 남아요(정상 / 소리 입력 0)."
-            android:textColor="@color/text_muted"
-            android:textSize="12sp" />
-
-        <TextView
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="18dp"
-            android:text="TV 꺼짐 알림 안내: 세탁·건조 완료 때 TV가 꺼져 있으면 보조폰으로 알려 주는 기존 MacroDroid 'TV꺼짐알림' 웹훅 매크로는 이 앱과 별개로 계속 동작해요. 그대로 두셔도 됩니다(선택 유지)."
+            android:text="마이크 점검 로그는 상태가 바뀔 때만 남아요."
             android:textColor="@color/text_muted"
             android:textSize="12sp" />
 
@@ -1004,7 +810,15 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="18dp"
-            android:text="입력한 값은 이 폰 앱 내부에만 저장됩니다. 화면을 닫으면 자동 저장되고, 호출어·민감도 변경은 다음 대기부터 바로 적용돼요."
+            android:text="세탁·건조 완료 TV 꺼짐 알림은 기존 MacroDroid 매크로로 계속 동작해요."
+            android:textColor="@color/text_muted"
+            android:textSize="12sp" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="18dp"
+            android:text="값은 이 폰에만 저장돼요. 화면을 닫으면 자동 저장됩니다."
             android:textColor="@color/text_muted"
             android:textSize="12sp" />
 

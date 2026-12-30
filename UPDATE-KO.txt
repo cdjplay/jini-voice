@@ -1,3 +1,23 @@
+Jini 3.5.7 simple-gpt (versionCode 50) — 3.5.6-chime 전체 포함 + GPT 사용 ON/OFF 한 개 스위치 + 자동 주소 기본값 고정(192.168.75.130:8095 · myhome8095.duckdns.org) 및 기본 켜짐 + 설정 설명문 짧게 정리
+기존 3.5.6(2ba3344) 위 추가 변경. 호출 응답음 선택·볼륨·미리 듣기, 1.14 호출부·배터리 절약·호출 감도 2단, 상세 진단·멀티모달·8095 연동은 100% 그대로입니다.
+1) GPT 사용 스위치 하나 (activity_settings.xml · SettingsActivity.kt · GptConfigPolicy.kt)
+   - 설정 → GPT 카드: 'GPT 사용' 스위치 1개 + 설명 "꺼짐: 무료 AI만 사용 · 켜짐: 부족하거나 실패할 때 GPT 함께 사용" + 상태 "GPT: 켜짐 / GPT: 꺼짐".
+   - 켜면 바로 PATCH: gpt_collab_enabled=true · fallback_to_gpt=true · gpt_supplement_suggest=false · gpt_limits_bypass=false.
+   - 끄면 바로 PATCH: gpt_collab_enabled=false · fallback_to_gpt=false · gpt_supplement_suggest=false · gpt_limits_bypass=false.
+   - 기존 스위치 4개(협업·대체·보완·제한 해제), 상한 입력칸 3개, 추천 세팅/전부 끄기/저장 버튼, 유료 확인 창들을 화면에서 제거.
+   - 화면을 열면 GET /voice/ai/config 로 서버 상태를 읽어 gpt_collab_enabled_effective(또는 gpt_collab_enabled) 나 fallback_to_gpt 가 true 면 ON 으로 표시.
+   - 저장 뒤 다시 GET 해서 실제 적용값과 비교(환경변수 우선 등으로 다르면 짧은 경고). gpt_limits_bypass 는 절대 true 를 보내지 않음. HOTFIX7.3·7.4 와 4키 PATCH 로 동일 동작.
+2) 자동 주소 전환 기본값 고정 + 기본 켜짐 (Settings.kt · AutoUrlPolicy.kt · AutoUrl.kt · activity_settings.xml)
+   - 내부 주소 기본값 http://192.168.75.130:8095 · 외부 주소 기본값 https://myhome8095.duckdns.org — 저장값이 없거나 비면 이 값으로 자동으로 채워지고 화면에도 미리 채워짐.
+   - 자동 주소 전환 스위치 기본값을 꺼짐 → 켜짐으로 변경. 폰 구분 없이 집 Wi-Fi면 내부 주소, 밖이거나 내부 연결이 안 되면 외부 주소를 자동으로 사용. 사용자가 끄면 꺼짐 설정은 그대로 유지.
+   - 확인은 앱 시작·서비스 시작·네트워크 변경 때만 1초 제한으로 1회(계속 확인 안 함).
+3) 설정 화면 설명문 정리 — 긴 여러 문장·버전 표시·내부 클래스 이름을 설정마다 짧은 한 줄로. 기능·버튼·ID·진단 로그는 그대로.
+4) 버전 3.5.7-simple-gpt / versionCode 50 — app/build.gradle.kts · VoiceDiagnostic.kt(APP_VERSION).
+수정 파일: 수정 GptConfigPolicy.kt · AutoUrlPolicy.kt · AutoUrl.kt · Settings.kt · SettingsActivity.kt · activity_settings.xml · VoiceDiagnostic.kt · app/build.gradle.kts · README.md · UPDATE-KO.txt (신규 앱 파일 없음).
+검증: checks/SimpleGptTest.kt 신규(GPT 사용 ON/OFF 판정 · ON/OFF PATCH 4키/bypass 금지 · 서버 왕복 비교 · 자동 주소 기본값/기본 켜짐) · checks/ChimeTest.kt · checks/Wake114Test.kt · checks/VoiceDiagnosticTest.kt · checks/QuietWakePolicyTest.kt 재실행 ALL PASS · GitHub Actions assembleDebug · apksigner verify(고정 서명 3cb82c26…8ae0e8) · zipalign.
+미검증(실기기): 보조폰·S23+ 실설치·덮어쓰기, 실제 화면 배치, 실서버 8095 ON/OFF 토글 왕복, 집 Wi-Fi 내부 /health 실응답.
+
+---
 Jini 3.5.6 chime (versionCode 49) — 3.5.5-wake114-eco 전체 포함 + 호출 응답음 선택(딩동 · 띵띵 · 기존 단음 · 끄기) + 볼륨(20~100 · 기본 80) + 미리 듣기
 기존 3.5.5(df92706) 위 추가 변경. 1.14 호출부 캡처 · 배터리 절약(StandbyGate) · 호출 감도 2단 · 자동 주소 전환 · GPT 안전 가드 · 상속 확인창 · 상세 진단 로그 · 멀티모달 · 8095 연동 · 조용한 방 호출은 100% 그대로입니다.
 1) 호출 응답음 선택 (신규 WakeChime.kt · WakeChimePlayer.kt · Settings.kt · SettingsActivity.kt · activity_settings.xml · VoiceService.kt)

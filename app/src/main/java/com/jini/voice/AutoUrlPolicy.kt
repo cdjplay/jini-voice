@@ -3,12 +3,27 @@ package com.jini.voice
 /**
  * v3.5.5-wake114-eco: 자동 주소 전환(내부 LAN ↔ 외부 DuckDNS) 순수 정책 (Android 의존 없음 · JVM 단위시험 가능).
  *
- *  - 자동 주소 전환 스위치가 꺼져 있으면(기본) 이 정책은 쓰이지 않고 기존 단일 '8095 주소' 그대로다.
+ *  - 자동 주소 전환 스위치가 꺼져 있으면 이 정책은 쓰이지 않고 기존 단일 '8095 주소' 그대로다.
+ *    (v3.5.7부터 기본값은 켜짐 — 사용자가 설정에서 끈 경우에만 꺼진다.)
  *  - 켜져 있으면 내부 /health 확인 결과에 따라
  *      성공 → 내부 주소, 실패(또는 내부 주소 없음/잘못됨) → 외부 주소, 외부도 없으면 기존 8095 주소.
  *  - 확인은 앱 시작 · 서비스 시작 · 네트워크 변경 때만 1초 제한으로 1회 (계속 폴링하지 않는다).
  */
 object AutoUrlPolicy {
+    // ── v3.5.7-simple-gpt: 자동 주소 전환 기본값 고정 ──
+    /** 내부 주소 기본값 — 집 Wi-Fi 안 8095 서버 LAN 주소 (비어 있거나 없으면 이 값으로 채운다) */
+    const val DEFAULT_INTERNAL_URL = "http://192.168.75.130:8095"
+    /** 외부 주소 기본값 — 밖에서 쓰는 DuckDNS HTTPS 주소 (비어 있거나 없으면 이 값으로 채운다) */
+    const val DEFAULT_EXTERNAL_URL = "https://myhome8095.duckdns.org"
+    /** 자동 주소 전환 스위치 기본값 — v3.5.7: 켜짐 (폰 구분 없이 집 Wi-Fi → 내부 주소, 밖 → 외부 주소 자동 선택) */
+    const val DEFAULT_AUTO_URL_ENABLED = true
+
+    /** 내부 주소 — 비어 있거나 저장된 값이 없으면 기본 내부 주소로 채운다 */
+    fun internalUrlOrDefault(raw: String?): String = raw?.trim().orEmpty().ifEmpty { DEFAULT_INTERNAL_URL }
+
+    /** 외부 주소 — 비어 있거나 저장된 값이 없으면 기본 외부 주소로 채운다 */
+    fun externalUrlOrDefault(raw: String?): String = raw?.trim().orEmpty().ifEmpty { DEFAULT_EXTERNAL_URL }
+
     /** 내부 /health 확인 제한 시간 (ms) */
     const val PROBE_TIMEOUT_MS = 1000
 

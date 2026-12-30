@@ -37,6 +37,9 @@ object Settings {
     private const val PREF_NAME = "jini_voice_settings"
 
     const val DEFAULT_BASE_URL = "https://myhome8095.duckdns.org"
+    // v3.5.7-simple-gpt: 자동 주소 전환 내부·외부 주소 기본값 (비어 있거나 없으면 이 값으로 고정)
+    const val DEFAULT_LAN_URL = AutoUrlPolicy.DEFAULT_INTERNAL_URL
+    const val DEFAULT_WAN_URL = AutoUrlPolicy.DEFAULT_EXTERNAL_URL
     const val DEFAULT_WAKE_WORDS = "뚱이 대답, 지니야 나와, 둥이 대답, 지니 나와"
     const val DEFAULT_END_REGEX = "^(끝|그만|종료|대화 끝|대화 종료|)$"
     // v1.5: 기본 민감도 0.75. (v1.6 단어별 확률 평균 점수 기준 → 기준 점수 60)
@@ -72,8 +75,8 @@ object Settings {
     const val WAKE_SENS_STANDARD = "standard"
     const val DEFAULT_WAKE_SENSITIVITY = WAKE_SENS_SOFT
 
-    /** 자동 주소 전환(내부 LAN ↔ 외부 DuckDNS) — 기본 꺼짐(보조폰은 3.5.4 와 100% 동일하게 동작) */
-    const val DEFAULT_AUTO_URL_ENABLED = false
+    /** 자동 주소 전환(내부 LAN ↔ 외부 DuckDNS) — v3.5.7부터 기본 켜짐 (저장값이 없을 때만 기본값 사용 · 사용자가 끄면 꺼짐 유지) */
+    const val DEFAULT_AUTO_URL_ENABLED = AutoUrlPolicy.DEFAULT_AUTO_URL_ENABLED
 
     // ── v3.5.6-chime: 호출 응답음(시작음) 선택 · 볼륨 ──
     /** 호출 응답음 종류 — dingdong(기본) / tingting / beep(기존 단음) / off(끄기) */
@@ -292,15 +295,17 @@ object Settings {
         sp(context).edit().putBoolean("auto_url_enabled", value).apply()
     }
 
-    /** 내부 주소 (집 Wi-Fi 안에서 쓰는 LAN 주소, 예: http://192.168.0.10:8095) */
-    fun internalUrl(context: Context): String = sp(context).getString("internal_url", "") ?: ""
+    /** 내부 주소 (집 Wi-Fi 안 LAN 주소 · v3.5.7 기본값 http://192.168.75.130:8095 — 비어 있으면 기본값) */
+    fun internalUrl(context: Context): String =
+        AutoUrlPolicy.internalUrlOrDefault(sp(context).getString("internal_url", null))
 
     fun setInternalUrl(context: Context, value: String) {
         sp(context).edit().putString("internal_url", value.trim()).apply()
     }
 
-    /** 외부 주소 (밖에서 쓰는 DuckDNS/HTTPS 주소, 예: https://myhome8095.duckdns.org) */
-    fun externalUrl(context: Context): String = sp(context).getString("external_url", "") ?: ""
+    /** 외부 주소 (밖 DuckDNS/HTTPS 주소 · v3.5.7 기본값 https://myhome8095.duckdns.org — 비어 있으면 기본값) */
+    fun externalUrl(context: Context): String =
+        AutoUrlPolicy.externalUrlOrDefault(sp(context).getString("external_url", null))
 
     fun setExternalUrl(context: Context, value: String) {
         sp(context).edit().putString("external_url", value.trim()).apply()

@@ -22,6 +22,34 @@
 
 ---
 
+## v3.5.7-simple-gpt 변경 (2026-12-31 · `versionCode 50`) — GPT 사용 ON/OFF 한 개 스위치 + 자동 주소 기본값 고정·기본 켜짐 + 설정 설명문 정리
+
+> v3.5.6-chime(`2ba3344`) 전체가 그대로 들어 있습니다. 호출 응답음 선택·볼륨·미리 듣기, 1.14 호출부·배터리 절약·호출 감도 2단, 상세 진단·멀티모달·8095 연동은 **무변경**이며,
+> 설정 화면의 GPT 항목을 **`GPT 사용` 스위치 하나로 단순화**하고, 자동 주소 전환의 내부·외부 주소 기본값을 고정하고 기본을 켜짐으로 바꿨으며, 설정 화면의 긴 설명문을 짧게 정리했습니다.
+
+- **GPT 사용 스위치 하나 (`activity_settings.xml · SettingsActivity.kt · GptConfigPolicy.kt`)**
+  - 설정 → GPT 카드: **`GPT 사용`** 스위치 1개 + 한 줄 설명(`꺼짐: 무료 AI만 사용 · 켜짐: 부족하거나 실패할 때 GPT 함께 사용`) + 짧은 상태(`GPT: 켜짐` / `GPT: 꺼짐`).
+  - 켜면 바로 `POST /voice/ai/config` PATCH: `gpt_collab_enabled=true` · `fallback_to_gpt=true` · `gpt_supplement_suggest=false` · `gpt_limits_bypass=false`.
+  - 끄면 바로 PATCH: `gpt_collab_enabled=false` · `fallback_to_gpt=false` · `gpt_supplement_suggest=false` · `gpt_limits_bypass=false`.
+  - 기존의 협업/대체/보완/제한 해제 스위치, 하루·시간당·입력 상한 입력칸, 추천 세팅·전부 끄기·저장 버튼, 여러 단계 유료 확인 창을 **화면에서 제거**했습니다.
+  - 화면을 열면 `GET /voice/ai/config` 로 서버 상태를 읽어 `gpt_collab_enabled_effective`(없으면 `gpt_collab_enabled`) 또는 `fallback_to_gpt` 가 true 면 `GPT 사용` ON으로 표시합니다. 저장 뒤에는 다시 GET 해서 실제 적용값과 비교하고, 환경변수 우선 등으로 다르면 짧은 경고를 보여 줍니다.
+  - `gpt_limits_bypass` 는 어떤 경우에도 true 를 보내지 않으며, HOTFIX7.3·7.4 와 동일하게 4키 PATCH로 동작합니다. (아주 구버전 서버에 그 필드가 없을 때만 그 키를 빼서 unknown_field 를 피합니다.)
+  - 서버 API·응답 필드·VoiceDiagnostic 파싱은 변경 없음. `GptConfigPolicy.kt` 의 기존 안전 함수(프리셋·비교 등)도 그대로 둡니다.
+
+- **자동 주소 전환 기본값 고정 + 기본 켜짐 (`Settings.kt · AutoUrlPolicy.kt · AutoUrl.kt · activity_settings.xml`)**
+  - 내부 주소 기본값 **`http://192.168.75.130:8095`** (`AutoUrlPolicy.DEFAULT_INTERNAL_URL` / `Settings.DEFAULT_LAN_URL`), 외부 주소 기본값 **`https://myhome8095.duckdns.org`** (`AutoUrlPolicy.DEFAULT_EXTERNAL_URL` / `Settings.DEFAULT_WAN_URL`).
+  - 저장된 값이 없거나 비어 있으면 위 기본값으로 자동으로 채워지고(설정 화면에도 미리 채워짐), 사용자가 직접 바꾼 값은 그대로 유지됩니다.
+  - **자동 주소 전환 기본값이 꺼짐 → 켜짐**으로 바뀌었습니다. 폰 구분 없이 집 Wi-Fi면 내부 주소, 연결이 안 되거나 밖이면 외부 주소를 자동으로 씁니다. 사용자가 설정에서 끄면 그 꺼짐 설정은 그대로 유지됩니다.
+  - 확인은 기존처럼 앱 시작·서비스 시작·네트워크 변경 때만 1초 제한으로 1회, 실패하면 외부 주소로 바로 넘어갑니다(계속 확인 안 함).
+
+- **설정 화면 설명문 정리 (`activity_settings.xml · SettingsActivity.kt`)**
+  - 여러 문장·버전 표시·내부 클래스 이름이 들어간 긴 설명을 설정마다 짧은 한 줄로 바꿨습니다. 기능·버튼·입력칸 ID·진단 로그는 그대로입니다.
+
+- `versionCode = 50`, `versionName = "3.5.7-simple-gpt"` — 같은 고정 서명 키(`jini-release.jks`)로 덮어쓰기 설치.
+- 수치 검증: `checks/SimpleGptTest.kt`(신규) + `checks/ChimeTest.kt` + `checks/Wake114Test.kt` + `checks/VoiceDiagnosticTest.kt` + `checks/QuietWakePolicyTest.kt` ALL PASS.
+
+---
+
 ## v3.5.6-chime 변경 (2026-12-30 · `versionCode 49`) — 호출 응답음 선택(딩동/띵띵/기존 단음/끄기) + 볼륨 + 미리 듣기
 
 > v3.5.5-wake114-eco(`df92706`) 전체가 그대로 들어 있습니다. 1.14 호출부·배터리 절약·호출 감도 2단·자동 주소 전환·GPT 안전 가드·상세 진단·멀티모달·8095 연동은 **무변경**이며,

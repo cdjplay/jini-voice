@@ -35,6 +35,9 @@ object GptConfigPolicy {
     const val KEY_ENV_KEYS = "env_override_keys"
 
     const val WARN_MISMATCH = "주의: 일부 값이 요청과 다름 (환경변수 우선 등)"
+    // v3.5.7-simple-gpt: GPT 사용 한 개 스위치 상태 문구 (짧게)
+    const val SIMPLE_ON_TEXT = "GPT: 켜짐"
+    const val SIMPLE_OFF_TEXT = "GPT: 꺼짐"
     const val SAVE_BLOCKED_NOT_LOADED =
         "서버 설정을 먼저 불러와야 저장할 수 있어요 — '서버에서 불러오기'를 누른 뒤 다시 시도해 주세요."
     const val NOTHING_CHANGED = "변경된 값이 없어 저장할 내용이 없어요."
@@ -57,6 +60,41 @@ object GptConfigPolicy {
 
     /** 전부 끄기(무료 전용): 자동 협업/대체/보완/제한 해제 모두 OFF · 기존 상한 숫자 유지 */
     val OFF_PRESET = UiState(false, false, false, 5, 2, 1500, false)
+
+    // ── v3.5.7-simple-gpt: GPT 사용 ON/OFF 한 개 스위치 계약 ──
+
+    /**
+     * GET /voice/ai/config 응답에서 화면의 `GPT 사용` 스위치를 켤지 판단한다.
+     *  - 자동 협업 최종(유효)값(gpt_collab_enabled_effective → gpt_collab_enabled) 이 true 이거나
+     *  - 대체 기능(fallback_to_gpt) 이 true 이면 ON (상속 중이어도 effective 로 판단한다).
+     *  - 응답이 없거나(null) 두 값이 모두 false/없으면 OFF.
+     */
+    fun simpleUseOn(server: JSONObject?): Boolean {
+        if (server == null) return false
+        val collab = boolOf(server, KEY_EFFECTIVE) ?: boolOf(server, KEY_COLLAB) ?: false
+        val fallback = boolOf(server, KEY_FALLBACK) ?: false
+        return collab || fallback
+    }
+
+    /** 화면의 짧은 상태 문구 — "GPT: 켜짐" / "GPT: 꺼짐" */
+    fun simpleStateText(on: Boolean): String = if (on) SIMPLE_ON_TEXT else SIMPLE_OFF_TEXT
+
+    /**
+     * v3.5.7-simple-gpt: 스위치 ON/OFF 하나로 보내는 PATCH.
+     *  - ON : gpt_collab_enabled=true · fallback_to_gpt=true · gpt_supplement_suggest=false · gpt_limits_bypass=false
+     *  - OFF: gpt_collab_enabled=false · fallback_to_gpt=false · gpt_supplement_suggest=false · gpt_limits_bypass=false
+     *  - 서버 안전: gpt_limits_bypass 는 어떤 경우에도 true 를 보내지 않는다(항상 false).
+     *  - 구버전 서버(GET 응답에 gpt_limits_bypass 필드가 없음 · bypassSupported=false)에는
+     *    그 키만 빼서 unknown_field 거부를 피한다(HOTFIX7.3·7.4 는 필드가 있어 4개 키를 그대로 보낸다).
+     */
+    fun simplePatch(useGpt: Boolean, bypassSupported: Boolean): JSONObject {
+        val patch = JSONObject()
+        patch.put(KEY_COLLAB, useGpt)
+        patch.put(KEY_FALLBACK, useGpt)
+        patch.put(KEY_SUGGEST, false)
+        if (bypassSupported) patch.put(KEY_BYPASS, false)
+        return patch
+    }
 
     data class SaveCheck(
         val ok: Boolean,
