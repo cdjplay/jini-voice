@@ -1,3 +1,18 @@
+Jini 3.5.4 safety-guard (versionCode 47) — 3.5.3-safe-fix 전체 포함 + GPT 상속 확인창 · 재조회 실패 보호 최소 수정 (P1 1건)
+기존 3.5.3(00ecf41) 위 추가 변경. 조용한 방 호출 개선(QuietWakePolicy.kt · SherpaKwsWakeEngine.kt · DocumentName.java)과 v3.5.3 안전장치(P0-1 · P0-2 · P1-4)는 100% 그대로입니다.
+1) [P1] 상속 상태에서 fallback_to_gpt=false → true 만 바꿔도 유료 최종 확인창 표시 (GptConfigPolicy.kt · SettingsActivity.kt)
+   - GptConfigPolicy.effectiveAfterPatch(server, patch): patch 에 gpt_collab_enabled 가 명시되면 그 값, 아니고 서버가 상속(gpt_collab_enabled_inherited == true 또는 gpt_collab_source == "inherited_fallback")이면 예상 fallback_to_gpt 값을 그대로 상속, 그 외는 서버 최종값 유지.
+   - isPaidSave(server, ui, patch, bypassSupported): 예상 자동 협업 최종값 ON 또는 예상 fallback_to_gpt ON (또는 gpt_limits_bypass ON) 이면 유료 최종 확인창 필수.
+   - finalConfirmSummary(): 상속 상태에서는 "자동 협업: 상속으로 ON 예정 (fallback 연동)" / "상속으로 OFF 예정 (fallback 연동)" 으로 이유를 표시하고, 대체 기능 ON 시 주의 문구 표시.
+   - 명시 gpt_collab_enabled=false 가 있는 상태에서 fallback_to_gpt=true 변경 시 명시값 우선(예상 자동 협업 OFF, 다만 fallback=true 자체 주의 안내). 서버 상속 정책은 변경하지 않음.
+2) [P1] 저장 후 GET /voice/ai/config 재조회 실패 시 gptLoaded 보호 (SettingsActivity.kt)
+   - 저장은 성공했으나 저장 후 재조회 GET 이 실패하면 "저장 후 서버 재조회에 실패했습니다. 다시 '서버에서 불러오기'를 눌러 최신 상태를 확인해 주세요." 경고를 표시하고 gptLoaded=false 로 내려 다시 '서버에서 불러오기' 전에는 추가 저장을 차단.
+   - 재조회 성공 시에는 기존 v3.5.3 처럼 요청값 vs 유효값 비교 후 이상 없으면 gptLoaded=true 유지.
+수정 파일: app/src/main/java/com/jini/voice/GptConfigPolicy.kt, SettingsActivity.kt, app/build.gradle.kts(versionCode 47 · versionName 3.5.4-safety-guard), VoiceDiagnostic.kt(APP_VERSION), README.md, UPDATE-KO.txt.
+검증: checks/VoiceDiagnosticTest.kt 확장(상속 fallback 변경 유료 확인 · 명시값 우선 · 완전 무료 · 재조회 실패 문구) ALL PASS · checks/QuietWakePolicyTest.kt 재실행(125,078 checks) ALL PASS · GitHub Actions assembleDebug · apksigner verify(고정 서명 3cb82c26…8ae0e8) · zipalign.
+미검증(실기기): 보조폰 실설치·덮어쓰기 업데이트, 실제 8095 HOTFIX7.3 서버 연동 화면, 유료 GPT 실제 호출(과금). 기존 APK 삭제 금지(같은 고정 서명 키라 덮어쓰기 설치 가능).
+
+---
 Jini 3.5.3 safe-fix (versionCode 46) — 3.5.2-diag-gpt-ui 전체 포함 + 과금 안전 최소 수정 (P0-1 · P0-2 앱 연동 · P1-4)
 기존 3.5.2(14cf22e) 위 추가 변경. 조용한 방 호출 개선(QuietWakePolicy.kt · SherpaKwsWakeEngine.kt · DocumentName.java)과 상세 진단 로그 · GPT 상속 UI는 100% 그대로입니다.
 1) [P0-1] 과금 안전 (SettingsActivity.kt + GptConfigPolicy.kt 신규)
@@ -16,6 +31,7 @@ Jini 3.5.3 safe-fix (versionCode 46) — 3.5.2-diag-gpt-ui 전체 포함 + 과�
 검증: checks/VoiceDiagnosticTest.kt(243 checks — P1-4 41건 + 과금 안전 정책 39건 추가) · checks/QuietWakePolicyTest.kt 재실행(125,078 checks) ALL PASS · GitHub Actions assembleDebug · apksigner verify(고정 서명 3cb82c26…8ae0e8) · zipalign.
 미검증(실기기): 보조폰 실설치·덮어쓰기 업데이트, 실제 마이크 환경, 실제 8095 HOTFIX7.2 서버 연동 화면, 유료 GPT 실제 호출(과금). 기존 APK 삭제 금지(같은 고정 서명 키라 덮어쓰기 설치 가능).
 
+---
 ---
 (이전 메모) Jini 3.5.2 diag-gpt-ui (versionCode 45) — 상세 진단 로그(STT·검색·AI별 응답시간·검증·GPT·G1 사용량·버전) + GPT 상속·환경변수·OpenAI 상태·제한 해제(gpt_limits_bypass) UI.
 Jini 3.5.1 quiet-wake (versionCode 44) — 조용한 방(TV OFF) 작은 목소리 호출 개선 (QuietWakePolicy.kt 신규, 배경 ≥150·학습 전 v3.5.0 수식 동일).

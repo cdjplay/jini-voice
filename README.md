@@ -22,6 +22,24 @@
 
 ---
 
+## v3.5.4-safety-guard 변경 (2026-12-30 · `versionCode 47`) — GPT 상속 확인창 + 재조회 실패 보호 ([P1] 최소 수정)
+
+> v3.5.3-safe-fix(`00ecf41`) 전체가 그대로 들어 있습니다. 조용한 방 호출(`QuietWakePolicy.kt` · `SherpaKwsWakeEngine.kt` · `DocumentName.java`)과
+> v3.5.3 안전장치(P0-1 · P0-2 · P1-4)는 **무변경**이며, GPT 독립 크로스체크에서 지적된 **P1 안전 항목 1건**만 최소 수정했습니다.
+
+- **[P1] 상속 상태에서 `fallback_to_gpt=false → true` 만 바꿔도 유료 최종 확인창 표시 (`GptConfigPolicy.kt · SettingsActivity.kt`)**
+  - 기존에는 `gpt_collab_enabled_inherited == true` 상태에서 화면의 자동 협업이 꺼져 보이면 `isPaidSave` 가 확인창을 생략했는데, 서버 상속 정책 때문에 `fallback_to_gpt=true` 저장 시 `gpt_collab_enabled_effective` 도 `true` 가 될 수 있었습니다.
+  - `GptConfigPolicy.effectiveAfterPatch(server, patch)` 추가 — patch 에 `gpt_collab_enabled` 가 명시되면 그 값, 아니고 서버가 상속(`gpt_collab_enabled_inherited == true` 또는 `gpt_collab_source == "inherited_fallback"`)이면 예상 `fallback_to_gpt` 값을 상속, 그 외는 서버 최종값 유지.
+  - `isPaidSave(server, ui, patch, bypassSupported)` 강화 — 예상 자동 협업 최종값 ON **또는** 예상 `fallback_to_gpt` ON (또는 `gpt_limits_bypass` ON) 이면 유료 최종 확인 필수.
+  - `finalConfirmSummary()` — 상속 상태에서는 `자동 협업: 상속으로 ON 예정 (fallback 연동)` / `상속으로 OFF 예정 (fallback 연동)` 으로 이유를 표시하고, 대체 기능 ON 시 주의 문구를 추가.
+  - 명시 `gpt_collab_enabled=false` 가 있는 상태에서 `fallback_to_gpt=true` 로 바꾸면 명시값이 우선하므로 예상 자동 협업은 OFF(다만 fallback=true 자체 주의 안내). 서버 상속 정책은 변경하지 않았습니다.
+- **[P1] 저장 후 `GET /voice/ai/config` 재조회 실패 시 `gptLoaded` 보호 (`SettingsActivity.kt`)**
+  - 저장은 성공했으나 저장 후 재조회 GET 이 실패하면 `"저장 후 서버 재조회에 실패했습니다. 다시 '서버에서 불러오기'를 눌러 최신 상태를 확인해 주세요."` 경고를 표시하고 `gptLoaded=false` 로 내려, 다시 `서버에서 불러오기` 전에는 추가 저장을 차단합니다. (재조회 성공 시에는 v3.5.3 처럼 요청값 vs 유효값 비교 후 검증)
+- `versionCode = 47`, `versionName = "3.5.4-safety-guard"` — v3.5.3 위 덮어쓰기(같은 고정 서명 키 `jini-release.jks`).
+- 수치 검증: `checks/VoiceDiagnosticTest.kt` ALL PASS + `checks/QuietWakePolicyTest.kt`(125,078 checks) ALL PASS.
+
+---
+
 ## v3.5.3-safe-fix 변경 (2026-12-30 · `versionCode 46`) — 과금 안전 최소 수정 (P0-1 · P0-2 앱 연동 · P1-4)
 
 > v3.5.2-diag-gpt-ui(`14cf22e`) 전체가 그대로 들어 있습니다. 조용한 방 호출 개선(`QuietWakePolicy.kt` · `SherpaKwsWakeEngine.kt` · `DocumentName.java`)과

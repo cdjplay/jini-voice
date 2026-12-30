@@ -5,14 +5,19 @@ import org.json.JSONObject
 import java.util.Locale
 
 /**
- * v3.5.3-safe-fix: GPT 설정 화면의 "과금 안전" 순수 로직 (Android 의존 없음 · JVM 단위시험 가능).
+ * v3.5.3-safe-fix → v3.5.4-safety-guard: GPT 설정 화면의 "과금 안전" 순수 로직 (Android 의존 없음 · JVM 단위시험 가능).
  *
  *  - [SAFE_PRESET] / [OFF_PRESET]: 추천 안전 세팅·전부 끄기 프리셋. 제한 해제(gpt_limits_bypass)는 항상 false.
  *  - [buildPatch]: 서버 GET 값과 비교해 "실제로 바꾼 키만" 부분 PATCH 로 만든다.
  *      · gpt_collab_enabled_inherited == true 이고 사용자가 자동 협업을 건드리지 않았으면 그 키를 보내지 않는다
  *        (서버의 inherited_fallback 상속 상태 보존).
  *      · 구버전 서버(gpt_limits_bypass 미지원)에는 gpt_limits_bypass 를 보내지 않는다.
- *  - [finalConfirmSummary]: 유료 상태(자동 협업 ON 또는 제한 해제 ON) 저장 직전 최종 확인 문구.
+ *  - [effectiveAfterPatch]: patch 적용 뒤 예상되는 자동 협업 최종(유효)값.
+ *      상속 상태(inherited_true 또는 source=inherited_fallback)에서 gpt_collab_enabled 를 보내지 않으면
+ *      서버 정책대로 fallback_to_gpt 값이 그대로 상속된다.
+ *  - [isPaidSave]: 예상 최종값 기준으로 유료 저장(자동 협업 ON 입니다 / 대체 기능 ON / 제한 해제 ON)을 판정.
+ *      v3.5.4 [P1]: 상속 상태에서 fallback_to_gpt=false→true 만 바꿔도 최종 자동 협업이 ON 이 되므로 유료 확인 대상.
+ *  - [finalConfirmSummary]: 유료 상태 저장 직전 최종 확인 문구(상속으로 ON 예정 등 이유 표시).
  *  - [compareAfterSave]: 저장 응답과 재조회 GET 유효값을 요청(patch)과 비교해, 환경변수 우선 등으로
  *      실제 적용값이 다르면 "주의: 일부 값이 요청과 다름 (환경변수 우선 등)" 경고를 만든다.
  */
@@ -33,6 +38,9 @@ object GptConfigPolicy {
     const val SAVE_BLOCKED_NOT_LOADED =
         "서버 설정을 먼저 불러와야 저장할 수 있어요 — '서버에서 불러오기'를 누른 뒤 다시 시도해 주세요."
     const val NOTHING_CHANGED = "변경된 값이 없어 저장할 내용이 없어요."
+    // v3.5.4-safety-guard [P1]: 저장은 성공했으나 저장 후 재조회 GET 이 실패했을 때 안내(추가 저장 차단)
+    const val POST_SAVE_REFETCH_FAILED =
+        "저장 후 서버 재조회에 실패했습니다. 다시 '서버에서 불러오기'를 눌러 최신 상태를 확인해 주세요."
 
     data class UiState(
         val collab: Boolean,
@@ -114,8 +122,12 @@ object GptConfigPolicy {
     fun serverCollabEffective(server: JSONObject?): Boolean? =
         boolOf(server, KEY_EFFECTIVE) ?: boolOf(server, KEY_COLLAB)
 
-    /** 상속(장애 전환 fallback) 상태인가 */
-    fun serverInherited(server: JSONObject?): Boolean = boolOf(server, KEY_INHERITED) ?: false
+    /** 상속(장애 전환 fallback) 상태인가 — inherited == true 또는 source == "inherited_fallback" (v3.5.4) */
+    fun serverInherited(server: JSONObject?): Boolean {
+        if (boolOf(server, KEY_INHERITED) == true) return true
+        val src = server?.optString(KEY_SOURCE, "").orEmpty().trim().lowercase(Locale.US)
+        return src == "inherited_fallback"
+    }
 
     /** gpt_limits_bypass 필드를 서버가 지원하는가 (구버전 unknown_field 방지) */
     fun bypassSupported(server: JSONObject?): Boolean =
@@ -170,9 +182,44 @@ object GptConfigPolicy {
         return patch
     }
 
-    /** 유료 상태(자동 협업 ON 또는 제한 해제 ON)로 저장하려는가 */
-    fun isPaidSave(ui: UiState, bypassSupported: Boolean): Boolean =
-        ui.collab || (bypassSupported && ui.bypass)
+    // ── 저장 예정 patch 적용 후 예상 유효값 (v3.5.4 [P1]) ──
+
+    /**
+     * patch 를 적용한 뒤 예상되는 자동 협업 최종(유효)값.
+     *  - patch 에 gpt_collab_enabled 가 명시되면 그 값
+     *  - 아니고 기존 서버가 상속 상태(inherited==true 또는 source==inherited_fallback)면
+     *    예상 fallback_to_gpt 값(patch 우선, 없으면 서버 값)을 그대로 상속
+     *  - 그 외는 기존 서버 최종값 유지
+     */
+    fun effectiveAfterPatch(server: JSONObject?, patch: JSONObject?): Boolean? {
+        boolOf(patch, KEY_COLLAB)?.let { return it }
+        if (server == null) return null
+        if (serverInherited(server)) {
+            return boolOf(patch, KEY_FALLBACK) ?: boolOf(server, KEY_FALLBACK) ?: false
+        }
+        return serverCollabEffective(server)
+    }
+
+    /** patch 적용 후 예상 fallback_to_gpt 값 */
+    fun fallbackAfterPatch(server: JSONObject?, patch: JSONObject?): Boolean =
+        boolOf(patch, KEY_FALLBACK) ?: boolOf(server, KEY_FALLBACK) ?: false
+
+    /** patch 적용 후 예상 gpt_limits_bypass 값 (구버전 서버는 항상 false) */
+    fun bypassAfterPatch(server: JSONObject?, patch: JSONObject?, bypassSupported: Boolean): Boolean {
+        if (!bypassSupported) return false
+        return boolOf(patch, KEY_BYPASS) ?: boolOf(server, KEY_BYPASS) ?: false
+    }
+
+    /**
+     * 유료 상태로 저장하려는가 — patch 적용 후 예상 최종값 기준 (v3.5.4 [P1] 강화).
+     * 예상 자동 협업 최종값 == true · 예상 대체 기능 == true · 예상 제한 해제 == true 중 하나면 유료 최종 확인 필수.
+     */
+    fun isPaidSave(server: JSONObject?, ui: UiState, patch: JSONObject, bypassSupported: Boolean): Boolean {
+        val collabEff = effectiveAfterPatch(server, patch)
+        return collabEff == true ||
+            fallbackAfterPatch(server, patch) ||
+            bypassAfterPatch(server, patch, bypassSupported)
+    }
 
     /** 서버 GET 성공으로 불러온 적이 없으면 저장을 막는 안내 문구 (가능하면 null) */
     fun saveBlockedMessage(loaded: Boolean, server: JSONObject?): String? =
@@ -209,19 +256,33 @@ object GptConfigPolicy {
     ): String {
         val inherited = serverInherited(server)
         val collabSent = patch.has(KEY_COLLAB)
+        val collabEff = effectiveAfterPatch(server, patch)
+        val fallbackEff = fallbackAfterPatch(server, patch)
+        val bypassEff = bypassAfterPatch(server, patch, bypassSupported)
         val sb = StringBuilder()
         sb.append("지금 저장하면 8095 서버에 아래 값이 적용됩니다.\n")
-        sb.append("· 자동 협업: ").append(if (ui.collab) "켜짐" else "꺼짐")
-        if (!collabSent) sb.append(if (inherited) " (상속 유지 · 전송 안 함)" else " (변경 없음 · 전송 안 함)")
-        sb.append("\n· 대체 기능: ").append(if (ui.fallback) "켜짐" else "꺼짐")
+        // v3.5.4 [P1]: patch 적용 후 예상 최종값 기준으로 표시 — 상속 상태에서 fallback ON 이면 자동 협업도 ON 예정임을 명시
+        if (!collabSent && inherited) {
+            sb.append("· 자동 협업: ").append(if (collabEff == true) "상속으로 ON 예정 (fallback 연동)" else "상속으로 OFF 예정 (fallback 연동)")
+        } else {
+            sb.append("· 자동 협업: ").append(if (collabEff == true) "켜짐" else "꺼짐")
+            if (!collabSent) sb.append(" (변경 없음 · 전송 안 함)")
+        }
+        sb.append("\n· 대체 기능: ").append(if (fallbackEff) "켜짐" else "꺼짐")
+        if (fallbackEff) sb.append(" (장애 시 유료 GPT 대체 호출)")
         sb.append("\n· 보완 제안: ").append(if (ui.suggest) "켜짐" else "꺼짐")
         sb.append("\n· 제한 해제: ").append(
-            if (bypassSupported) (if (ui.bypass) "켜짐" else "꺼짐") else "미지원 (전송 안 함)"
+            if (bypassSupported) (if (bypassEff) "켜짐" else "꺼짐") else "미지원 (전송 안 함)"
         )
         sb.append("\n· 상한: 시간당 ").append(ui.hourly).append("회 · 일일 ").append(ui.daily)
             .append("회 · 입력 ").append(ui.inputMax).append("자")
         val keys = keysOf(patch).joinToString(", ") { keyLabel(it) }
         sb.append("\n· 전송 항목(변경분): ").append(if (keys.isBlank()) "없음" else keys)
+        if (!collabSent && inherited && collabEff == true) {
+            sb.append("\n· 주의: 장애 전환 상속 상태에서 대체 기능이 켜지면 자동 협업도 함께 켜집니다(유료 GPT 호출).")
+        } else if (fallbackEff) {
+            sb.append("\n· 주의: 대체 기능이 켜져 있어요 — 장애 시 유료 GPT로 대체 호출될 수 있습니다.")
+        }
         return sb.toString()
     }
 

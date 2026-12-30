@@ -980,7 +980,9 @@ class SettingsActivity : AppCompatActivity() {
             Toast.makeText(this, GptConfigPolicy.NOTHING_CHANGED, Toast.LENGTH_SHORT).show()
             return
         }
-        if (GptConfigPolicy.isPaidSave(ui, gptBypassSupported)) {
+        // v3.5.4-safety-guard [P1]: patch 적용 후 예상 최종값 기준 — 상속 상태에서 fallback_to_gpt=false→true 만
+        // 바꿔도 서버 상속 정책으로 자동 협업이 ON 되므로 유료 최종 확인 다이얼로그를 반드시 띄운다.
+        if (GptConfigPolicy.isPaidSave(server, ui, patch, gptBypassSupported)) {
             // v3.5.3-safe-fix [P0-1]: 유료 설정 상태 저장이면 최종 확인 (취소 시 저장 중단)
             AlertDialog.Builder(this)
                 .setTitle("유료 GPT 설정 최종 확인")
@@ -1033,13 +1035,18 @@ class SettingsActivity : AppCompatActivity() {
                             Toast.makeText(this, GptConfigPolicy.WARN_MISMATCH, Toast.LENGTH_LONG).show()
                         }
                     } else {
+                        // v3.5.4-safety-guard [P1]: 저장은 성공했지만 저장 후 재조회 GET 이 실패하면
+                        // 불확실한 상태값으로 다음 저장이 진행되지 않도록 gptLoaded=false 로 내려 재조회 전 추가 저장을 막는다.
                         applyGptServerObject(saved)
+                        gptLoaded = false
                         val savedCheck = GptConfigPolicy.compareAfterSave(patch, saved, saved)
                         val why = confirm?.message?.ifBlank { null } ?: "응답 없음"
+                        val refetchWarn = GptConfigPolicy.POST_SAVE_REFETCH_FAILED
                         tvGptStatus.text = if (savedCheck.ok)
-                            "저장 완료(재조회 실패 — " + why + ")"
+                            refetchWarn + " (재조회 실패 — " + why + ")"
                         else
-                            savedCheck.warningText() + " (재조회 실패 — " + why + ")"
+                            savedCheck.warningText() + " · " + refetchWarn + " (재조회 실패 — " + why + ")"
+                        Toast.makeText(this, refetchWarn, Toast.LENGTH_LONG).show()
                     }
                 } else {
                     tvGptStatus.text = "저장 실패 — " + res.message.ifBlank { "서버 응답에 설정 값이 없어요" }
