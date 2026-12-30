@@ -551,8 +551,6 @@ class SettingsActivity : AppCompatActivity() {
             configDirty = false
             if (AppState.serviceRunning) VoiceService.reload(this)
         }
-        // v3.5.5-wake114-eco: 자동 주소 전환이 켜져 있으면 설정을 닫을 때 한 번 확인
-        if (Settings.autoUrlEnabled(this)) AutoUrl.refreshAsync(applicationContext, "설정 화면")
     }
 
     override fun onDestroy() {
