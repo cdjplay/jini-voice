@@ -53,6 +53,7 @@ class SettingsActivity : AppCompatActivity() {
     private lateinit var rbMicNormal: RadioButton
     private lateinit var rbMicVoice: RadioButton
     private lateinit var cbSherpaLog: CheckBox
+    private lateinit var cbDetailedDiag: CheckBox
     private lateinit var cbDbGate: CheckBox
     private lateinit var tvDbGateDelta: TextView
     private lateinit var sbDbGateDelta: SeekBar
@@ -82,7 +83,17 @@ class SettingsActivity : AppCompatActivity() {
     private lateinit var btnGptPresetOff: Button
     private lateinit var btnGptSave: Button
     private lateinit var tvGptStatus: TextView
+    // v3.5.2: 최종 적용값 · 상속 여부 · 환경변수 우선 · OpenAI 상태 · 제한 해제(gpt_limits_bypass)
+    private lateinit var tvGptEffective: TextView
+    private lateinit var tvGptInherit: TextView
+    private lateinit var tvGptEnv: TextView
+    private lateinit var tvGptOpenAi: TextView
+    private lateinit var swGptBypass: SwitchCompat
+    private lateinit var tvGptBypassState: TextView
     private var gptBusy = false
+    private var gptBypassSupported = false
+    private var gptCfg: JSONObject? = null
+    private var suppressGptDialogs = false
 
     private var loading = true
     private var modelBusy = false
@@ -129,6 +140,7 @@ class SettingsActivity : AppCompatActivity() {
         rbMicNormal = findViewById(R.id.rbMicNormal)
         rbMicVoice = findViewById(R.id.rbMicVoice)
         cbSherpaLog = findViewById(R.id.cbSherpaLog)
+        cbDetailedDiag = findViewById(R.id.cbDetailedDiag)
         cbDbGate = findViewById(R.id.cbDbGate)
         tvDbGateDelta = findViewById(R.id.tvDbGateDelta)
         sbDbGateDelta = findViewById(R.id.sbDbGateDelta)
@@ -156,10 +168,18 @@ class SettingsActivity : AppCompatActivity() {
         btnGptPresetOff = findViewById(R.id.btnGptPresetOff)
         btnGptSave = findViewById(R.id.btnGptSave)
         tvGptStatus = findViewById(R.id.tvGptStatus)
+        tvGptEffective = findViewById(R.id.tvGptEffective)
+        tvGptInherit = findViewById(R.id.tvGptInherit)
+        tvGptEnv = findViewById(R.id.tvGptEnv)
+        tvGptOpenAi = findViewById(R.id.tvGptOpenAi)
+        swGptBypass = findViewById(R.id.swGptBypass)
+        tvGptBypassState = findViewById(R.id.tvGptBypassState)
 
         loadValues()
         bindListeners()
         loading = false
+        // v3.5.2: 화면을 열면 서버의 실제 적용값·상속 여부를 바로 확인한다(읽기 전용 GET)
+        if (Settings.token(this).isNotBlank()) loadGptConfigFromServer(auto = true)
     }
 
     private fun loadValues() {
@@ -183,6 +203,7 @@ class SettingsActivity : AppCompatActivity() {
         val micSource = Settings.micSource(this)
         if (micSource == Settings.MIC_SOURCE_VOICE) rbMicVoice.isChecked = true else rbMicNormal.isChecked = true
         cbSherpaLog.isChecked = Settings.sherpaLog(this)
+        cbDetailedDiag.isChecked = Settings.detailedDiagnostics(this)
         cbDbGate.isChecked = Settings.dbGateEnabled(this)
 
         // v3.1-kws: 호출 방식 · 실시간 자막 오버레이
@@ -279,6 +300,12 @@ class SettingsActivity : AppCompatActivity() {
         cbSherpaLog.setOnCheckedChangeListener { _, checked ->
             if (!loading) Settings.setSherpaLog(this, checked)
         }
+        cbDetailedDiag.setOnCheckedChangeListener { _, checked ->
+            if (!loading) {
+                Settings.setDetailedDiagnostics(this, checked)
+                configDirty = true // 닫을 때 VoiceService.reload → 다음 답변부터 새 토글 적용
+            }
+        }
         cbDbGate.setOnCheckedChangeListener { _, checked ->
             if (!loading) {
                 Settings.setDbGateEnabled(this, checked)
@@ -347,12 +374,59 @@ class SettingsActivity : AppCompatActivity() {
             tvGptStatus.text = "추천 안전 세팅을 채웠어요 · 저장하기를 눌러 서버에 적용하세요"
         }
         btnGptPresetOff.setOnClickListener {
-            swGptCollab.isChecked = false
-            swGptFallback.isChecked = false
-            swGptSuggest.isChecked = false
+            applyGptUi(false, false, false, 5, 2, 1500)
+            if (gptBypassSupported) swGptBypass.isChecked = false
             tvGptStatus.text = "전부 끄기(무료 전용)를 채웠어요 · 저장하기를 눌러 서버에 적용하세요"
         }
         btnGptSave.setOnClickListener { saveGptConfigToServer() }
+
+        // v3.5.2: GPT 자동 협업 OFF→ON 확인 창 (취소 시 OFF 복귀)
+        swGptCollab.setOnCheckedChangeListener { _, checked ->
+            if (loading || suppressGptDialogs) return@setOnCheckedChangeListener
+            if (checked) {
+                AlertDialog.Builder(this)
+                    .setTitle("GPT 자동 협업 켜기")
+                    .setMessage("자동 협업을 켜면 별도 승인 없이 설정 상한 안에서 유료 GPT가 호출될 수 있어요. 켤까요?")
+                    .setPositiveButton("켜기") { _, _ ->
+                        tvGptStatus.text = "자동 협업을 켰어요 — '저장하기'를 눌러 서버에 적용하세요"
+                    }
+                    .setNegativeButton("취소") { _, _ -> revertSwitch(swGptCollab, false) }
+                    .setOnCancelListener { revertSwitch(swGptCollab, false) }
+                    .show()
+            }
+        }
+
+        // v3.5.2: GPT 일일/시간당 제한 해제 OFF→ON 확인 창 (취소 시 OFF 복귀, 구버전 서버는 미지원)
+        swGptBypass.setOnCheckedChangeListener { _, checked ->
+            if (loading || suppressGptDialogs) return@setOnCheckedChangeListener
+            if (!gptBypassSupported) {
+                revertSwitch(swGptBypass, false)
+                tvGptBypassState.text = VoiceDiagnostic.gptBypassStateText(false, false, 0, 0)
+                return@setOnCheckedChangeListener
+            }
+            if (checked) {
+                AlertDialog.Builder(this)
+                    .setTitle("GPT 제한 해제")
+                    .setMessage("일일·시간당 GPT 호출 제한을 해제할까요? 과금이 늘 수 있어요.")
+                    .setPositiveButton("해제") { _, _ ->
+                        updateGptBypassStateText()
+                        tvGptStatus.text = "제한 해제를 켰어요 — '저장하기'를 눌러 서버에 적용하세요"
+                    }
+                    .setNegativeButton("취소") { _, _ ->
+                        revertSwitch(swGptBypass, false)
+                        updateGptBypassStateText()
+                    }
+                    .setOnCancelListener {
+                        revertSwitch(swGptBypass, false)
+                        updateGptBypassStateText()
+                    }
+                    .show()
+            } else {
+                updateGptBypassStateText()
+            }
+        }
+        etGptDailyLimit.doAfterTextChanged { if (!loading) updateGptBypassStateText() }
+        etGptHourlyLimit.doAfterTextChanged { if (!loading) updateGptBypassStateText() }
     }
 
     private fun updateSliderLabels() {
@@ -697,16 +771,37 @@ class SettingsActivity : AppCompatActivity() {
 
     // ───────────────────────────── R11-HOTFIX6: 8095 GPT 스위치 설정 ─────────────────────────────
 
+    private fun revertSwitch(sw: SwitchCompat, value: Boolean) {
+        suppressGptDialogs = true
+        sw.isChecked = value
+        suppressGptDialogs = false
+    }
+
     private fun applyGptUi(collab: Boolean, fallback: Boolean, suggest: Boolean, daily: Int, hourly: Int, inputMax: Int) {
+        // 서버값·프리셋을 화면에 채울 때는 확인 다이얼로그를 띄우지 않는다
+        val prevSuppress = suppressGptDialogs
+        suppressGptDialogs = true
         swGptCollab.isChecked = collab
         swGptFallback.isChecked = fallback
         swGptSuggest.isChecked = suggest
         etGptDailyLimit.setText(daily.toString())
         etGptHourlyLimit.setText(hourly.toString())
         etGptInputMax.setText(inputMax.toString())
+        suppressGptDialogs = prevSuppress
+    }
+
+    private fun updateGptBypassStateText() {
+        val hourly = etGptHourlyLimit.text.toString().trim().toIntOrNull()
+            ?: gptCfg?.optInt("gpt_hourly_limit", 2) ?: 2
+        val daily = etGptDailyLimit.text.toString().trim().toIntOrNull()
+            ?: gptCfg?.optInt("gpt_daily_limit", 5) ?: 5
+        tvGptBypassState.text = VoiceDiagnostic.gptBypassStateText(
+            swGptBypass.isChecked && gptBypassSupported, gptBypassSupported, hourly, daily
+        )
     }
 
     private fun applyGptServerObject(obj: JSONObject) {
+        gptCfg = obj
         applyGptUi(
             obj.optBoolean("gpt_collab_enabled", false),
             obj.optBoolean("fallback_to_gpt", false),
@@ -715,12 +810,32 @@ class SettingsActivity : AppCompatActivity() {
             obj.optInt("gpt_hourly_limit", 2),
             obj.optInt("gpt_input_max", 1500)
         )
+        // 구버전 서버에 gpt_limits_bypass 필드가 없으면 OFF · 미지원으로 표시(크래시 금지)
+        gptBypassSupported = obj.has("gpt_limits_bypass") && !obj.isNull("gpt_limits_bypass")
+        val bypass = if (gptBypassSupported) obj.optBoolean("gpt_limits_bypass", false) else false
+        revertSwitch(swGptBypass, bypass)
+        swGptBypass.isEnabled = !gptBusy && gptBypassSupported
+        tvGptEffective.text = VoiceDiagnostic.gptEffectiveSummary(obj)
+        tvGptInherit.text = VoiceDiagnostic.gptInheritanceSummary(obj)
+        tvGptEnv.text = VoiceDiagnostic.gptEnvSummary(obj)
+        updateGptBypassStateText()
+    }
+
+    private fun applyAiStatusObject(obj: JSONObject?) {
+        tvGptOpenAi.text = VoiceDiagnostic.openAiStatusSummary(obj)
     }
 
     private fun gptUpdatedSuffix(obj: JSONObject?): String {
         val at = obj?.optString("updated_at", "").orEmpty().trim()
         if (at.isEmpty()) return ""
         return " · " + at.replace("T", " ").take(16)
+    }
+
+    private fun gptEffectiveOnOff(obj: JSONObject): String {
+        val effective = if (obj.has("gpt_collab_enabled_effective") && !obj.isNull("gpt_collab_enabled_effective"))
+            obj.optBoolean("gpt_collab_enabled_effective", false)
+        else obj.optBoolean("gpt_collab_enabled", false)
+        return VoiceDiagnostic.onOff(effective)
     }
 
     private fun setGptBusy(busy: Boolean) {
@@ -732,29 +847,33 @@ class SettingsActivity : AppCompatActivity() {
         swGptCollab.isEnabled = !busy
         swGptFallback.isEnabled = !busy
         swGptSuggest.isEnabled = !busy
+        swGptBypass.isEnabled = !busy && gptBypassSupported
         etGptDailyLimit.isEnabled = !busy
         etGptHourlyLimit.isEnabled = !busy
         etGptInputMax.isEnabled = !busy
     }
 
-    private fun loadGptConfigFromServer() {
+    private fun loadGptConfigFromServer(auto: Boolean = false) {
         if (gptBusy) return
         val baseUrl = Settings.baseUrl(this)
         val token = Settings.token(this)
         setGptBusy(true)
-        tvGptStatus.text = "8095에서 GPT 설정을 불러오는 중…"
+        tvGptStatus.text = if (auto) "8095 서버 설정을 확인하는 중…" else "8095에서 GPT 설정을 불러오는 중…"
         Thread {
             val res = JiniClient.fetchGptConfig(baseUrl, token)
+            val st = JiniClient.fetchAiStatus(baseUrl, token)
             runOnUiThread {
                 if (isFinishing || isDestroyed) return@runOnUiThread
                 setGptBusy(false)
+                applyAiStatusObject(if (st.ok) st.config else null)
                 val cfg = res.config
                 if (res.ok && cfg != null) {
                     applyGptServerObject(cfg)
-                    tvGptStatus.text = "서버에서 불러왔어요" + gptUpdatedSuffix(cfg)
+                    tvGptStatus.text = "서버에서 불러왔어요" + gptUpdatedSuffix(cfg) +
+                        " · 자동 협업 최종값: " + gptEffectiveOnOff(cfg)
                 } else {
                     tvGptStatus.text = "불러오기 실패 — " + res.message
-                    Toast.makeText(this, res.message, Toast.LENGTH_LONG).show()
+                    if (!auto) Toast.makeText(this, res.message, Toast.LENGTH_LONG).show()
                 }
             }
         }.start()
@@ -790,19 +909,36 @@ class SettingsActivity : AppCompatActivity() {
             .put("gpt_daily_limit", daily)
             .put("gpt_hourly_limit", hourly)
             .put("gpt_input_max", inputMax)
+        // 구버전 서버(필드 없음)에는 gpt_limits_bypass 를 보내지 않는다 — unknown_field 거부 방지
+        if (gptBypassSupported) patch.put("gpt_limits_bypass", swGptBypass.isChecked)
         val baseUrl = Settings.baseUrl(this)
         val token = Settings.token(this)
         setGptBusy(true)
         tvGptStatus.text = "8095에 저장하는 중…"
         Thread {
             val res = JiniClient.saveGptConfig(baseUrl, token, patch)
+            // v3.5.2: 저장 성공 후 반드시 GET /voice/ai/config 를 다시 호출해 실제 적용값을 확인한다
+            val confirm = if (res.ok) JiniClient.fetchGptConfig(baseUrl, token) else null
+            val st = JiniClient.fetchAiStatus(baseUrl, token)
             runOnUiThread {
                 if (isFinishing || isDestroyed) return@runOnUiThread
                 setGptBusy(false)
-                val cfg = res.config
-                if (res.ok && cfg != null) {
-                    applyGptServerObject(cfg)
-                    tvGptStatus.text = "저장 완료" + gptUpdatedSuffix(cfg)
+                applyAiStatusObject(if (st.ok) st.config else null)
+                val saved = res.config
+                if (res.ok && saved != null) {
+                    if (confirm != null && confirm.ok && confirm.config != null) {
+                        val finalCfg = confirm.config!!
+                        applyGptServerObject(finalCfg)
+                        val bypassTxt = if (gptBypassSupported)
+                            " · 제한 해제: " + VoiceDiagnostic.onOff(finalCfg.optBoolean("gpt_limits_bypass", false))
+                        else ""
+                        tvGptStatus.text = "저장 완료 — 서버 재조회로 적용 확인됨" + gptUpdatedSuffix(finalCfg) +
+                            " · 자동 협업 최종값: " + gptEffectiveOnOff(finalCfg) + bypassTxt
+                    } else {
+                        applyGptServerObject(saved)
+                        val why = confirm?.message?.ifBlank { null } ?: "응답 없음"
+                        tvGptStatus.text = "저장 완료(재조회 실패 — " + why + ")"
+                    }
                     Toast.makeText(this, "저장 완료", Toast.LENGTH_SHORT).show()
                 } else {
                     tvGptStatus.text = "저장 실패 — " + res.message

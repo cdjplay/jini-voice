@@ -1,11 +1,25 @@
-Jini 3.5.1 quiet-wake (versionCode 44) — 3.5.0-gpt-control 전체 포함 + 조용한 방(TV OFF) 작은 목소리 호출 개선
-기존 3.5.0 위 최소 변경. v3.2.1~3.5.0 은 배경 RMS<50 일 때만 조용한 방으로 봤으나 실제 TV OFF 거실 배경은 RMS 97~127 이라 조용한 방 정책이 거의 켜지지 않았고, KeywordSpotter 입력도 ambient×400(≥32768 포화) 기준이라 작은 목소리가 원본/32768 수준으로 들어갔다.
-v3.5.1 은 배경 RMS<150 인 조용한 방 구간에서만: (1) 입력 정규화 기준 max(6800, framePeak) — 배경 기준선 제거, (2) 발화 프레임 한정 소프트 게인 최대 4배 + 피크 클리핑 방지 상한(divisor×0.95/framePeak), 정규화 목표 RMS 0.09, (3) 최소 발화 RMS 80+amb(기존 100+2×amb), dB 게이트 -2.0dB 완화(최소 +2.0dB 바닥 유지), 피크 하한 max(60, amb×2) (최대 400). 매우 조용한 방(배경<50) 자동 통과는 그대로.
-배경 RMS≥150(시끄러운 방/TV ON)과 5초 배경 학습 전 구간은 v3.5.0 수식·판정과 100% 동일 — 시끄러운 방 오인식 방어 유지. KeywordSpotter 문턱값(민감도 0.10~0.90→threshold 0.45~0.075, 기본 0.75→0.125)·KEYWORD_BOOST 2.0·설정 UI(GPT 스위치 포함)·3.4.9 검색/문서(DocumentName.java) 모두 그대로.
-수정 파일: app/src/main/java/com/jini/voice/SherpaKwsWakeEngine.kt, app/src/main/java/com/jini/voice/QuietWakePolicy.kt(신규), app/build.gradle.kts(versionCode 44), UPDATE-KO.txt. 순수 정책 함수 검증: checks/QuietWakePolicyTest.kt (checks/run_quiet_wake_check.sh).
-빌드: JDK 17, Android SDK 34, Gradle 8.7 환경에서 gradle assembleDebug. 기존 서명 키 필요(덮어쓰기 설치). 기존 GitHub Actions 워크플로 사용 가능. 실기기 검증 미실시. 기존 APK 삭제 금지. 설치 전 서명 일치 확인.
-테스트(실기기): 조용한 방 5초 대기 후 30cm/1m에서 작은 호출어, 일반 음성 및 TV ON 환경 오탐 비교. 설정의 MIC와 VOICE_RECOGNITION 각각 비교.
+Jini 3.5.2 diag-gpt-ui (versionCode 45) — 3.5.1-quiet-wake 전체 포함 + 상세 진단 로그 + GPT 상속·제한 해제 UI
+기존 3.5.1(1306358) 위 추가 변경. 조용한 방 호출 개선(QuietWakePolicy.kt · SherpaKwsWakeEngine.kt · 민감도/BOOST/쿨다운/화면 꺼짐 호출/백그라운드 대기)과 3.4.9 검색·문서(DocumentName.java)는 100% 그대로입니다.
+1) 상세 진단 로그 (JiniClient.kt + VoiceDiagnostic.kt 신규, 설정 토글 cbDetailedDiag 기본 ON·SharedPreferences 저장)
+   - 기존 로그 3줄(문맥·보정 질문·검색 요청)은 항상 그대로. 토글 ON이면 8095 응답 diagnostic 의 HOTFIX7+ 필드를 줄 단위로 표시:
+     STT 원문 · 문맥 보정 질문 · 검색 종류/언어/검색 시도 횟수/재검색 사유/실제 검색어 · 참여 AI · 독립 분석 모델 수 vs 검색 서비스 수 ·
+     참여 제외 모델/사유(excluded_providers) · AI별 성공/실패/응답시간(ai_attempts) · 최종 종합 모델(synthesis_provider) ·
+     사실 검증 단계/사유/부분 제외(fact_check) · GPT 사용 여부/사유/남은 한도/제한 해제(gpt_detail) ·
+     G1 실제 차감량(call_counts.g1_charged · user_questions · model_calls · search_calls · total_attempts) · G1 오늘 누적/잔여(g1_usage) ·
+     전체 응답시간(elapsed_ms · parallel_ms · upstream_elapsed_ms) · 앱 3.5.2-diag-gpt-ui · 8095 R11/HOTFIX · 8096 버전.
+   - 개인정보·인증정보는 VoicePrivacy.safe 로 마스킹. 구버전 서버에서 상세 필드가 없으면 "상세 진단: 미지원 (구버전 서버 — HOTFIX7 이상 필요)" 한 줄만 남기고 크래시 없음(개별 필드 누락도 "미지원"/"-").
+2) GPT 자동 협업 · 상속 · 제한 해제 설정 UI (SettingsActivity.kt + activity_settings.xml)
+   - 스위치: GPT 자동 협업(gpt_collab_enabled) · GPT 대체 기능(fallback_to_gpt) · GPT 보완 제안(gpt_supplement_suggest) · GPT 일일/시간당 제한 해제(gpt_limits_bypass, v3.5.2 추가).
+   - 표시: 서버 최종값(gpt_collab_enabled_effective 등) · 상속 여부·출처(gpt_collab_enabled_inherited · gpt_collab_source → "장애 전환 설정 상속 중"/"명시 설정"/"환경변수 우선 적용"/"기본값") ·
+     환경변수 우선 적용(env_override_keys) · OpenAI API 사용 가능 상태(GET /voice/ai/status 의 openai_state·provider·model·configured) · 시간당/일일 상한 · 입력 상한(200~4000).
+   - 자동 협업 OFF→ON: "자동 협업을 켜면 별도 승인 없이 설정 상한 안에서 유료 GPT가 호출될 수 있어요. 켤까요?" 확인 창, 취소 시 OFF 복귀.
+   - 제한 해제 OFF→ON: "일일·시간당 GPT 호출 제한을 해제할까요? 과금이 늘 수 있어요." 확인 창, 취소 시 OFF 복귀. 해제 상태면 "제한 해제 중 (원래 상한: 시간당 X / 일일 Y)" 표시, 상한 숫자는 그대로 보존. 구버전 서버에 필드가 없으면 OFF·비활성·"미지원".
+   - 저장 성공 후 반드시 GET /voice/ai/config 를 다시 호출해 서버에 실제 적용된 최종값을 화면에 다시 반영(재조회 실패 시 명시). 구버전 서버에는 gpt_limits_bypass 키를 보내지 않음(unknown_field 방지).
+   - 화면을 열면 서버 설정을 자동으로 한 번 읽어(GET, 읽기 전용) 상속·최종 적용값을 바로 보여줌.
+수정 파일: app/src/main/java/com/jini/voice/VoiceDiagnostic.kt(신규), JiniClient.kt, Settings.kt, SettingsActivity.kt, VoiceService.kt(ask 에 detailedDiagnostics 전달 1줄), app/src/main/res/layout/activity_settings.xml, app/build.gradle.kts(versionCode 45), README.md, UPDATE-KO.txt.
+검증: checks/VoiceDiagnosticTest.kt(신규 JVM 톤 · 상세 필드 파싱/누락 방어/마스킹/상속·해제 문구) · checks/QuietWakePolicyTest.kt 재실행(RMS 127~150 경계 케이스 보강) · GitHub Actions assembleDebug · apksigner verify(고정 서명 3cb82c26…8ae0e8) · zipalign.
+미검증(실기기): 보조폰 실설치·실제 마이크 환경·실제 8095 HOTFIX7.1 서버 연동 화면·유료 GPT 호출. 기존 APK 삭제 금지(없으면 설정·모델 재설치 필요). 같은 고정 서명 키라 덮어쓰기 설치 가능.
 
 ---
-(이전 메모) Jini 3.1.8 Quiet Test — 전체 소스 시험판 (APK 미포함)
-기존 3.1.7 기반. KWS 조용한 환경 추가 증폭 최대 4배, 원본 PCM 기준 피크 문턱 완화, 표시 기준 완화. 명령 인식 무음 요청 2초. Android SpeechRecognizer 자체의 감도 및 증폭은 변경하지 않음. 기존 마이크 선택, 서버, 인증, 호출어 모델 유지.
+(이전 메모) Jini 3.5.1 quiet-wake (versionCode 44) — 조용한 방(TV OFF) 작은 목소리 호출 개선 (QuietWakePolicy.kt 신규, 배경 ≥150·학습 전 v3.5.0 수식 동일).
+Jini 3.5.0 gpt-control (versionCode 43) — 설정 화면 GPT 스위치 3개·상한 3개(GET/POST /voice/ai/config).

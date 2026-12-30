@@ -83,17 +83,55 @@
             android:textColor="@color/text_muted"
             android:textSize="12sp" />
 
+        <!-- v3.5.2: 서버 실제 적용값 · 상속 여부 · 환경변수 우선 · OpenAI 상태 -->
+        <TextView
+            android:id="@+id/tvGptEffective"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="10dp"
+            android:text="서버 최종값: 불러오기 전"
+            android:textColor="@color/text_main"
+            android:textSize="13sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:id="@+id/tvGptInherit"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:text="상속·최종 적용: 서버에서 불러오면 확인돼요"
+            android:textColor="@color/text_main"
+            android:textSize="13sp" />
+
+        <TextView
+            android:id="@+id/tvGptEnv"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="2dp"
+            android:text="환경변수 우선 적용: 서버에서 불러오면 확인돼요"
+            android:textColor="@color/text_muted"
+            android:textSize="12sp" />
+
+        <TextView
+            android:id="@+id/tvGptOpenAi"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="2dp"
+            android:text="OpenAI API 상태: 서버에서 불러오면 확인돼요"
+            android:textColor="@color/text_muted"
+            android:textSize="12sp" />
+
         <androidx.appcompat.widget.SwitchCompat
             android:id="@+id/swGptCollab"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="10dp"
-            android:text="협업 스위치 (gpt_collab_enabled)" />
+            android:layout_marginTop="12dp"
+            android:text="GPT 자동 협업 (gpt_collab_enabled)" />
 
         <TextView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:text="무료 3모델(Gemini·Groq·Cloudflare)이 모두 실패할 때만 GPT가 1회 정리"
+            android:text="켜면 별도 승인 없이 설정 상한 안에서 유료 GPT가 자동으로 검토·보완에 함께 쓰여요 (켤 때 확인 창 1회)"
             android:textColor="@color/text_muted"
             android:textSize="12sp" />
 
@@ -102,7 +140,7 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="10dp"
-            android:text="장애 자동 전환 (fallback_to_gpt)" />
+            android:text="GPT 대체 기능 (fallback_to_gpt)" />
 
         <TextView
             android:layout_width="match_parent"
@@ -116,7 +154,7 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="10dp"
-            android:text="보완 제안 (gpt_supplement_suggest)" />
+            android:text="GPT 보완 제안 (gpt_supplement_suggest)" />
 
         <TextView
             android:layout_width="match_parent"
@@ -124,6 +162,30 @@
             android:text="답이 부족할 때 'GPT로 보완할까요?' 표시만 (자동 과금 X)"
             android:textColor="@color/text_muted"
             android:textSize="12sp" />
+
+        <!-- v3.5.2: GPT 일일/시간당 제한 해제 (gpt_limits_bypass) -->
+        <androidx.appcompat.widget.SwitchCompat
+            android:id="@+id/swGptBypass"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="10dp"
+            android:text="GPT 일일/시간당 제한 해제 (gpt_limits_bypass)" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="켜면 시간당·일일 호출 상한을 잠시 건너뛰어요. 아래 상한 숫자는 그대로 보존되고, 끄면 즉시 원래 상한으로 돌아가요. (입력 제한·승인 조건은 그대로 · 켤 때 확인 창 1회)"
+            android:textColor="@color/text_muted"
+            android:textSize="12sp" />
+
+        <TextView
+            android:id="@+id/tvGptBypassState"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:text="제한 해제: 서버에서 불러오면 확인돼요"
+            android:textColor="@color/text_main"
+            android:textSize="13sp" />
 
         <TextView
             android:layout_width="match_parent"
@@ -627,6 +689,21 @@
             android:layout_height="wrap_content"
             android:layout_marginTop="10dp"
             android:text="Sherpa 들은 문장 로그 표시 ([Sherpa] 전사 · 마이크 볼륨 진단 · 기본 켜짐)" />
+
+        <!-- v3.5.2: 상세 진단 로그 토글 -->
+        <CheckBox
+            android:id="@+id/cbDetailedDiag"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="10dp"
+            android:text="상세 진단 로그 표시 (STT 원문·검색·AI별 응답시간·GPT 상태·G1 사용량·버전 · 기본 켜짐)" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="켜면 답변 때 8095 서버가 보내주는 상세 진단(검색 종류·언어·검색어·재검색, 참여/제외 AI, AI별 성공·실패·응답시간, 종합 모델, 사실 검증·부분 제외, GPT 사용 여부·사유·남은 한도, G1 실제 차감량·오늘 누적/잔여, 응답시간, 앱·8095·8096·HOTFIX 버전)을 로그에 함께 남겨요. 끄면 기존 문맥·질문·검색어 3줄만 남아요. 구버전 서버에서는 '미지원'으로 표시돼요."
+            android:textColor="@color/text_muted"
+            android:textSize="12sp" />
 
         <!-- v3.1-kws: 실시간 자막 · 음량(RMS/dB) 오버레이 -->
         <CheckBox

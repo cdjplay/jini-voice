@@ -21,7 +21,8 @@ data class AppConfig(
     val dbGateEnabled: Boolean,
     val dbGateDeltaDb: Float,
     val wakeMode: String,
-    val overlayEnabled: Boolean
+    val overlayEnabled: Boolean,
+    val detailedDiagnostics: Boolean
 )
 
 /** SharedPreferences 저장소 — 비밀값(토큰)은 이 폰 앱 내부에만 저장된다. */
@@ -169,6 +170,13 @@ object Settings {
         sp(context).edit().putBoolean("overlay_enabled", value).apply()
     }
 
+    /** v3.5.2: 상세 진단 로그 (STT 원문·검색·AI별 응답시간·GPT 상태·G1 사용량·버전 · 기본 ON) */
+    fun detailedDiagnostics(context: Context): Boolean = sp(context).getBoolean("detailed_diagnostics", true)
+
+    fun setDetailedDiagnostics(context: Context, value: Boolean) {
+        sp(context).edit().putBoolean("detailed_diagnostics", value).apply()
+    }
+
     /** v3.0: Sherpa 가 들은 문장을 [Sherpa] 로그로 표시 (기본 ON — v2.x 의 'Vosk 들은 말 로그' 설정값을 그대로 이어받음) */
     fun sherpaLog(context: Context): Boolean {
         val s = sp(context)
@@ -226,6 +234,7 @@ object Settings {
         dbGateEnabled = dbGateEnabled(context),
         dbGateDeltaDb = dbGateDeltaDb(context),
         wakeMode = wakeMode(context),
-        overlayEnabled = overlayEnabled(context)
+        overlayEnabled = overlayEnabled(context),
+        detailedDiagnostics = detailedDiagnostics(context)
     )
 }

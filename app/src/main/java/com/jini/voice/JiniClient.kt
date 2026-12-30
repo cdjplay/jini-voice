@@ -66,7 +66,7 @@ object JiniClient {
     private const val STAGE_SEND = "요청 전송(send)"
     private const val STAGE_READ = "응답(read)"
 
-    fun ask(baseUrl: String, token: String, text: String, sessionId: String): JiniReply {
+    fun ask(baseUrl: String, token: String, text: String, sessionId: String, detailedDiagnostics: Boolean = true): JiniReply {
         val trimmedToken = token.trim()
         if (trimmedToken.isEmpty()) {
             return JiniReply(false, "", "8095 토큰이 설정되지 않았어요.", "설정에서 토큰을 입력해 주세요.")
@@ -130,7 +130,7 @@ object JiniClient {
                     "잠시 후에 다시 말해 주세요."
                 )
             }
-            return parseBody(raw)
+            return parseBody(raw, detailedDiagnostics)
         } catch (e: SocketTimeoutException) {
             val elapsedMs = SystemClock.elapsedRealtime() - startedAt
             val where = when (stage) {
@@ -222,18 +222,29 @@ object JiniClient {
     private const val GPT_CONFIG_TIMEOUT_MS = 12000
 
     fun fetchGptConfig(baseUrl: String, token: String): GptConfigResult =
-        gptConfigRequest(baseUrl, token, "GET", null)
+        gptConfigRequest(baseUrl, token, "GET", null, "/voice/ai/config", "8095 서버 업데이트(HOTFIX6)가 필요합니다.")
 
     /** R11-HOTFIX6: GPT 스위치·상한 저장 — POST {baseUrl}/voice/ai/config, Bearer 토큰 */
     fun saveGptConfig(baseUrl: String, token: String, patch: JSONObject): GptConfigResult =
-        gptConfigRequest(baseUrl, token, "POST", patch)
+        gptConfigRequest(baseUrl, token, "POST", patch, "/voice/ai/config", "8095 서버 업데이트(HOTFIX6)가 필요합니다.")
 
-    private fun gptConfigRequest(baseUrl: String, token: String, method: String, payload: JSONObject?): GptConfigResult {
+    /** v3.5.2: OpenAI API 사용 가능 상태 조회 — GET {baseUrl}/voice/ai/status, Bearer 토큰(읽기 전용) */
+    fun fetchAiStatus(baseUrl: String, token: String): GptConfigResult =
+        gptConfigRequest(baseUrl, token, "GET", null, "/voice/ai/status", "8095 서버 상태 조회를 지원하지 않아요.")
+
+    private fun gptConfigRequest(
+        baseUrl: String,
+        token: String,
+        method: String,
+        payload: JSONObject?,
+        path: String = "/voice/ai/config",
+        notFoundMessage: String = "8095 서버 업데이트(HOTFIX6)가 필요합니다."
+    ): GptConfigResult {
         val trimmedToken = token.trim()
         if (trimmedToken.isEmpty()) return GptConfigResult(false, 0, null, "no_token", "8095 토큰을 확인해 주세요.")
         val base = normalizeBaseUrl(baseUrl.trim())
         if (base.isEmpty()) return GptConfigResult(false, 0, null, "no_url", "8095 주소를 확인해 주세요.")
-        val endpoint = base.trimEnd('/') + "/voice/ai/config"
+        val endpoint = base.trimEnd('/') + path
         var conn: HttpURLConnection? = null
         try {
             val c = URL(endpoint).openConnection() as HttpURLConnection
@@ -265,7 +276,7 @@ object JiniClient {
                 null
             }
             if (code == 404) {
-                return GptConfigResult(false, code, null, "not_updated", "8095 서버 업데이트(HOTFIX6)가 필요합니다.")
+                return GptConfigResult(false, code, null, "not_updated", notFoundMessage)
             }
             if (code == 401) {
                 return GptConfigResult(false, code, null, "unauthorized", "8095 토큰을 확인해 주세요.")
@@ -310,7 +321,7 @@ object JiniClient {
         return if (input.startsWith("http://") || input.startsWith("https://")) input else "https://" + input
     }
 
-    private fun parseBody(raw: String): JiniReply {
+    private fun parseBody(raw: String, detailedDiagnostics: Boolean = true): JiniReply {
         val t = raw.trim()
         if (t.isEmpty()) {
             return JiniReply(false, "", "8095가 빈 응답을 보냈어요.", "대답을 받지 못했어요.")
@@ -329,14 +340,15 @@ object JiniClient {
         val reason = obj.optString("g1_error", "")
         LogBus.add("응답 경로", "경로=$route · 오류=$failure · 무료 AI 결과=$reason")
         obj.optJSONObject("diagnostic")?.let { info ->
-            val count = info.optInt("prior",0)
-            val plan = info.optString("plan","")
-            val service = VoicePrivacy.safe(info.optString("service",""))
-            val quality = info.optString("quality","")
-            LogBus.add("문맥", "참조 가능 " + count + "쌍 · 처리=" + plan + " · AI=" + service + " · 검증=" + quality)
-            LogBus.add("보정 질문", VoicePrivacy.safe(info.optString("question","")))
-            val search = info.optString("search","")
-            if (search.isNotBlank()) LogBus.add("검색 요청",VoicePrivacy.safe(search))
+            // v3.5.2: 기존 로그(문맥·질문·검색어)는 항상 그대로 남긴다
+            for (line in VoiceDiagnostic.formatLegacy(info)) LogBus.add(line.tag, line.message)
+            if (detailedDiagnostics) {
+                if (VoiceDiagnostic.hasDetailedFields(info)) {
+                    for (line in VoiceDiagnostic.formatDetailed(info)) LogBus.add(line.tag, line.message)
+                } else {
+                    LogBus.add("상세 진단", "미지원 (구버전 서버 — HOTFIX7 이상 필요)")
+                }
+            }
         }
         if (failure == "free_only") return JiniReply(false, "질문을 처음부터 다시 말씀해 주세요.")
         val reply = firstNonBlank(obj, "reply", "text", "message")

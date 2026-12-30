@@ -22,6 +22,36 @@
 
 ---
 
+## v3.5.2-diag-gpt-ui 변경 (2026-12-30 · `versionCode 45`) — 상세 진단 로그 + GPT 상속·제한 해제 UI
+
+> v3.5.1-quiet-wake(`1306358`) 전체가 그대로 들어 있습니다. 조용한 방 호출 개선(`QuietWakePolicy.kt` · `SherpaKwsWakeEngine.kt`) · 민감도/BOOST/쿨다운 ·
+> 화면 꺼짐·잠금 호출 · 백그라운드 대기 · 3.4.9 검색/문서(`DocumentName.java`) **무변경**입니다.
+
+- **상세 진단 로그 (설정 → 마이크와 자막 → `상세 진단 로그 표시` · 기본 켜짐)**
+  - 기존 로그 3줄(문맥 · 보정 질문 · 검색 요청)은 그대로 두고, 켜져 있으면 8095 응답 `diagnostic` 의 HOTFIX7+ 필드를 줄 단위로 남깁니다(`VoiceDiagnostic.kt` 신규, Android 의존 0).
+    - `진단 STT` STT 원문(`stt_original`) · `진단 질문` 문맥 보정 질문(`corrected_question`)
+    - `진단 검색` 종류(`search_kind`) · 언어(`search_language`) · 검색 시도 횟수(`search_queries`) · 재검색 여부/사유(`retry_search`) · `진단 검색어` 실제 검색어
+    - `진단 AI` 참여 AI(`responders`/`providers`) · 독립 분석 모델 수(`model_count`) vs 검색 서비스 수(`search_service_count`) — 필드가 없으면 `ai_attempts` 로 계산
+    - `진단 제외 AI` 참여 제외 모델/사유(`excluded_providers`) · `진단 AI 시도` AI별 성공/실패/응답시간(`ai_attempts`) · `진단 종합` 최종 종합 모델(`synthesis_provider`)
+    - `진단 검증` 사실 검증(`fact_check.level`·`reason`) · `진단 부분 제외` 부분 제외/주의(`warnings`·`blocked`)
+    - `진단 GPT` 사용 여부/사유/남은 한도/제한 해제(`gpt_detail`) · `진단 G1` 실제 차감량(`call_counts.g1_charged`·`user_questions`·`model_calls`·`search_calls`·`total_attempts`)
+    - `진단 G1 오늘` 누적/잔여(`g1_usage`) · `진단 시간` 전체/병렬/8096 응답시간(`elapsed_ms`·`parallel_ms`·`upstream_elapsed_ms`) · `진단 버전` 앱 `3.5.2-diag-gpt-ui` · 8095 · 8096 · HOTFIX(`versions`/`hotfix`)
+  - 개인정보·인증정보는 `VoicePrivacy.safe` 로 마스킹합니다. **구버전 서버**에서 상세 필드가 없으면 `상세 진단: 미지원 (구버전 서버 — HOTFIX7 이상 필요)` 한 줄만 남기고,
+    개별 필드가 빠져도 `미지원`/`-` 로 표시해 크래시가 없습니다.
+- **GPT 설정 화면 (설정 → GPT 스위치 설정)**
+  - 스위치: **GPT 자동 협업**(`gpt_collab_enabled`) · **GPT 대체 기능**(`fallback_to_gpt`) · **GPT 보완 제안**(`gpt_supplement_suggest`) · **GPT 일일/시간당 제한 해제**(`gpt_limits_bypass`, 기본 OFF)
+  - 표시: 서버 최종값(`gpt_collab_enabled_effective` 등) · 상속 여부·출처(`gpt_collab_enabled_inherited` · `gpt_collab_source` → `장애 전환 설정 상속 중` / `명시 설정` / `환경변수 우선 적용` / `기본값`)
+    · 환경변수 우선 적용(`env_override_keys`) · OpenAI API 사용 가능 상태(GET `/voice/ai/status` 의 `openai_state`·`provider`·`model`·`configured`) · 시간당/일일 상한 · 입력 상한(200~4000)
+  - **자동 협업 OFF → ON**: `자동 협업을 켜면 별도 승인 없이 설정 상한 안에서 유료 GPT가 호출될 수 있어요. 켤까요?` 확인 창, 취소하면 OFF 복귀.
+  - **제한 해제 OFF → ON**: `일일·시간당 GPT 호출 제한을 해제할까요? 과금이 늘 수 있어요.` 확인 창, 취소하면 OFF 복귀. 해제 중이면 `제한 해제 중 (원래 상한: 시간당 X / 일일 Y)` 를 표시하고
+    상한 숫자(`gpt_daily_limit`·`gpt_hourly_limit`)는 그대로 보존합니다. 구버전 서버에 `gpt_limits_bypass` 필드가 없으면 OFF·비활성·`미지원` 으로 표시합니다.
+  - **저장 후 재조회**: POST 저장 성공 뒤 반드시 GET `/voice/ai/config` 를 다시 호출해 서버에 실제 적용된 최종값을 화면에 다시 반영합니다(재조회 실패 시 상태 줄에 표시).
+    구버전 서버에는 `gpt_limits_bypass` 키를 보내지 않습니다(서버 `unknown_field` 거부 방지). 화면을 열면 서버 설정을 자동으로 한 번 읽어 상속·최종값을 바로 보여줍니다.
+- `versionCode = 45`, `versionName = "3.5.2-diag-gpt-ui"` — v3.5.1 위 덮어쓰기(같은 고정 서명 키 `jini-release.jks`).
+- 수치 검증: `checks/VoiceDiagnosticTest.kt`(신규 · JVM) + `checks/QuietWakePolicyTest.kt`(RMS 127~150 경계 케이스 보강 · JVM).
+
+---
+
 ## v3.5.1-quiet-wake 변경 (2026-12-30 · `versionCode 44`) — 조용한 방(TV OFF) 작은 목소리 호출
 
 - **배경**: v3.2.1~v3.5.0 은 배경 RMS < 50 일 때만 '조용한 방'으로 봤는데, 실제 거실 TV OFF 배경은 RMS 97~127 이라

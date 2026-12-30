@@ -759,7 +759,7 @@ class VoiceService : Service() {
         val session = Settings.sessionId(this)
         executor?.execute {
             val request = if (SchedulePanel.isSchedule(text)) text else runCatching { AnswerGuide.request(text) }.getOrDefault(text)
-            val reply = JiniClient.ask(cfg.baseUrl, cfg.token, request, session)
+            val reply = JiniClient.ask(cfg.baseUrl, cfg.token, request, session, cfg.detailedDiagnostics)
             val presentation = runCatching { AnswerGuide.answer(text,reply.text) }
                 .getOrElse { arrayOf(reply.text,reply.text) }
             main.post {
