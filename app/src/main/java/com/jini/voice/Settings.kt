@@ -22,7 +22,11 @@ data class AppConfig(
     val dbGateDeltaDb: Float,
     val wakeMode: String,
     val overlayEnabled: Boolean,
-    val detailedDiagnostics: Boolean
+    val detailedDiagnostics: Boolean,
+    // v3.5.5-wake114-eco
+    val ecoMode: String,
+    val wakeSensitivity: String,
+    val autoUrlEnabled: Boolean
 )
 
 /** SharedPreferences 저장소 — 비밀값(토큰)은 이 폰 앱 내부에만 저장된다. */
@@ -52,6 +56,21 @@ object Settings {
     const val WAKE_MODE_KWS = "kws"
     const val WAKE_MODE_ASR = "asr"
     const val DEFAULT_WAKE_MODE = WAKE_MODE_KWS
+
+    // ── v3.5.5-wake114-eco: 1.14 호출부 설정 ──
+    /** 배터리 절약 모드 — auto: 자동(배터리 사용 시 · 기본) / on: 항상 켜기 / off: 끄기 */
+    const val ECO_MODE_AUTO = StandbyGate.MODE_AUTO
+    const val ECO_MODE_ON = StandbyGate.MODE_ON
+    const val ECO_MODE_OFF = StandbyGate.MODE_OFF
+    const val DEFAULT_ECO_MODE = ECO_MODE_AUTO
+
+    /** 호출 감도 2단 — soft: 작은 목소리(기본 · 2.4/0.080) / standard: 기존(2.0/0.125) */
+    const val WAKE_SENS_SOFT = "soft"
+    const val WAKE_SENS_STANDARD = "standard"
+    const val DEFAULT_WAKE_SENSITIVITY = WAKE_SENS_SOFT
+
+    /** 자동 주소 전환(내부 LAN ↔ 외부 DuckDNS) — 기본 꺼짐(보조폰은 3.5.4 와 100% 동일하게 동작) */
+    const val DEFAULT_AUTO_URL_ENABLED = false
 
     private fun sp(context: Context): SharedPreferences =
         context.applicationContext.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
@@ -218,8 +237,61 @@ object Settings {
         return id
     }
 
+    /** v3.5.5-wake114-eco: 배터리 절약 모드 설정값 ("auto" · "on" · "off") */
+    fun ecoMode(context: Context): String {
+        val v = sp(context).getString("eco_mode", DEFAULT_ECO_MODE) ?: DEFAULT_ECO_MODE
+        return if (v == ECO_MODE_ON || v == ECO_MODE_OFF) v else ECO_MODE_AUTO
+    }
+
+    fun setEcoMode(context: Context, value: String) {
+        val v = if (value == ECO_MODE_ON || value == ECO_MODE_OFF) value else ECO_MODE_AUTO
+        sp(context).edit().putString("eco_mode", v).apply()
+    }
+
+    fun ecoModeLabel(value: String): String = when (value) {
+        ECO_MODE_ON -> "항상 켜기"
+        ECO_MODE_OFF -> "끄기"
+        else -> "자동 (배터리 사용 시)"
+    }
+
+    /** 지금 전원 상태에서 절전(eco)이 동작해야 하는가 — 1.14 StandbyGate.eco 와 같은 결과 (on = 항상) */
+    fun ecoActive(mode: String, plugged: Boolean): Boolean = StandbyGate.ecoActive(mode, plugged)
+
+    /** v3.5.5-wake114-eco: 호출 감도 2단 ("soft" 작은 목소리 · "standard" 기존) */
+    fun wakeSensitivity(context: Context): String {
+        val v = sp(context).getString("wake_sensitivity", DEFAULT_WAKE_SENSITIVITY) ?: DEFAULT_WAKE_SENSITIVITY
+        return if (v == WAKE_SENS_STANDARD) WAKE_SENS_STANDARD else WAKE_SENS_SOFT
+    }
+
+    fun setWakeSensitivity(context: Context, value: String) {
+        val v = if (value == WAKE_SENS_STANDARD) WAKE_SENS_STANDARD else WAKE_SENS_SOFT
+        sp(context).edit().putString("wake_sensitivity", v).apply()
+    }
+
+    /** v3.5.5-wake114-eco: 자동 주소 전환 스위치 (기본 꺼짐) */
+    fun autoUrlEnabled(context: Context): Boolean =
+        sp(context).getBoolean("auto_url_enabled", DEFAULT_AUTO_URL_ENABLED)
+
+    fun setAutoUrlEnabled(context: Context, value: Boolean) {
+        sp(context).edit().putBoolean("auto_url_enabled", value).apply()
+    }
+
+    /** 내부 주소 (집 Wi-Fi 안에서 쓰는 LAN 주소, 예: http://192.168.0.10:8095) */
+    fun internalUrl(context: Context): String = sp(context).getString("internal_url", "") ?: ""
+
+    fun setInternalUrl(context: Context, value: String) {
+        sp(context).edit().putString("internal_url", value.trim()).apply()
+    }
+
+    /** 외부 주소 (밖에서 쓰는 DuckDNS/HTTPS 주소, 예: https://myhome8095.duckdns.org) */
+    fun externalUrl(context: Context): String = sp(context).getString("external_url", "") ?: ""
+
+    fun setExternalUrl(context: Context, value: String) {
+        sp(context).edit().putString("external_url", value.trim()).apply()
+    }
+
     fun get(context: Context): AppConfig = AppConfig(
-        baseUrl = baseUrl(context),
+        baseUrl = AutoUrl.effectiveBaseUrl(context),
         token = token(context),
         wakeWords = wakeWords(context),
         sensitivity = sensitivity(context),
@@ -235,6 +307,9 @@ object Settings {
         dbGateDeltaDb = dbGateDeltaDb(context),
         wakeMode = wakeMode(context),
         overlayEnabled = overlayEnabled(context),
-        detailedDiagnostics = detailedDiagnostics(context)
+        detailedDiagnostics = detailedDiagnostics(context),
+        ecoMode = ecoMode(context),
+        wakeSensitivity = wakeSensitivity(context),
+        autoUrlEnabled = autoUrlEnabled(context)
     )
 }

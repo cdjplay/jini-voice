@@ -22,6 +22,33 @@
 
 ---
 
+## v3.5.5-wake114-eco 변경 (2026-12-30 · `versionCode 48`) — 1.14 호출부 이식 + 배터리 절약 + 자동 주소 전환
+
+> v3.5.4-safety-guard(`5c339ea`) 전체가 그대로 들어 있습니다. GPT 안전 가드 · 상속 확인창 · 상세 진단 로그 · 멀티모달 · 8095 연동 ·
+> 조용한 방 호출(`QuietWakePolicy.kt` · `DocumentName.java`)은 **무변경**이며, Jini-WakeCheck-1.14 의 호출·절전 기능을 이식했습니다.
+
+- **배터리 절약 모드 (`StandbyGate.kt` 신규 · 1.14 `StandbyGate` 이식 · 설정: 배터리 절약 모드)**
+  - 설정값: 자동(배터리 사용 시 · 기본) / 항상 켜기 / 끄기. 전원 연결 여부는 `ACTION_BATTERY_CHANGED` + `ACTION_POWER_CONNECTED`/`DISCONNECTED` 로 추적(API 33+ `RECEIVER_NOT_EXPORTED`).
+  - 절전이 켜지면 `numThreads=1`, 1.6초 넘게 조용하면 추론 중단(20ms 묶음마다 배경 floor×1.45, 최소 6 초과 소리가 없으면), 잠든 동안 0.2초(3200샘플) 묶음 읽기, 0.5초(8000 float) 프리롤 링을 새 스트림에 그대로 되감아 재개.
+  - 충전 중(자동)이거나 끄기 상태면 기존 3.5.4 와 같이 2스레드로 동작합니다.
+- **호출 감도 2단 (`KwsModelConfig.kt · KwsModelManager.kt · SherpaKwsWakeEngine.kt`)**
+  - 작은 목소리(기본): 1.14 `soft.txt` 와 같은 `keywordsScore=2.4` · `keywordsThreshold=0.080`(`keywords.txt` 줄도 `:2.4 #0.080`).
+  - 기존: 3.5.4 그대로 `keywordsScore=2.0` · 민감도 슬라이더 기준 threshold(기본 0.75 → 0.125).
+  - 사용자 호출어("지니야" 등)는 기존처럼 `bpe.model` 로 그때그때 `keywords.txt` 를 만들어 씁니다.
+- **1.14 호출부 캡처 (`LeadIn.kt · CommandEnd.kt · ShortResult.kt · QuietCommand.kt · WakeCaptureHost.kt` 신규)**
+  - 호출 감지 뒤 엔진을 멈추지 않고 마이크를 그대로 둔 채 **"네, 말씀하세요."** 안내를 들려 주고, 안내 동안 최근 **160ms(`LeadIn`)** 를 보관해 명령 첫머리에 이어 붙입니다.
+  - 실시간 `QuietCommand` → `CommandEnd`(20초 상한 · 문장 종료+1.2초 · 무음 2초 · 신호 후 무음 · 9초 결과 없음) → 결과가 짧으면 `ShortResult.check` → 원음 재인식(2차) → 구간별 음량 보정(3차) → `ShortResult.choose` 로 고릅니다.
+  - 한국어 모델(약 132MB · `SherpaModelManager`)이 있을 때만 이 경로를 쓰고, 없거나 모델을 열지 못하면 **기존 SpeechRecognizer 경로 그대로** 동작합니다. 연속 대화의 후속 문장은 안내 없이 160ms 프리롤로 바로 받습니다.
+  - 중지·취소·오류 때 `AudioRecord` · `OnlineStream` · `KeywordSpotter` · `OnlineRecognizer` 를 모두 finally/release 에서 해제하고, 엔진이 결과를 넘기고 결정을 기다리는 구간은 `captureLock`/`stop()` 으로 즉시 깨웁니다(누수·중복 열기 방지).
+- **자동 주소 전환 (선택 · 기본 꺼짐) (`AutoUrl.kt · AutoUrlPolicy.kt` 신규)**
+  - 설정: 자동 주소 전환 스위치(기본 꺼짐) · 내부 주소(예 `http://192.168.0.10:8095`) · 외부 주소(예 `https://myhome8095.duckdns.org`).
+  - 켜면 **앱 시작 · 서비스 시작 · 네트워크 변경(`ConnectivityManager.NetworkCallback` onAvailable/onLost)** 때만 내부 `/health` 를 **1초 제한**으로 한 번 확인해(계속 폴링 안 함) 성공하면 내부, 실패하면 외부 주소를 씁니다. 선택한 주소는 캐시합니다.
+  - 끄면(기본) 지금 쓰는 단일 '8095 주소' 그대로 — 보조폰은 아무 설정도 바꾸지 않아도 3.5.4 와 동일하게 동작합니다.
+- `versionCode = 48`, `versionName = "3.5.5-wake114-eco"` — 같은 고정 서명 키(`jini-release.jks`)로 덮어쓰기 설치.
+- 수치 검증: `checks/Wake114Test.kt`(신규) + `checks/VoiceDiagnosticTest.kt` + `checks/QuietWakePolicyTest.kt` ALL PASS.
+
+---
+
 ## v3.5.4-safety-guard 변경 (2026-12-30 · `versionCode 47`) — GPT 상속 확인창 + 재조회 실패 보호 ([P1] 최소 수정)
 
 > v3.5.3-safe-fix(`00ecf41`) 전체가 그대로 들어 있습니다. 조용한 방 호출(`QuietWakePolicy.kt` · `SherpaKwsWakeEngine.kt` · `DocumentName.java`)과

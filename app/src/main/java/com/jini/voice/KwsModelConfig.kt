@@ -41,6 +41,38 @@ object KwsModelConfig {
     /** keywords.txt 한 줄에 붙는 키워드 가산점(boosting score) — 로컬 TTS 시뮬레이션에서 가장 안정적이었던 2.0 */
     const val KEYWORD_BOOST = 2.0f
 
+    // ── v3.5.5-wake114-eco: 1.14 호출 감도 2단 ──
+    /** 호출 감도 '작은 목소리' (1.14 soft.txt `:2.4 #0.080` 그대로) */
+    const val WAKE_SENS_SOFT = "soft"
+    /** 호출 감도 '기존' (1.14 keywords.txt `:2.0 #0.125` · 민감도 슬라이더 사용) */
+    const val WAKE_SENS_STANDARD = "standard"
+    /** 작은 목소리 모드 키워드 가산점 */
+    const val SOFT_KEYWORD_BOOST = 2.4f
+    /** 작은 목소리 모드 문턱값 */
+    const val SOFT_THRESHOLD = 0.080f
+    /** 기존 모드 키워드 가산점 (v3.1~v3.5.4 그대로) */
+    const val STANDARD_KEYWORD_BOOST = KEYWORD_BOOST
+    /** 기존 모드 기본 문턱값 (민감도 0.75 → 0.125) */
+    const val STANDARD_DEFAULT_THRESHOLD = 0.125f
+
+    fun wakeSensitivityLabel(level: String): String =
+        if (level == WAKE_SENS_STANDARD) "기존 (2.0 · 0.125)" else "작은 목소리 (2.4 · 0.080)"
+
+    fun isStandardWakeSensitivity(level: String): Boolean =
+        level == WAKE_SENS_STANDARD || level == "standard"
+
+    /** 호출 감도 단계 → 키워드 가산점 (soft 2.4 / standard 2.0) */
+    fun boostForWakeSensitivity(level: String): Float =
+        if (level == WAKE_SENS_STANDARD) STANDARD_KEYWORD_BOOST else SOFT_KEYWORD_BOOST
+
+    /**
+     * 호출 감도 단계 → KeywordSpotter 문턱값.
+     *  - soft(작은 목소리, 기본): 1.14 와 같이 문턱값 0.080 고정 (민감도 슬라이더는 기존 모드에서만 사용)
+     *  - standard(기존): 민감도 슬라이더 식 그대로 (기본 0.75 → 0.125)
+     */
+    fun thresholdForWakeSensitivity(level: String, sliderSensitivity: Float): Float =
+        if (level == WAKE_SENS_STANDARD) thresholdForSensitivity(sliderSensitivity) else SOFT_THRESHOLD
+
     /**
      * 민감도 슬라이더(0.10 엄격 ~ 0.90 관대, 기본 0.75) → KeywordSpotter 문턱값(threshold)
      *   0.10 → 0.45 · 0.75(기본) → 0.125 · 0.90 → 0.075

@@ -1,17 +1,31 @@
 package com.jini.voice
 
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.os.BatteryManager
+import android.os.Build
 import android.os.SystemClock
+import com.k2fsa.sherpa.onnx.EndpointConfig
+import com.k2fsa.sherpa.onnx.EndpointRule
 import com.k2fsa.sherpa.onnx.FeatureConfig
 import com.k2fsa.sherpa.onnx.KeywordSpotter
 import com.k2fsa.sherpa.onnx.KeywordSpotterConfig
 import com.k2fsa.sherpa.onnx.OnlineModelConfig
+import com.k2fsa.sherpa.onnx.OnlineRecognizer
+import com.k2fsa.sherpa.onnx.OnlineRecognizerConfig
 import com.k2fsa.sherpa.onnx.OnlineStream
 import com.k2fsa.sherpa.onnx.OnlineTransducerModelConfig
+import java.util.Arrays
 import java.util.Locale
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.locks.ReentrantLock
+import java.util.regex.Pattern
 import kotlin.math.sqrt
 
 /**
@@ -26,6 +40,15 @@ import kotlin.math.sqrt
  *  - v3.5.1-quiet-wake: 조용한 방(배경 RMS<150, TV OFF) 구간에서만 PCM 입력 정규화 기준 완화(6800)
  *      + 발화 프레임 소프트 게인(최대 4배·피크 클리핑 방지) + dB 게이트 2.0dB 완화 + 피크 하한 완화.
  *      배경 RMS ≥ 150(시끄러운 방/TV ON)과 5초 학습 전 구간은 v3.5.0 과 동일한 수식·판정을 쓴다(QuietWakePolicy).
+ *  - v3.5.5-wake114-eco (Jini-WakeCheck-1.14 호출부 이식):
+ *      · 배터리 절약 모드(StandbyGate): 배터리 사용 중(또는 항상) 1스레드 · 1.6초 조용하면 추론 중단 ·
+ *        잠든 동안 0.2초 묶음 읽기 · 0.5초 프리롤 링을 새 스트림에 되감아 재개. 전원 상태는
+ *        ACTION_BATTERY_CHANGED + ACTION_POWER_CONNECTED/DISCONNECTED 로 안전하게 추적(RECEIVER_NOT_EXPORTED).
+ *      · 호출 감도 2단: soft(작은 목소리 · 2.4 · 0.080, 기본) / standard(기존 · 2.0 · 민감도 슬라이더).
+ *      · 1.14 호출부 본문 캡처: "네, 말씀하세요." 안내 동안 마이크를 끊지 않고 LeadIn(160ms 프리롤) →
+ *        QuietCommand(실시간 → 원음 재인식 → 구간별 음량 보정 3단계) + CommandEnd(20초 상한 · 문장 종료 1.2초 ·
+ *        무음 2초 · 신호 후 무음 · 9초 결과 없음) + ShortResult. 한국어 모델(약 132MB)이 있을 때만 쓰고,
+ *        없으면 기존 SpeechRecognizer 대화 경로를 그대로 쓴다.
  *  - 무음 입력 재연결과 5초 단위 마이크 진단을 유지한다.
  *  - 마이크 레벨/상태는 LiveTranscriptBus 로도 발행 (실시간 자막·음량 오버레이)
  *  - 부팅 10초 대기 · WakeLock · 서비스 생명주기는 기존 VoiceService 그대로.
@@ -39,6 +62,7 @@ class SherpaKwsWakeEngine(
         const val SAMPLE_RATE = 16000
         private const val FRAME_SAMPLES = 1600 // 0.1초
         private const val NUM_THREADS = 2
+        private const val ECO_NUM_THREADS = 1
         private const val MAX_ACTIVE_PATHS = 6
         private const val NUM_TRAILING_BLANKS = 1
 
@@ -61,6 +85,24 @@ class SherpaKwsWakeEngine(
         /** 오버레이에 '듣는 중…' 을 띄우기 시작하는 최소 RMS */
         const val OVERLAY_ACTIVE_RMS = 400.0
 
+        // ── v3.5.5-wake114-eco: 1.14 호출부 상수 ──
+        /** 안내 문구 (1.14 prompt 와 동일) */
+        const val PROMPT_TEXT = "네, 말씀하세요."
+        /** 안내 TTS 최대 대기 (ms) */
+        private const val PROMPT_TIMEOUT_MS = 15000L
+        /** 캡처 종료 뒤 VoiceService 결정(다음 문장/대화 끝)을 기다리는 최대 시간 (ms) */
+        private const val CAPTURE_WAIT_MS = 120000L
+        /** 절전 잠든 동안 묶음 읽기 크기 — 0.2초(3200샘플) */
+        private const val ECO_BATCH_SAMPLES = 3200
+        /** 호출 대기 복귀 전 쉬는 시간 (1.14 와 동일) */
+        private const val AFTER_TURN_PAUSE_MS = 400L
+        /** 절전 상태 요약 로그 간격 */
+        private const val GATE_REPORT_INTERVAL_MS = 60000L
+        private const val REQUEST_NONE = 0
+        private const val REQUEST_NEXT_CAPTURE = 1
+        private const val REQUEST_STOP = 2
+        private const val REQUEST_TIMEOUT = 3
+
         // Estimate the noise floor from low-energy frames. The configured
         // dB margin is applied separately and can raise this minimum.
         // v3.5.1: 조용한 방(배경<150) 완화 계수만큼 100+2·amb → 80+amb 로 보간
@@ -79,11 +121,23 @@ class SherpaKwsWakeEngine(
             val idx = (n / 4).coerceIn(0, n - 1)
             return arr[idx]
         }
+
+        private val CLEAN_PATTERN: Pattern = Pattern.compile("^(?:네[,.!? ]*)?말씀 *하세요[,.!? ]*")
+
+        /** 1.14 clean: 앞의 "네, 말씀하세요." 꼬리를 지운다 */
+        fun cleanText(result: String): String =
+            CLEAN_PATTERN.matcher(result.trim()).replaceFirst("").trim()
     }
+
+    /** v3.5.5-wake114-eco: 1.14 호출부 캡처 결과를 VoiceService 로 넘기는 다리 (VoiceService 가 설정) */
+    var captureHost: WakeCaptureHost? = null
 
     private var spotter: KeywordSpotter? = null
     private var spotterKey: String = ""
     private var thread: Thread? = null
+
+    /** v3.5.5-wake114-eco: 1.14 명령 캡처용 한국어 인식기 (처음 캡처할 때 한 번만 로드) */
+    private var asr: OnlineRecognizer? = null
 
     @Volatile
     private var running = false
@@ -94,8 +148,21 @@ class SherpaKwsWakeEngine(
     @Volatile
     private var record: AudioRecord? = null
 
+    /** v3.5.5-wake114-eco: 전원 연결 여부 (ACTION_POWER_CONNECTED/DISCONNECTED + ACTION_BATTERY_CHANGED) */
+    @Volatile
+    private var plugged: Boolean = true
+
+    private var powerReceiver: BroadcastReceiver? = null
+
+    /** v3.5.5-wake114-eco: 캡처 결과를 기다리는 동안 VoiceService 결정(다음 문장/중지)을 받는 잠금 */
+    private val captureLock = ReentrantLock()
+    private val captureCond = captureLock.newCondition()
+    @Volatile
+    private var captureWaiting: Boolean = false
+    private var captureCommand: Int = REQUEST_NONE
+
     @Synchronized
-    private fun ensureSpotter(key: String, threshold: Float): KeywordSpotter {
+    private fun ensureSpotter(key: String, threshold: Float, boost: Float, threads: Int): KeywordSpotter {
         val existing = spotter
         if (existing != null && spotterKey == key) return existing
         if (!KwsModelManager.isReady(context)) {
@@ -118,13 +185,13 @@ class SherpaKwsWakeEngine(
                     joiner = KwsModelManager.joinerPath(context),
                 ),
                 tokens = KwsModelManager.tokensPath(context),
-                numThreads = NUM_THREADS,
+                numThreads = threads,
                 debug = false,
                 provider = "cpu",
             ),
             maxActivePaths = MAX_ACTIVE_PATHS,
             keywordsFile = KwsModelManager.keywordsPath(context),
-            keywordsScore = KwsModelConfig.KEYWORD_BOOST,
+            keywordsScore = boost,
             keywordsThreshold = threshold,
             numTrailingBlanks = NUM_TRAILING_BLANKS,
         )
@@ -135,9 +202,55 @@ class SherpaKwsWakeEngine(
             "KWS",
             "전용 호출어 모델 로드 완료 — " + KwsModelConfig.MODEL_NAME + " (int8 · " +
                 String.format(Locale.US, "%.1f", (SystemClock.elapsedRealtime() - t0) / 1000.0) +
-                "초 · 스레드 " + NUM_THREADS + " · threshold " + KwsModelConfig.formatThreshold(threshold) + ")"
+                "초 · 스레드 " + threads + " · boost " + String.format(Locale.US, "%.1f", boost) +
+                " · threshold " + KwsModelConfig.formatThreshold(threshold) + ")"
         )
         return created
+    }
+
+    /** v3.5.5-wake114-eco: 1.14 명령 캡처용 한국어 인식기(약 132MB 모델) — 없거나 실패하면 null */
+    @Synchronized
+    private fun ensureAsr(): OnlineRecognizer? {
+        val existing = asr
+        if (existing != null) return existing
+        if (!SherpaModelManager.isReady(context)) return null
+        return try {
+            val t0 = SystemClock.elapsedRealtime()
+            val config = OnlineRecognizerConfig(
+                featConfig = FeatureConfig(sampleRate = SAMPLE_RATE, featureDim = 80, dither = 0.0f),
+                modelConfig = OnlineModelConfig(
+                    transducer = OnlineTransducerModelConfig(
+                        encoder = SherpaModelManager.encoderPath(context),
+                        decoder = SherpaModelManager.decoderPath(context),
+                        joiner = SherpaModelManager.joinerPath(context),
+                    ),
+                    tokens = SherpaModelManager.tokensPath(context),
+                    numThreads = NUM_THREADS,
+                    debug = false,
+                    provider = "cpu",
+                    modelType = "zipformer",
+                ),
+                endpointConfig = EndpointConfig(
+                    rule1 = EndpointRule(false, 2.4f, 0.0f),
+                    rule2 = EndpointRule(true, 1.2f, 0.0f),
+                    rule3 = EndpointRule(false, 0.0f, 20.0f),
+                ),
+                enableEndpoint = true,
+                decodingMethod = "greedy_search",
+                maxActivePaths = 4,
+            )
+            val created = OnlineRecognizer(config = config)
+            asr = created
+            LogBus.add(
+                "인식",
+                "1.14 명령 인식 모델 로드 완료 — " + SherpaModelManager.MODEL_NAME + " (int8 · " +
+                    String.format(Locale.US, "%.1f", (SystemClock.elapsedRealtime() - t0) / 1000.0) + "초)"
+            )
+            created
+        } catch (t: Throwable) {
+            LogBus.add("인식", "1.14 명령 인식 모델을 열지 못했어요 · " + t.javaClass.simpleName + (t.message?.let { " " + it } ?: ""))
+            null
+        }
     }
 
     /** 설정에 따른 AudioRecord 입력 소스 (기본 MIC, 설정에서 VOICE_RECOGNITION 으로 변경 가능) */
@@ -153,6 +266,340 @@ class SherpaKwsWakeEngine(
     private fun fmt2(v: Float): String = String.format(Locale.US, "%.2f", v)
     private fun fmt1(v: Float): String = String.format(Locale.US, "%.1f", v)
 
+    /** ACTION_BATTERY_CHANGED 현재값으로 전원 연결 여부 확인 (1.14 external() 과 동일) */
+    private fun isPlugged(): Boolean {
+        return try {
+            val b = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+            b == null || b.getIntExtra(BatteryManager.EXTRA_PLUGGED, 1) != 0
+        } catch (t: Throwable) {
+            true
+        }
+    }
+
+    private fun registerPowerReceiver() {
+        try {
+            val r = object : BroadcastReceiver() {
+                override fun onReceive(c: Context?, i: Intent?) {
+                    val connected = Intent.ACTION_POWER_CONNECTED == i?.action
+                    plugged = connected
+                    if (running) LogBus.add("마이크", if (connected) "전원 연결" else "전원 분리")
+                }
+            }
+            val pf = IntentFilter(Intent.ACTION_POWER_CONNECTED)
+            pf.addAction(Intent.ACTION_POWER_DISCONNECTED)
+            if (Build.VERSION.SDK_INT >= 33) {
+                context.registerReceiver(r, pf, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                context.registerReceiver(r, pf)
+            }
+            powerReceiver = r
+        } catch (t: Throwable) {
+            LogBus.add("마이크", "전원 상태 수신 등록 실패 · " + t.javaClass.simpleName)
+        }
+    }
+
+    private fun unregisterPowerReceiver() {
+        val r = powerReceiver
+        powerReceiver = null
+        if (r != null) {
+            try {
+                context.unregisterReceiver(r)
+            } catch (t: Throwable) {
+                // 무시
+            }
+        }
+    }
+
+    /**
+     * v3.5.5-wake114-eco: VoiceService 가 다음 문장 캡처를 요청할 때 부른다 (메인 스레드).
+     * 엔진 스레드가 캡처 결과를 넘기고 결정을 기다리는 중일 때만 받아들인다.
+     */
+    fun captureNext(): Boolean {
+        captureLock.lock()
+        try {
+            if (!running || !captureWaiting) return false
+            captureCommand = REQUEST_NEXT_CAPTURE
+            captureWaiting = false
+            captureCond.signalAll()
+            return true
+        } finally {
+            captureLock.unlock()
+        }
+    }
+
+    private fun awaitCaptureCommand(timeoutMs: Long): Int {
+        captureLock.lock()
+        try {
+            if (!running) return REQUEST_STOP
+            captureWaiting = true
+            captureCommand = REQUEST_NONE
+            val deadline = SystemClock.elapsedRealtime() + timeoutMs
+            while (running) {
+                val left = deadline - SystemClock.elapsedRealtime()
+                if (left <= 0L) {
+                    captureWaiting = false
+                    return REQUEST_TIMEOUT
+                }
+                try {
+                    captureCond.await(Math.min(left, 200L), TimeUnit.MILLISECONDS)
+                } catch (e: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    captureWaiting = false
+                    return REQUEST_STOP
+                }
+                if (captureCommand == REQUEST_NEXT_CAPTURE) {
+                    captureWaiting = false
+                    return REQUEST_NEXT_CAPTURE
+                }
+            }
+            captureWaiting = false
+            return REQUEST_STOP
+        } finally {
+            captureLock.unlock()
+        }
+    }
+
+    /**
+     * 1.14 prompt(): "네, 말씀하세요." 안내를 트는 동안 마이크를 계속 읽어 LeadIn(최근 160ms)에 담고,
+     * 안내가 끝나면 그 꼬리를 돌려준다. 취소·실패면 null.
+     */
+    private fun promptAndLeadIn(host: WakeCaptureHost, mic: AudioRecord, mySession: Int): ShortArray? {
+        val done = CountDownLatch(1)
+        host.speakPrompt(PROMPT_TEXT) { done.countDown() }
+        val lead = LeadIn()
+        val frame = ShortArray(320)
+        val end = SystemClock.elapsedRealtime() + PROMPT_TIMEOUT_MS
+        while (running && session == mySession && SystemClock.elapsedRealtime() < end) {
+            val n = mic.read(frame, 0, frame.size)
+            if (n <= 0) throw IllegalStateException("안내 중 마이크 " + n)
+            lead.push(frame, n)
+            if (done.count == 0L) {
+                val tail = lead.take()
+                LogBus.add("호출어", "안내 완료 · 연속 입력 " + (tail.size / 16) + "ms")
+                return tail
+            }
+        }
+        if (running && session == mySession) {
+            LogBus.add("호출어", "안내 실패 · TTS 설정 확인")
+            host.cancelPrompt()
+        }
+        return null
+    }
+
+    /** 후속 문장 캡처 전 160ms 프리롤 (안내 TTS 없음 — 페이드 없이 그대로 이어 붙인다) */
+    private fun preRollLead(mic: AudioRecord, mySession: Int): ShortArray {
+        val lead = LeadIn()
+        val frame = ShortArray(320)
+        var total = 0
+        while (running && session == mySession && total < LeadIn.SAMPLES) {
+            val n = mic.read(frame, 0, frame.size)
+            if (n <= 0) throw IllegalStateException("명령 대기 중 마이크 " + n)
+            lead.push(frame, n)
+            total += n
+        }
+        return lead.take()
+    }
+
+    /**
+     * 1.14 capture() 이식 — 실시간 QuietCommand → CommandEnd 로 문장을 듣고,
+     * 짧은 결과(ShortResult.check)면 원음 재인식(2차) → 구간별 음량 보정(3차) → ShortResult.choose 로 고른다.
+     * 스트림(OnlineStream) 3개는 모두 finally 에서 해제한다.
+     */
+    private fun captureCommand(
+        host: WakeCaptureHost,
+        mic: AudioRecord,
+        a: OnlineRecognizer,
+        b: ShortArray,
+        ambient: Double,
+        lead: ShortArray,
+        fadeLead: Boolean,
+        mySession: Int
+    ): String {
+        val level = QuietCommand(ambient)
+        val s = a.createStream("")
+        try {
+            host.onCaptureInfo("문장을 듣고 있어요", 0.0, "")
+            LogBus.add("인식", "본문 듣기 · 1.14 QuietCommand (배경 " + String.format(Locale.US, "%.1f", level.ambient) + ")")
+            s.acceptWaveform(FloatArray(4800), SAMPLE_RATE)
+            val leadLen = lead.size
+            // 안내 꼬리(리드인)는 0.12→1.0 페이드로 이어 붙여 스피커 꼬리를 부드럽게 넘긴다 (1.14 와 동일).
+            if (leadLen > 0) {
+                val head = level.apply(lead, leadLen)
+                if (fadeLead) {
+                    for (j in head.indices) head[j] *= (0.12 + 0.88 * j / head.size).toFloat()
+                }
+                s.acceptWaveform(head, SAMPLE_RATE)
+                Arrays.fill(lead, 0)
+            }
+            val start = SystemClock.elapsedRealtime()
+            val end = CommandEnd()
+            var total = 0
+            var first = -1
+            var clipped = 0
+            var last = ""
+            while (running && session == mySession && SystemClock.elapsedRealtime() - start < 24000 && total < 320000) {
+                val n = mic.read(b, 0, b.size)
+                if (n <= 0) throw IllegalStateException("마이크 " + n)
+                for (j in 0 until n) if (Math.abs(b[j].toInt()) >= 32760) clipped++
+                val frame = level.apply(b, n)
+                if (first < 0 && level.lastRms >= Math.max(12.0, ambient * 1.8)) first = total / 16
+                total += n
+                s.acceptWaveform(frame, SAMPLE_RATE)
+                while (running && session == mySession && a.isReady(s)) a.decode(s)
+                val partial = cleanText(a.getResult(s).text)
+                val finish = end.feed(n, level.lastRms, level.ambient, partial.length, partial.isNotEmpty() && partial == last && a.isEndpoint(s))
+                last = partial
+                host.onCaptureInfo("문장 듣기 · 입력 " + Math.round(level.lastRms) + " · 인식 " + partial.length + "자", level.lastRms, partial)
+                if (finish) break
+            }
+            if (!running || session != mySession) return ""
+            try {
+                mic.stop()
+            } catch (t: Throwable) {
+                // 무시
+            }
+            LogBus.add(
+                "인식",
+                "수집 종료 · 포화 근접 " + clipped + "/" + total + " · " + end.reason + " · " + total / 16 +
+                    "ms · 신호 " + end.active / 16 + "ms · 0이 아닌 입력 " + end.nonzero / 16 + "ms · 최대 중간 결과 " + end.maxChars + "자"
+            )
+            s.acceptWaveform(FloatArray(12800), SAMPLE_RATE)
+            s.inputFinished()
+            while (running && session == mySession && a.isReady(s)) a.decode(s)
+            var result = cleanText(a.getResult(s).text)
+            val firstText = result
+            var secondText = ""
+            var thirdText = ""
+            LogBus.add(
+                "인식",
+                String.format(
+                    Locale.KOREA,
+                    "문장 보정 · 배경 %.1f · 최대 RMS %.1f · 최대 %.1f배 · 첫 신호 %s · 길이 %dms",
+                    level.ambient, level.maxRms, level.maxScale, if (first < 0) "미확인" else first.toString() + "ms", total / 16
+                )
+            )
+            val review = ShortResult.check(result, end.active)
+            if (running && session == mySession && review) {
+                LogBus.add("인식", "본문 재검사 · 최초 " + firstText.length + "자 · 신호 " + end.active / 16 + "ms")
+                val retry = level.retry(leadLen)
+                if (retry == null) {
+                    LogBus.add("인식", "재인식 생략 · " + level.skip)
+                } else {
+                    host.onCaptureInfo("문장 다시 인식 중", 0.0, "")
+                    LogBus.add("인식", String.format(Locale.KOREA, "문장 재인식 · 원음 기준 %.2f배", level.retryScale))
+                    val second = a.createStream("")
+                    try {
+                        second.acceptWaveform(FloatArray(4800), SAMPLE_RATE)
+                        var off = 0
+                        while (running && session == mySession && off < retry.size) {
+                            second.acceptWaveform(retry.copyOfRange(off, Math.min(retry.size, off + 1600)), SAMPLE_RATE)
+                            while (running && session == mySession && a.isReady(second)) a.decode(second)
+                            off += 1600
+                        }
+                        if (running && session == mySession) {
+                            second.acceptWaveform(FloatArray(12800), SAMPLE_RATE)
+                            second.inputFinished()
+                            while (running && session == mySession && a.isReady(second)) a.decode(second)
+                            secondText = cleanText(a.getResult(second).text)
+                            LogBus.add("인식", "재인식 결과 · " + secondText.length + "자")
+                        }
+                    } finally {
+                        Arrays.fill(retry, 0f)
+                        second.release()
+                    }
+                }
+            }
+            if (running && session == mySession && review && (firstText.isNotEmpty() || ShortResult.check(secondText, end.active))) {
+                val local = level.localRetry(leadLen)
+                if (local == null) {
+                    LogBus.add("인식", "구간 보정 생략 · 유효 신호 부족")
+                } else {
+                    host.onCaptureInfo("구간별 음량 보정 중", 0.0, "")
+                    val third = a.createStream("")
+                    try {
+                        third.acceptWaveform(FloatArray(4800), SAMPLE_RATE)
+                        var off = 0
+                        while (running && session == mySession && off < local.size) {
+                            third.acceptWaveform(local.copyOfRange(off, Math.min(local.size, off + 1600)), SAMPLE_RATE)
+                            while (running && session == mySession && a.isReady(third)) a.decode(third)
+                            off += 1600
+                        }
+                        if (running && session == mySession) {
+                            third.acceptWaveform(FloatArray(12800), SAMPLE_RATE)
+                            third.inputFinished()
+                            while (running && session == mySession && a.isReady(third)) a.decode(third)
+                            thirdText = cleanText(a.getResult(third).text)
+                            LogBus.add("인식", "구간 보정 결과 · " + thirdText.length + "자")
+                        }
+                    } finally {
+                        Arrays.fill(local, 0f)
+                        third.release()
+                    }
+                }
+            }
+            if (review && running && session == mySession) {
+                result = ShortResult.choose(firstText, secondText, thirdText)
+                if (firstText.isEmpty() && ShortResult.check(secondText, end.active) && ShortResult.letters(secondText).isNotEmpty()) {
+                    result = ShortResult.choose(secondText, "", thirdText)
+                }
+                LogBus.add(
+                    "인식",
+                    "본문 선택 · 최초 " + firstText.length + "자 · 재인식 " + secondText.length + "자 · 구간 " +
+                        thirdText.length + "자 · 최종 " + result.length + "자"
+                )
+            }
+            return result
+        } finally {
+            level.clear()
+            try {
+                if (mic.recordingState == AudioRecord.RECORDSTATE_RECORDING) mic.stop()
+            } catch (t: Throwable) {
+                // 무시
+            }
+            s.release()
+        }
+    }
+
+    /**
+     * 1.14 호출부 대화 캡처 루프 — 안내 → 캡처 → 결과 전달 → VoiceService 결정 대기 → (다음 문장 | 복귀).
+     * 반환: true = 호출 대기로 복귀, false = 엔진 중지(스레드 종료).
+     */
+    private fun runCaptureConversation(
+        host: WakeCaptureHost,
+        mic: AudioRecord,
+        asrEngine: OnlineRecognizer,
+        buf: ShortArray,
+        ambient: Double,
+        mySession: Int
+    ): Boolean {
+        var firstRound = true
+        while (running && session == mySession) {
+            val text: String
+            if (firstRound) {
+                val lead = promptAndLeadIn(host, mic, mySession)
+                if (!running || session != mySession) return false
+                text = if (lead == null) "" else captureCommand(host, mic, asrEngine, buf, ambient, lead, true, mySession)
+            } else {
+                if (mic.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
+                    mic.startRecording()
+                    if (mic.recordingState != AudioRecord.RECORDSTATE_RECORDING) throw IllegalStateException("마이크 재시작 실패")
+                }
+                val lead = preRollLead(mic, mySession)
+                if (!running || session != mySession) return false
+                text = captureCommand(host, mic, asrEngine, buf, ambient, lead, false, mySession)
+            }
+            firstRound = false
+            if (!running || session != mySession) return false
+            host.onCommandResult(text)
+            val cmd = awaitCaptureCommand(CAPTURE_WAIT_MS)
+            if (!running || session != mySession) return false
+            if (cmd == REQUEST_NEXT_CAPTURE) continue
+            LogBus.add("인식", "명령 캡처 뒤 요청이 없어 호출 대기로 돌아갑니다")
+            return true
+        }
+        return false
+    }
+
     override fun start() {
         stop()
         running = true
@@ -167,19 +614,31 @@ class SherpaKwsWakeEngine(
                     throw IllegalStateException("호출어가 비어 있어요 — 설정에서 호출어를 입력해 주세요")
                 }
                 val sensitivity = cfg.sensitivity
-                val threshold = KwsModelConfig.thresholdForSensitivity(sensitivity)
-                val kb = KwsModelManager.ensureKeywords(context, wakeWords, threshold)
+                // v3.5.5-wake114-eco: 호출 감도 2단 — soft(작은 목소리 · 2.4/0.080, 기본) / standard(기존 · 민감도 슬라이더)
+                val wakeSens = cfg.wakeSensitivity
+                val threshold = KwsModelConfig.thresholdForWakeSensitivity(wakeSens, sensitivity)
+                val boost = KwsModelConfig.boostForWakeSensitivity(wakeSens)
+                val kb = KwsModelManager.ensureKeywords(context, wakeWords, threshold, boost)
                 if (kb.skipped.isNotEmpty()) {
                     LogBus.add("KWS", "모델 어휘로 바꿀 수 없어 건너뛴 호출어: " + kb.skipped.joinToString(", "))
                 }
-                val key = kb.lines.joinToString("|") + "#" + KwsModelConfig.formatThreshold(threshold) +
-                    "#" + KwsModelConfig.KEYWORD_BOOST
-                val kws = ensureSpotter(key, threshold)
+                fun spotterKeyFor(threads: Int): String =
+                    kb.lines.joinToString("|") + "#" + KwsModelConfig.formatThreshold(threshold) + "#" +
+                        String.format(Locale.US, "%.1f", boost) + "#" + threads
+
                 val dbGateEnabled = cfg.dbGateEnabled
                 val dbGateDeltaDb = cfg.dbGateDeltaDb
                 val cooldownMs = (cfg.cooldownSec * 1000f).toLong()
+                val ecoMode = cfg.ecoMode
+                val host = captureHost
 
-                var st = kws.createStream()
+                // v3.5.5-wake114-eco: 전원 상태 (1.14 와 동일하게 이벤트 수신 + 현재값 조회)
+                registerPowerReceiver()
+                plugged = isPlugged()
+                var eco = Settings.ecoActive(ecoMode, plugged)
+                var kws = ensureSpotter(spotterKeyFor(if (eco) ECO_NUM_THREADS else NUM_THREADS), threshold, boost, if (eco) ECO_NUM_THREADS else NUM_THREADS)
+
+                var st: OnlineStream = kws.createStream()
                 stream = st
 
                 val source = audioSource()
@@ -222,8 +681,9 @@ class SherpaKwsWakeEngine(
                 LogBus.add(
                     "KWS",
                     "전용 호출어 대기 시작 — 호출어 " + wakeWords.size + "개(" + wakeWords.joinToString(", ") + ") → keywords.txt " +
-                        kb.lines.size + "줄 · 민감도 " + fmt2(sensitivity) + " (threshold " +
-                        KwsModelConfig.formatThreshold(threshold) + " · boost " + fmt1(KwsModelConfig.KEYWORD_BOOST) + ") · 쿨다운 " +
+                        kb.lines.size + "줄 · 민감도 " + fmt2(sensitivity) + " · 호출 감도 " +
+                        KwsModelConfig.wakeSensitivityLabel(wakeSens) + " (threshold " +
+                        KwsModelConfig.formatThreshold(threshold) + " · boost " + fmt1(boost) + ") · 쿨다운 " +
                         fmt1(cfg.cooldownSec) + "초 · dB 게이트 " +
                         (if (dbGateEnabled) {
                             "ON(+" + fmt1(dbGateDeltaDb) + "dB)"
@@ -234,10 +694,28 @@ class SherpaKwsWakeEngine(
                         QuietWakePolicy.QUIET_INPUT_FLOOR.toInt() + " · 게인 ≤" + fmt1(QuietWakePolicy.QUIET_BOOST_MAX.toFloat()) +
                         "배 · dB -" + fmt1(QuietWakePolicy.QUIET_DB_RELIEF.toFloat()) + "dB"
                 )
+                LogBus.add(
+                    "KWS",
+                    "배터리 절약 모드 · 설정 " + Settings.ecoModeLabel(ecoMode) + " · 지금 " +
+                        (if (eco) "절전 (1스레드 · 1.6초 조용 뒤 추론 중단 · 0.2초 묶음 · 0.5초 프리롤)" else "일반 (2스레드)")
+                )
+                LogBus.add(
+                    "KWS",
+                    if (host != null && SherpaModelManager.isReady(context)) {
+                        "1.14 호출부 사용 — 안내 \"네, 말씀하세요.\" + LeadIn 160ms + QuietCommand 3단계 + CommandEnd"
+                    } else {
+                        "1.14 명령 캡처 불가(한국어 모델 없음) — 기존 SpeechRecognizer 대화 경로 사용"
+                    }
+                )
                 ar.startRecording()
 
                 val frame = ShortArray(FRAME_SAMPLES)
                 val floats = FloatArray(FRAME_SAMPLES)
+                // v3.5.5-wake114-eco: 절전 잠든 동안 0.2초 묶음 읽기 버퍼
+                val batch = ShortArray(ECO_BATCH_SAMPLES)
+                var remaining = 0
+                val gate = StandbyGate()
+                var decodesLogged = SystemClock.elapsedRealtime()
 
                 // ── 배경 소음 창 (최근 5초, 25th percentile) ──
                 val rmsWindow = DoubleArray(AMBIENT_WINDOW_FRAMES)
@@ -269,6 +747,12 @@ class SherpaKwsWakeEngine(
                     utterCount = 0
                 }
 
+                fun resetAmbient() {
+                    for (i in 0 until AMBIENT_WINDOW_FRAMES) rmsWindow[i] = 0.0
+                    rmsWindowPos = 0
+                    rmsWindowCount = 0
+                }
+
                 fun utterRmsMax(): Double {
                     var m = 0.0
                     for (i in 0 until utterCount) if (utterRmsRing[i] > m) m = utterRmsRing[i]
@@ -286,6 +770,7 @@ class SherpaKwsWakeEngine(
                 var quietGain = 1.0
                 var lastWakeAt = 0L
                 var lastRejectLogAt = 0L
+                var captureDisabled = false
 
                 // ── [마이크] 볼륨 헬스 상태 ──
                 val startedAt = SystemClock.elapsedRealtime()
@@ -297,13 +782,50 @@ class SherpaKwsWakeEngine(
                 var zeroRetryAttempts = 0
                 var zeroGaveUp = false
 
-                while (running && session == mySession) {
-                    val n = ar.read(frame, 0, frame.size)
-                    // 블로킹 읽기가 빈 버퍼를 반환해도 서비스의 재시도 경로로 보낸다.
-                    if (n <= 0) {
-                        reported = true
-                        onError("마이크 읽기 오류 (" + n + ")")
-                        break
+                wakeLoop@ while (running && session == mySession) {
+                    // ── v3.5.5-wake114-eco: 절전(eco) 상태 전환 — 1스레드/2스레드·스트림 재생성 ──
+                    val wantedEco = Settings.ecoActive(ecoMode, plugged)
+                    val ecoChanged = wantedEco != eco
+                    if (ecoChanged) {
+                        LogBus.add("KWS", "절전 상태 전환 · " + gate.report(eco))
+                        try {
+                            st.release()
+                        } catch (t: Throwable) {
+                            // 무시
+                        }
+                        val threads = if (wantedEco) ECO_NUM_THREADS else NUM_THREADS
+                        kws = ensureSpotter(spotterKeyFor(threads), threshold, boost, threads)
+                        st = kws.createStream()
+                        stream = st
+                        eco = wantedEco
+                        remaining = 0
+                        LogBus.add("KWS", if (eco) "배터리 절전 · 1스레드" else "일반 · 2스레드")
+                    }
+
+                    // ── 읽기: 절전 잠든 동안 0.2초 묶음(3200) → 0.1초씩 반으로 나눠 처리 ──
+                    val n: Int
+                    if (remaining > 0) {
+                        n = remaining
+                        System.arraycopy(batch, FRAME_SAMPLES, frame, 0, n)
+                        remaining = 0
+                    } else if (eco && gate.asleep) {
+                        val got = ar.read(batch, 0, batch.size)
+                        if (got <= 0) {
+                            reported = true
+                            onError("마이크 읽기 오류 (" + got + ")")
+                            break@wakeLoop
+                        }
+                        n = Math.min(FRAME_SAMPLES, got)
+                        System.arraycopy(batch, 0, frame, 0, n)
+                        remaining = got - n
+                    } else {
+                        val got = ar.read(frame, 0, frame.size)
+                        if (got <= 0) {
+                            reported = true
+                            onError("마이크 읽기 오류 (" + got + ")")
+                            break@wakeLoop
+                        }
+                        n = got
                     }
 
                     var framePeak = 0
@@ -328,88 +850,195 @@ class SherpaKwsWakeEngine(
                     for (i in 0 until n) {
                         floats[i] = (frame[i] / divisor * safeGain).coerceIn(-1.0, 1.0).toFloat()
                     }
+                    val out = floats.copyOf(n)
                     if (framePeak > windowPeak) windowPeak = framePeak
                     pushFrame(frameRms, framePeak)
                     val ambientNow = currentAmbientRms()
                     val dbNow = relativeDb(frameRms, ambientNow)
 
-                    st.acceptWaveform(floats.copyOf(n), SAMPLE_RATE)
-                    while (kws.isReady(st)) {
-                        kws.decode(st)
-                        val result = kws.getResult(st)
-                        val kw = result.keyword.trim()
-                        if (kw.isEmpty()) continue
-
-                        val now = SystemClock.elapsedRealtime()
-                        val utterRms = utterRmsMax()
-                        val peak = utterPeakMax()
-                        val amb = currentAmbientRms()
-                        val deltaDb = relativeDb(utterRms, amb)
-                        val cooldownOk = lastWakeAt == 0L || now - lastWakeAt >= cooldownMs
-                        // v3.5.1: 조용한 방(배경<150) 완화 정책 · 시끄러운 방(≥150)은 v3.5.0 과 동일 판정
-                        val decision = QuietWakePolicy.decide(
-                            utterRms = utterRms,
-                            peak = peak,
-                            amb = amb,
-                            dbGateEnabled = dbGateEnabled,
-                            userDeltaDb = dbGateDeltaDb,
-                            minDeltaDb = Settings.MIN_DB_GATE_DELTA_DB,
-                            settled = rmsWindowCount >= AMBIENT_WINDOW_FRAMES,
-                            cooldownOk = cooldownOk
-                        )
-                        val quietRoom = decision.veryQuiet
-                        val quietZone = decision.quietZone
-                        val minRms = decision.minRms
-                        val effectiveDeltaDb = decision.effectiveDeltaDb
-                        val peakOk = decision.peakOk
-
-                        if (decision.pass) {
-                            lastWakeAt = now
-                            LiveTranscriptBus.onWakeDetected(kw, frameRms.toFloat(), dbNow.toFloat())
-                            LogBus.add(
-                                "호출어",
-                                "감지! \"" + kw + "\" (전용 호출어 KeywordSpotter) · 발화=" +
-                                    String.format(Locale.US, "%.0f", utterRms) + " · " +
-                                    String.format(Locale.US, "%+.1f", deltaDb) + "dB (배경=" +
-                                    String.format(Locale.US, "%.0f", amb) + " · 피크=" + peak + ")" +
-                                    (if (!dbGateEnabled) " · dB 게이트 꺼짐"
-                                    else if (quietRoom) " · 조용한 방 자동 통과"
-                                    else if (quietZone) " · 조용한 방 완화(+" + fmt1(effectiveDeltaDb) +
-                                        "dB · 최소 발화 " + minRms + " · 피크≥" + decision.peakFloor + ")"
-                                    else "") +
-                                    " · threshold " + KwsModelConfig.formatThreshold(threshold)
-                            )
-                            lastCommandAmbient = amb
-                            onText(kw, true, 100)
-                        } else {
-                            val why = when {
-                                !cooldownOk -> "쿨다운 (남은 " +
-                                    String.format(Locale.US, "%.1f", (cooldownMs - (now - lastWakeAt)) / 1000.0) + "초)"
-                                !peakOk -> "소리 너무 작음 (피크=" + peak + " < " + decision.peakFloor + ")"
-                                utterRms < minRms.toDouble() -> "발화 부족 (발화=" +
-                                    String.format(Locale.US, "%.0f", utterRms) + " < " + minRms + ", " +
-                                    String.format(Locale.US, "%+.1f", deltaDb) + "dB)"
-                                else -> "배경 대비 음량 부족 (" + String.format(Locale.US, "%+.1f", deltaDb) +
-                                    "dB < +" + fmt1(effectiveDeltaDb) + "dB, 배경=" + String.format(Locale.US, "%.0f", amb) + ")"
+                    // ── v3.5.5-wake114-eco: StandbyGate — 절전 잠든 프레임은 모델에 보내지 않는다 ──
+                    val send = gate.feed(eco, settled, frame, n, ambientBefore)
+                    if (send) {
+                        if (gate.asleep || ecoChanged) {
+                            try {
+                                st.release()
+                            } catch (t: Throwable) {
+                                // 무시
                             }
-                            if (now - lastRejectLogAt >= 1000L) {
-                                lastRejectLogAt = now
-                                LogBus.add("호출어", "후보 보류 \"" + kw + "\" — " + why)
+                            st = kws.createStream()
+                            stream = st
+                            val before = gate.resume()
+                            if (before.isNotEmpty()) st.acceptWaveform(before, SAMPLE_RATE)
+                        }
+                        st.acceptWaveform(out, SAMPLE_RATE)
+                        gate.submitted += n
+                    }
+                    gate.remember(out)
+
+                    if (send) {
+                        decode@ while (running && session == mySession && kws.isReady(st)) {
+                            kws.decode(st)
+                            gate.decodes++
+                            val result = kws.getResult(st)
+                            val kw = result.keyword.trim()
+                            if (kw.isEmpty()) continue
+
+                            val now = SystemClock.elapsedRealtime()
+                            val utterRms = utterRmsMax()
+                            val peak = utterPeakMax()
+                            val amb = currentAmbientRms()
+                            val deltaDb = relativeDb(utterRms, amb)
+                            val cooldownOk = lastWakeAt == 0L || now - lastWakeAt >= cooldownMs
+                            // v3.5.1: 조용한 방(배경<150) 완화 정책 · 시끄러운 방(≥150)은 v3.5.0 과 동일 판정
+                            val decision = QuietWakePolicy.decide(
+                                utterRms = utterRms,
+                                peak = peak,
+                                amb = amb,
+                                dbGateEnabled = dbGateEnabled,
+                                userDeltaDb = dbGateDeltaDb,
+                                minDeltaDb = Settings.MIN_DB_GATE_DELTA_DB,
+                                settled = rmsWindowCount >= AMBIENT_WINDOW_FRAMES,
+                                cooldownOk = cooldownOk
+                            )
+                            val quietRoom = decision.veryQuiet
+                            val quietZone = decision.quietZone
+                            val minRms = decision.minRms
+                            val effectiveDeltaDb = decision.effectiveDeltaDb
+                            val peakOk = decision.peakOk
+
+                            if (decision.pass) {
+                                lastWakeAt = now
+                                LiveTranscriptBus.onWakeDetected(kw, frameRms.toFloat(), dbNow.toFloat())
+                                LogBus.add(
+                                    "호출어",
+                                    "감지! \"" + kw + "\" (전용 호출어 KeywordSpotter) · 발화=" +
+                                        String.format(Locale.US, "%.0f", utterRms) + " · " +
+                                        String.format(Locale.US, "%+.1f", deltaDb) + "dB (배경=" +
+                                        String.format(Locale.US, "%.0f", amb) + " · 피크=" + peak + ")" +
+                                        (if (!dbGateEnabled) " · dB 게이트 꺼짐"
+                                        else if (quietRoom) " · 조용한 방 자동 통과"
+                                        else if (quietZone) " · 조용한 방 완화(+" + fmt1(effectiveDeltaDb) +
+                                            "dB · 최소 발화 " + minRms + " · 피크≥" + decision.peakFloor + ")"
+                                        else "") +
+                                        " · threshold " + KwsModelConfig.formatThreshold(threshold) +
+                                        " · boost " + fmt1(boost) + " · 호출 감도 " + KwsModelConfig.wakeSensitivityLabel(wakeSens) +
+                                        (if (eco) " · 절전 1스레드" else "")
+                                )
+                                lastCommandAmbient = amb
+                                val useCapture = host != null && !captureDisabled && SherpaModelManager.isReady(context)
+                                if (!useCapture) {
+                                    // 기존 3.5.4 경로: VoiceService.beginConversation (SpeechRecognizer)
+                                    onText(kw, true, 100)
+                                    kws.reset(st)
+                                    resetUtter()
+                                } else {
+                                    val accepted = try {
+                                        host!!.onWakeAccepted(kw, amb)
+                                    } catch (t: Throwable) {
+                                        LogBus.add("호출어", "1.14 호출 전달 실패 · " + t.javaClass.simpleName)
+                                        false
+                                    }
+                                    if (!accepted) {
+                                        kws.reset(st)
+                                        resetUtter()
+                                    } else {
+                                        remaining = 0
+                                        gate.reset()
+                                        resetUtter()
+                                        val asrEngine = ensureAsr()
+                                        if (asrEngine == null) {
+                                            captureDisabled = true
+                                            host!!.onCaptureUnavailable(kw, amb)
+                                            kws.reset(st)
+                                            if (!running || session != mySession) break@wakeLoop
+                                        } else {
+                                            var fault = false
+                                            try {
+                                                runCaptureConversation(host!!, ar, asrEngine, frame, amb, mySession)
+                                            } catch (t: Throwable) {
+                                                fault = true
+                                                if (running && session == mySession) {
+                                                    LogBus.add(
+                                                        "인식",
+                                                        "명령 캡처 오류 · " + t.javaClass.simpleName + (t.message?.let { " " + it } ?: "")
+                                                    )
+                                                }
+                                            }
+                                            if (!running || session != mySession) break@wakeLoop
+                                            if (fault) {
+                                                try {
+                                                    host!!.onCommandResult("")
+                                                } catch (t: Throwable) {
+                                                    // 무시
+                                                }
+                                            }
+                                            // 1.14: 응답 뒤 0.4초 쉬고 마이크·스트림을 새로 시작해 호출 대기 복귀
+                                            try {
+                                                if (ar.recordingState == AudioRecord.RECORDSTATE_RECORDING) ar.stop()
+                                            } catch (t: Throwable) {
+                                                // 무시
+                                            }
+                                            try {
+                                                Thread.sleep(AFTER_TURN_PAUSE_MS)
+                                            } catch (e: InterruptedException) {
+                                                Thread.currentThread().interrupt()
+                                            }
+                                            if (!running || session != mySession) break@wakeLoop
+                                            if (ar.recordingState != AudioRecord.RECORDSTATE_RECORDING) ar.startRecording()
+                                            try {
+                                                st.release()
+                                            } catch (t: Throwable) {
+                                                // 무시
+                                            }
+                                            st = kws.createStream()
+                                            stream = st
+                                            gate.reset()
+                                            remaining = 0
+                                            resetAmbient()
+                                            resetUtter()
+                                            quietGain = 1.0
+                                            zeroSinceAt = 0L
+                                            zeroRetryAttempts = 0
+                                            zeroGaveUp = false
+                                            windowPeak = 0
+                                            nextMicCheckAt = SystemClock.elapsedRealtime() + MIC_HEALTH_FIRST_DELAY_MS
+                                            LogBus.add("KWS", "호출 대기 복귀 · " + gate.report(eco))
+                                            break@wakeLoop
+                                        }
+                                    }
+                                }
+                            } else {
+                                val why = when {
+                                    !cooldownOk -> "쿨다운 (남은 " +
+                                        String.format(Locale.US, "%.1f", (cooldownMs - (now - lastWakeAt)) / 1000.0) + "초)"
+                                    !peakOk -> "소리 너무 작음 (피크=" + peak + " < " + decision.peakFloor + ")"
+                                    utterRms < minRms.toDouble() -> "발화 부족 (발화=" +
+                                        String.format(Locale.US, "%.0f", utterRms) + " < " + minRms + ", " +
+                                        String.format(Locale.US, "%+.1f", deltaDb) + "dB)"
+                                    else -> "배경 대비 음량 부족 (" + String.format(Locale.US, "%+.1f", deltaDb) +
+                                        "dB < +" + fmt1(effectiveDeltaDb) + "dB, 배경=" + String.format(Locale.US, "%.0f", amb) + ")"
+                                }
+                                if (now - lastRejectLogAt >= 1000L) {
+                                    lastRejectLogAt = now
+                                    LogBus.add("호출어", "후보 보류 \"" + kw + "\" — " + why)
+                                }
+                                kws.reset(st)
+                                resetUtter()
                             }
                         }
-                        kws.reset(st)
-                        resetUtter()
                     }
 
                     // 실시간 자막/음량 오버레이 (0.1초마다 — 리스너가 있을 때만 메인으로 전달됨)
-                    if (frameRms >= (if (ambientNow < QUIET_ROOM_RMS) maxOf(12.0, ambientNow * 1.8) else OVERLAY_ACTIVE_RMS)) {
-                        LiveTranscriptBus.updatePartial("듣는 중…", frameRms.toFloat(), dbNow.toFloat())
-                    } else {
-                        LiveTranscriptBus.updatePartial("", frameRms.toFloat(), dbNow.toFloat())
+                    if (!gate.asleep) {
+                        if (frameRms >= (if (ambientNow < QUIET_ROOM_RMS) maxOf(12.0, ambientNow * 1.8) else OVERLAY_ACTIVE_RMS)) {
+                            LiveTranscriptBus.updatePartial("듣는 중…", frameRms.toFloat(), dbNow.toFloat())
+                        } else {
+                            LiveTranscriptBus.updatePartial("", frameRms.toFloat(), dbNow.toFloat())
+                        }
                     }
 
                     // ── v1.5: 소리 입력 0 자동 재연결 ──
-                    val now = SystemClock.elapsedRealtime()
+                    val now2 = SystemClock.elapsedRealtime()
                     if (framePeak > 0) {
                         zeroSinceAt = 0L
                         if (zeroRetryAttempts > 0) {
@@ -418,9 +1047,9 @@ class SherpaKwsWakeEngine(
                         }
                         zeroGaveUp = false
                     } else {
-                        if (zeroSinceAt == 0L) zeroSinceAt = now
+                        if (zeroSinceAt == 0L) zeroSinceAt = now2
                         if (!zeroGaveUp) {
-                            val zeroFor = now - zeroSinceAt
+                            val zeroFor = now2 - zeroSinceAt
                             val waitMs = when (zeroRetryAttempts) {
                                 0 -> ZERO_MIC_WAIT_FIRST_MS
                                 1 -> ZERO_MIC_WAIT_SECOND_MS
@@ -456,12 +1085,12 @@ class SherpaKwsWakeEngine(
                                     } catch (e: InterruptedException) {
                                         Thread.currentThread().interrupt()
                                     }
-                                    if (!running || session != mySession) break
+                                    if (!running || session != mySession) break@wakeLoop
                                     val fresh = openMic()
                                     if (fresh == null) {
                                         reported = true
                                         onError("마이크를 다시 열 수 없어요 (다른 앱이 마이크를 쓰고 있거나 권한이 없어요)")
-                                        break
+                                        break@wakeLoop
                                     }
                                     ar = fresh
                                     record = fresh
@@ -469,6 +1098,8 @@ class SherpaKwsWakeEngine(
                                     quietGain = 1.0
                                     resetUtter()
                                     windowPeak = 0
+                                    remaining = 0
+                                    gate.reset()
                                     zeroSinceAt = SystemClock.elapsedRealtime()
                                     nextMicCheckAt = zeroSinceAt + MIC_HEALTH_FIRST_DELAY_MS
                                     LogBus.add(
@@ -476,7 +1107,7 @@ class SherpaKwsWakeEngine(
                                         "입력 다시 시작 — " + audioSourceLabel() + " 16kHz 모노 (자동 재연결 " +
                                             zeroRetryAttempts + "/" + ZERO_MIC_MAX_ATTEMPTS + ")"
                                     )
-                                    continue
+                                    continue@wakeLoop
                                 }
                             }
                         }
@@ -484,7 +1115,7 @@ class SherpaKwsWakeEngine(
 
                     // Check between decoder iterations on the audio worker.
                     // Only replace after a loud interval ends on a quieter frame.
-                    if (now >= nextMicCheckAt) {
+                    if (now2 >= nextMicCheckAt) {
                         val tag = if (framePeak < 250 && windowPeak >= 3500) {
                             val next = kws.createStream()
                             st.release()
@@ -495,8 +1126,13 @@ class SherpaKwsWakeEngine(
                             "마이크"
                         }
                         LogBus.add(tag, "정상 (피크=" + windowPeak + ")")
+                        if (now2 - decodesLogged >= GATE_REPORT_INTERVAL_MS) {
+                            decodesLogged = now2
+                            plugged = isPlugged()
+                            LogBus.add("KWS", gate.report(eco) + " · " + (if (plugged) "전원 연결" else "배터리"))
+                        }
                         windowPeak = 0
-                        nextMicCheckAt = now + MIC_HEALTH_INTERVAL_MS
+                        nextMicCheckAt = now2 + MIC_HEALTH_INTERVAL_MS
                     }
                 }
             } catch (err: Throwable) {
@@ -522,6 +1158,7 @@ class SherpaKwsWakeEngine(
                 } catch (t: Throwable) {
                     // 무시
                 }
+                unregisterPowerReceiver()
                 if (running && session == mySession && !reported) {
                     onError("호출어 스레드가 예기치 않게 멈췄어요")
                 }
@@ -532,13 +1169,21 @@ class SherpaKwsWakeEngine(
         worker.start()
     }
 
-    /** 마이크·스트림만 정리하고 모델(KeywordSpotter)은 메모리에 남긴다. */
-    @Volatile var lastCommandAmbient: Double = -1.0
+    @Volatile
+    var lastCommandAmbient: Double = -1.0
         private set
 
     override fun stop() {
         running = false
         session++
+        captureLock.lock()
+        try {
+            captureCommand = REQUEST_STOP
+            captureWaiting = false
+            captureCond.signalAll()
+        } finally {
+            captureLock.unlock()
+        }
         val ar = record
         if (ar != null) {
             try {
@@ -556,6 +1201,7 @@ class SherpaKwsWakeEngine(
                 Thread.currentThread().interrupt()
             }
         }
+        unregisterPowerReceiver()
         LiveTranscriptBus.clear()
     }
 
@@ -570,6 +1216,12 @@ class SherpaKwsWakeEngine(
             }
             spotter = null
             spotterKey = ""
+            try {
+                asr?.release()
+            } catch (t: Throwable) {
+                // 무시
+            }
+            asr = null
         }
     }
 

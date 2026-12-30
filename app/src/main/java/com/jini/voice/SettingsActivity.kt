@@ -90,6 +90,19 @@ class SettingsActivity : AppCompatActivity() {
     private lateinit var tvGptOpenAi: TextView
     private lateinit var swGptBypass: SwitchCompat
     private lateinit var tvGptBypassState: TextView
+
+    // v3.5.5-wake114-eco: 1.14 호출부 설정 (호출 감도 2단 · 배터리 절약 · 자동 주소 전환)
+    private lateinit var rgWakeSensitivity: RadioGroup
+    private lateinit var rbWakeSensSoft: RadioButton
+    private lateinit var rbWakeSensStandard: RadioButton
+    private lateinit var rgEcoMode: RadioGroup
+    private lateinit var rbEcoAuto: RadioButton
+    private lateinit var rbEcoOn: RadioButton
+    private lateinit var rbEcoOff: RadioButton
+    private lateinit var swAutoUrl: SwitchCompat
+    private lateinit var etInternalUrl: EditText
+    private lateinit var etExternalUrl: EditText
+    private lateinit var tvAutoUrlStatus: TextView
     private var gptBusy = false
     private var gptBypassSupported = false
     private var gptCfg: JSONObject? = null
@@ -178,6 +191,18 @@ class SettingsActivity : AppCompatActivity() {
         swGptBypass = findViewById(R.id.swGptBypass)
         tvGptBypassState = findViewById(R.id.tvGptBypassState)
 
+        rgWakeSensitivity = findViewById(R.id.rgWakeSensitivity)
+        rbWakeSensSoft = findViewById(R.id.rbWakeSensSoft)
+        rbWakeSensStandard = findViewById(R.id.rbWakeSensStandard)
+        rgEcoMode = findViewById(R.id.rgEcoMode)
+        rbEcoAuto = findViewById(R.id.rbEcoAuto)
+        rbEcoOn = findViewById(R.id.rbEcoOn)
+        rbEcoOff = findViewById(R.id.rbEcoOff)
+        swAutoUrl = findViewById(R.id.swAutoUrl)
+        etInternalUrl = findViewById(R.id.etInternalUrl)
+        etExternalUrl = findViewById(R.id.etExternalUrl)
+        tvAutoUrlStatus = findViewById(R.id.tvAutoUrlStatus)
+
         loadValues()
         bindListeners()
         loading = false
@@ -215,6 +240,17 @@ class SettingsActivity : AppCompatActivity() {
         // v1.8: TV 대비 데시벨 기준 슬라이더 — 2.0dB ~ 15.0dB, 0.5dB 단위 (max=26, value = 2.0f + progress * 0.5f)
         sbDbGateDelta.max = 26
         sbDbGateDelta.progress = Math.round((Settings.dbGateDeltaDb(this) - 2.0f) / 0.5f).coerceIn(0, 26)
+        // v3.5.5-wake114-eco: 호출 감도 · 배터리 절약 · 자동 주소 전환
+        if (Settings.wakeSensitivity(this) == Settings.WAKE_SENS_STANDARD) rbWakeSensStandard.isChecked = true else rbWakeSensSoft.isChecked = true
+        when (Settings.ecoMode(this)) {
+            Settings.ECO_MODE_ON -> rbEcoOn.isChecked = true
+            Settings.ECO_MODE_OFF -> rbEcoOff.isChecked = true
+            else -> rbEcoAuto.isChecked = true
+        }
+        swAutoUrl.isChecked = Settings.autoUrlEnabled(this)
+        etInternalUrl.setText(Settings.internalUrl(this))
+        etExternalUrl.setText(Settings.externalUrl(this))
+        updateAutoUrlStatus()
         updateSliderLabels()
     }
 
@@ -431,12 +467,64 @@ class SettingsActivity : AppCompatActivity() {
         }
         etGptDailyLimit.doAfterTextChanged { if (!loading) updateGptBypassStateText() }
         etGptHourlyLimit.doAfterTextChanged { if (!loading) updateGptBypassStateText() }
+
+        // ── v3.5.5-wake114-eco: 1.14 호출부 설정 ──
+        rgWakeSensitivity.setOnCheckedChangeListener { _, checkedId ->
+            if (!loading) {
+                val value = if (checkedId == R.id.rbWakeSensStandard) Settings.WAKE_SENS_STANDARD else Settings.WAKE_SENS_SOFT
+                Settings.setWakeSensitivity(this, value)
+                configDirty = true // 닫을 때 VoiceService.reload → 호출어 엔진이 새 감도로 다시 시작
+                updateSliderLabels()
+            }
+        }
+        rgEcoMode.setOnCheckedChangeListener { _, checkedId ->
+            if (!loading) {
+                val value = when (checkedId) {
+                    R.id.rbEcoOn -> Settings.ECO_MODE_ON
+                    R.id.rbEcoOff -> Settings.ECO_MODE_OFF
+                    else -> Settings.ECO_MODE_AUTO
+                }
+                Settings.setEcoMode(this, value)
+                configDirty = true // 닫을 때 VoiceService.reload → 호출어 엔진이 새 절전 설정으로 다시 시작
+            }
+        }
+        swAutoUrl.setOnCheckedChangeListener { _, checked ->
+            if (!loading) {
+                Settings.setAutoUrlEnabled(this, checked)
+                AutoUrl.reset()
+                configDirty = true // 닫을 때 VoiceService.reload → 자동 주소 재확인 시작
+                updateAutoUrlStatus()
+            }
+        }
+        etInternalUrl.doAfterTextChanged {
+            if (!loading) {
+                Settings.setInternalUrl(this, it?.toString().orEmpty())
+                AutoUrl.reset()
+                configDirty = true
+            }
+        }
+        etExternalUrl.doAfterTextChanged {
+            if (!loading) {
+                Settings.setExternalUrl(this, it?.toString().orEmpty())
+                AutoUrl.reset()
+                configDirty = true
+            }
+        }
+    }
+
+    /** v3.5.5-wake114-eco: 자동 주소 전환 현재 상태 문구 */
+    private fun updateAutoUrlStatus() {
+        tvAutoUrlStatus.text = "자동 주소 전환: " + AutoUrl.describe(this)
     }
 
     private fun updateSliderLabels() {
         val sens = 0.1f + sbSensitivity.progress * 0.01f
+        val wakeSens = if (rbWakeSensStandard.isChecked) Settings.WAKE_SENS_STANDARD else Settings.WAKE_SENS_SOFT
         tvSensitivity.text = "민감도: " + String.format(Locale.US, "%.2f", sens) +
-            (if (rbWakeKws.isChecked) "  (전용 호출어 문턱값 " + String.format(Locale.US, "%.3f", KwsModelConfig.thresholdForSensitivity(sens)) + ")" else "")
+            (if (rbWakeKws.isChecked) {
+                if (wakeSens == Settings.WAKE_SENS_STANDARD) "  (전용 호출어 문턱값 " + String.format(Locale.US, "%.3f", KwsModelConfig.thresholdForSensitivity(sens)) + ")"
+                else "  (호출 감도: 작은 목소리 · 문턱값 " + String.format(Locale.US, "%.3f", KwsModelConfig.SOFT_THRESHOLD) + " · 가산점 " + String.format(Locale.US, "%.1f", KwsModelConfig.SOFT_KEYWORD_BOOST) + ")"
+            } else "")
         tvCooldown.text = "쿨다운: " + String.format(Locale.US, "%.1f", 1.0f + sbCooldown.progress * 0.5f) + "초"
         tvTtsRate.text = "TTS 속도: " + String.format(Locale.US, "%.1f", 0.5f + sbTtsRate.progress * 0.1f) + "배"
         // v1.8: 실시간 라벨 — TV 대비 데시벨 기준: +6.5dB
@@ -449,6 +537,7 @@ class SettingsActivity : AppCompatActivity() {
         if (!modelBusy) refreshModelStatus()
         if (!kwsBusy) refreshKwsModelStatus()
         refreshOverlayPermStatus()
+        updateAutoUrlStatus()
         val perm = hasOverlayPermission()
         if (lastOverlayPerm == false && perm && Settings.overlayEnabled(this) && AppState.serviceRunning) {
             VoiceService.reload(this) // 권한을 켜고 돌아오면 오버레이를 바로 띄운다
@@ -904,7 +993,7 @@ class SettingsActivity : AppCompatActivity() {
 
     private fun loadGptConfigFromServer(auto: Boolean = false) {
         if (gptBusy) return
-        val baseUrl = Settings.baseUrl(this)
+        val baseUrl = AutoUrl.effectiveBaseUrl(this)
         val token = Settings.token(this)
         setGptBusy(true)
         tvGptStatus.text = if (auto) "8095 서버 설정을 확인하는 중…" else "8095에서 GPT 설정을 불러오는 중…"
@@ -1002,7 +1091,7 @@ class SettingsActivity : AppCompatActivity() {
 
     private fun doSaveGptConfig(patch: JSONObject) {
         if (gptBusy) return
-        val baseUrl = Settings.baseUrl(this)
+        val baseUrl = AutoUrl.effectiveBaseUrl(this)
         val token = Settings.token(this)
         setGptBusy(true)
         tvGptStatus.text = "8095에 저장하는 중…"

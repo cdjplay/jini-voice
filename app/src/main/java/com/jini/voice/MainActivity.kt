@@ -128,6 +128,8 @@ class MainActivity : AppCompatActivity() {
 
         renderState()
         renderLog()
+        // v3.5.5-wake114-eco: 자동 주소 전환(켜져 있을 때만) — 앱 시작 때 한 번 내부 /health 확인
+        AutoUrl.refreshAsync(applicationContext, "앱 시작")
         if (savedInstanceState==null && (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) == 0) {
             media.receive(intent)
         }
@@ -241,11 +243,15 @@ class MainActivity : AppCompatActivity() {
         }
         val token = if (cfg.token.isBlank()) "없음" else "설정됨"
         val words = if (cfg.wakeWords.isEmpty()) "없음" else cfg.wakeWords.joinToString(", ")
+        val autoUrl = if (cfg.autoUrlEnabled) "자동 전환 · " + AutoUrl.describe(this) else "꺼짐"
         configSummary.text = "8095: " + cfg.baseUrl +
+            "\n자동 주소 전환: " + autoUrl +
             "\n토큰: " + token +
             "\n호출어: " + words +
             "\n호출 방식: " + (if (kwsMode) "전용 호출어 (KeywordSpotter · 약 8.9MB · v3.1-kws)" else "자유 받아쓰기 (OnlineRecognizer · 약 132MB)") +
             "\n엔진: " + (if (kwsMode) "sherpa-onnx KeywordSpotter (ko-kws-zipformer-tiny int8)" else "sherpa-onnx streaming-zipformer-korean (int8)") +
+            "\n호출 감도: " + KwsModelConfig.wakeSensitivityLabel(cfg.wakeSensitivity) +
+            " · 배터리 절약: " + Settings.ecoModeLabel(cfg.ecoMode) +
             "\n모델: " + model +
             "\n실시간 자막 오버레이: " + overlay
     }

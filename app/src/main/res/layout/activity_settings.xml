@@ -64,6 +64,146 @@
 
         <!-- 2. 호출어 -->
         </LinearLayout>
+        <!-- v3.5.5-wake114-eco: 1.14 호출부(호출 감도 2단 · 배터리 절약 모드) + 자동 주소 전환 -->
+<LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="14dp"  android:orientation="vertical" android:gravity="center_vertical" android:padding="16dp" android:background="@drawable/surface_jini">
+<TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:text="호출·절전 (1.14 호출부)"
+            android:textColor="@color/section_title"
+            android:textSize="16sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="10dp"
+            android:text="호출 감도"
+            android:textColor="@color/text_main"
+            android:textSize="14sp" />
+
+        <RadioGroup
+            android:id="@+id/rgWakeSensitivity"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical">
+
+            <RadioButton
+                android:id="@+id/rbWakeSensSoft"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="작은 목소리 (기본 · 2.4 / 0.080)" />
+
+            <RadioButton
+                android:id="@+id/rbWakeSensStandard"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="기존 (2.0 / 0.125 · 민감도 슬라이더 사용)" />
+        </RadioGroup>
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="작은 목소리는 1.14 호출 시험과 같은 값(가산점 2.4 · 문턱값 0.080)으로 작은 목소리도 잘 잡아요. 기존은 지금 쓰시던 3.5.4 값(가산점 2.0 · 민감도 슬라이더) 그대로예요."
+            android:textColor="@color/text_muted"
+            android:textSize="12sp" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:text="배터리 절약 모드"
+            android:textColor="@color/text_main"
+            android:textSize="14sp" />
+
+        <RadioGroup
+            android:id="@+id/rgEcoMode"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical">
+
+            <RadioButton
+                android:id="@+id/rbEcoAuto"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="자동 (배터리 사용 시 절전 · 기본)" />
+
+            <RadioButton
+                android:id="@+id/rbEcoOn"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="항상 켜기" />
+
+            <RadioButton
+                android:id="@+id/rbEcoOff"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="끄기" />
+        </RadioGroup>
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="절전이 켜지면(배터리 사용 중 또는 항상) 호출어 엔진을 1스레드로 돌리고, 1.6초 넘게 조용하면 추론을 멈춰요. 잠든 동안에는 0.2초씩 묶어 읽으며 0.5초 프리롤을 채워 두고, 소리가 들리면 그 0.5초를 그대로 이어 붙여 바로 깨어요. 충전 중(자동)은 기존처럼 2스레드로 동작해요."
+            android:textColor="@color/text_muted"
+            android:textSize="12sp" />
+
+        <androidx.appcompat.widget.SwitchCompat
+            android:id="@+id/swAutoUrl"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="14dp"
+            android:text="자동 주소 전환 (집 Wi-Fi ↔ 외부 DuckDNS · 기본 꺼짐)" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="내부 주소 (집 Wi-Fi 안 · 예: http://192.168.0.10:8095)"
+            android:textColor="@color/text_muted"
+            android:textSize="13sp" />
+
+        <EditText
+            android:id="@+id/etInternalUrl"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:hint="http://192.168.x.x:8095"
+            android:inputType="textUri"
+            android:textSize="16sp" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="10dp"
+            android:text="외부 주소 (밖 · 예: https://myhome8095.duckdns.org)"
+            android:textColor="@color/text_muted"
+            android:textSize="13sp" />
+
+        <EditText
+            android:id="@+id/etExternalUrl"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:hint="https://myhome8095.duckdns.org"
+            android:inputType="textUri"
+            android:textSize="16sp" />
+
+        <TextView
+            android:id="@+id/tvAutoUrlStatus"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:text="자동 주소 전환: 꺼짐"
+            android:textColor="@color/text_main"
+            android:textSize="14sp" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="켜면 앱 시작 · 서비스 시작 · 네트워크가 바뀔 때만 내부 /health 를 1초 제한으로 한 번 확인해요(계속 확인하지 않음). 집 Wi-Fi면 내부 주소, 아니면 외부 주소를 써요. 꺼져 있으면(기본) 위 '8095 주소'를 그대로 써서 보조폰은 아무것도 바꾸지 않아도 돼요."
+            android:textColor="@color/text_muted"
+            android:textSize="12sp" />
+
+        </LinearLayout>
         <!-- R11-HOTFIX6: 8095 GPT 스위치 설정 (스위치 3개 · 상한 3개 · 불러오기/프리셋/저장) -->
 <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="14dp"  android:orientation="vertical" android:gravity="center_vertical" android:padding="16dp" android:background="@drawable/surface_jini">
 <TextView

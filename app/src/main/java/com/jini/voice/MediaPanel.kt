@@ -152,7 +152,7 @@ class MediaPanel(private val a: MainActivity) : DefaultLifecycleObserver {
             isChecked=false
         }
         panel.addView(paidLast)
-        val selectedBase=Settings.baseUrl(a)
+        val selectedBase=AutoUrl.effectiveBaseUrl(a)
         val endpoint=runCatching { MediaEndpoint.resolve(selectedBase,"vision") }.getOrNull()
         if(endpoint?.protocol=="http") {
             panel.addView(TextView(a).apply {

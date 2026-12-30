@@ -8,6 +8,10 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -21,8 +25,10 @@ import android.speech.SpeechRecognizer
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import java.util.Locale
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 /**
  * AI음성비서 상시 대기 서비스
@@ -121,6 +127,11 @@ class VoiceService : Service() {
     private var paused = false
     private var conversation = false
     private var listeningActive = false
+    /** v3.5.5-wake114-eco: 현재 대화가 엔진 1.14 호출부(LeadIn·QuietCommand·CommandEnd) 캡처로 진행 중인가 */
+    private var captureConversation = false
+    private var lastCaptureInfoAt = 0L
+    /** v3.5.5-wake114-eco: 자동 주소 전환 — 네트워크 변경 때만 내부 /health 재확인 */
+    private var autoUrlNetworkCallback: ConnectivityManager.NetworkCallback? = null
 
     private var turnGen = 0
     private var requestSeq = 0
@@ -174,6 +185,8 @@ class VoiceService : Service() {
         turnGen++
         running = false
         foregroundStarted = false
+        captureConversation = false
+        unregisterAutoUrlNetworkCallback()
         main.removeCallbacksAndMessages(null)
         try {
             wakeEngine?.release()
@@ -227,6 +240,9 @@ class VoiceService : Service() {
             main.removeCallbacks(watchdog)
             main.postDelayed(watchdog, WATCHDOG_MS)
             LogBus.add("서비스", "AI음성비서 시작" + (if (talkNow) " (지금 바로 말하기)" else ""))
+            // v3.5.5-wake114-eco: 자동 주소 전환(켜져 있을 때만) — 서비스 시작 때 한 번 확인 + 네트워크 변경 감시
+            AutoUrl.refreshAsync(applicationContext, "서비스 시작")
+            syncAutoUrlNetworkCallback()
         }
         if (talkNow) {
             cancelBootDelay()
@@ -286,6 +302,7 @@ class VoiceService : Service() {
         running = false
         paused = false
         conversation = false
+        captureConversation = false
         listeningActive = false
         cancelRecognitionTimeout()
         cancelWakeRetry()
@@ -313,6 +330,7 @@ class VoiceService : Service() {
             paused = true
             turnGen++
             conversation = false
+            captureConversation = false
             listeningActive = false
             cancelRecognitionTimeout()
             cancelWakeRetry()
@@ -337,6 +355,9 @@ class VoiceService : Service() {
     private fun reloadConfig() {
         config = Settings.get(this)
         LogBus.add("서비스", "설정을 다시 불러왔어요")
+        // v3.5.5-wake114-eco: 자동 주소 전환 설정이 바뀌었으면 다시 확인·감시 갱신
+        AutoUrl.refreshAsync(applicationContext, "설정 변경")
+        syncAutoUrlNetworkCallback()
         if (!running) return
         if (Settings.wakeLock(this)) acquireWakeLockIfNeeded() else releaseWakeLock()
         if (paused || conversation) return
@@ -378,7 +399,7 @@ class VoiceService : Service() {
             main.post { handleWakeError(message) }
         }
         val created: WakeEngine = if (mode == Settings.WAKE_MODE_KWS) {
-            SherpaKwsWakeEngine(applicationContext, onText, onError)
+            SherpaKwsWakeEngine(applicationContext, onText, onError).also { it.captureHost = captureHost }
         } else {
             SherpaWakeEngine(applicationContext, onText, onError)
         }
@@ -512,7 +533,24 @@ class VoiceService : Service() {
 
     private fun handleWakeError(message: String) {
         if(mediaOwner!=null) return
-        if (!running || conversation) return
+        if (conversation) {
+            // v3.5.5-wake114-eco: 1.14 캡처 대화 중 엔진 오류 → 대화를 정리하고 호출 대기로 복구
+            if (captureConversation) {
+                LogBus.add("호출어", "오류: " + message)
+                captureConversation = false
+                conversation = false
+                listeningActive = false
+                cancelRecognitionTimeout()
+                try {
+                    wakeEngine?.stop()
+                } catch (t: Throwable) {
+                    // 무시
+                }
+                if (running && !paused) scheduleWakeRetry()
+            }
+            return
+        }
+        if (!running) return
         LogBus.add("호출어", "오류: " + message)
         hideOverlay()
         try {
@@ -570,6 +608,7 @@ class VoiceService : Service() {
         turnGen++
         val gen = turnGen
         conversation = true
+        captureConversation = false
         quietFallback = false
         pcmFailures = 0
         listeningActive = false
@@ -632,6 +671,20 @@ class VoiceService : Service() {
     private fun startListening(gen: Int) {
         if (!isTurnActive(gen)) return
         if (listeningActive) return
+        // v3.5.5-wake114-eco: 1.14 호출부 캡처 대화 — 다음 문장도 엔진이 안내 없이 바로 받는다
+        if (captureConversation) {
+            val eng = wakeEngine as? SherpaKwsWakeEngine
+            if (eng != null && eng.captureNext()) {
+                listeningActive = true
+                setPhase(VoicePhase.RECOGNIZING, "문장을 듣고 있어요")
+                showOverlayIfNeeded()
+                LogBus.add("인식", "다음 문장 캡처 요청 (1.14 QuietCommand)")
+            } else {
+                LogBus.add("인식", "명령 캡처 엔진이 응답하지 않아 대화를 끝낼게요")
+                finishConversation("명령 캡처 엔진 응답 없음", gen)
+            }
+            return
+        }
         destroyRecognizer()
         listenStart = SystemClock.elapsedRealtime()
         setPhase(VoicePhase.PREPARING, "마이크 준비 중…")
@@ -795,6 +848,7 @@ class VoiceService : Service() {
         if (gen != turnGen) return
         turnGen++
         conversation = false
+        captureConversation = false
         listeningActive = false
         cancelRecognitionTimeout()
         cancelWakeRetry()
@@ -819,6 +873,194 @@ class VoiceService : Service() {
             }
         } else {
             startWakeOrIdle()
+        }
+    }
+
+    // ───────────────────────────── v3.5.5-wake114-eco: 1.14 호출부 캡처 연결 ─────────────────────────────
+
+    /** SherpaKwsWakeEngine(1.14 호출부 캡처) → VoiceService 다리 */
+    private val captureHost = object : WakeCaptureHost {
+        override fun onWakeAccepted(keyword: String, ambient: Double): Boolean = engineWakeAccepted(keyword, ambient)
+
+        override fun speakPrompt(text: String, done: () -> Unit) {
+            main.post {
+                val sp = speaker
+                if (sp == null || !running) {
+                    done()
+                    return@post
+                }
+                sp.speak(text, config.ttsRate) { done() }
+            }
+        }
+
+        override fun cancelPrompt() {
+            main.post {
+                try {
+                    speaker?.stopSpeaking()
+                } catch (t: Throwable) {
+                    // 무시
+                }
+            }
+        }
+
+        override fun onCaptureInfo(info: String, rms: Double, partial: String) {
+            engineCaptureInfo(info, rms, partial)
+        }
+
+        override fun onCommandResult(text: String) {
+            main.post { handleCaptureResult(text) }
+        }
+
+        override fun onCaptureUnavailable(keyword: String, ambient: Double) {
+            main.post { fallbackToSpeechRecognizer(keyword, ambient) }
+        }
+    }
+
+    /** 엔진 스레드 → 메인 스레드 동기 호출 (호출 수락 여부를 엔진이 기다린다) */
+    private fun engineWakeAccepted(keyword: String, ambient: Double): Boolean {
+        if (Looper.myLooper() == Looper.getMainLooper()) return acceptCaptureWake(keyword, ambient)
+        val latch = CountDownLatch(1)
+        val ok = booleanArrayOf(false)
+        main.post {
+            try {
+                ok[0] = acceptCaptureWake(keyword, ambient)
+            } finally {
+                latch.countDown()
+            }
+        }
+        return try {
+            latch.await(700L, TimeUnit.MILLISECONDS) && ok[0]
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+            false
+        }
+    }
+
+    /** 1.14 호출 감지 수락 — 대화 상태를 만들지만 엔진은 멈추지 않는다 (엔진이 계속 안내·캡처) */
+    private fun acceptCaptureWake(keyword: String, ambient: Double): Boolean {
+        if (mediaOwner != null) return false
+        if (!running || paused || conversation || phase != VoicePhase.WAKEWORD) return false
+        val cfg = Settings.get(this)
+        config = cfg
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastWakeAt < (cfg.cooldownSec * 1000f).toLong()) return false
+        if (WakeMatcher.normalize(keyword).isEmpty()) return false
+        commandAmbient = ambient
+        lastWakeAt = now
+        cancelBootDelay()
+        turnGen++
+        conversation = true
+        captureConversation = true
+        listeningActive = true
+        quietFallback = false
+        pcmFailures = 0
+        silenceRetries = 0
+        cancelRecognitionTimeout()
+        cancelWakeRetry()
+        main.removeCallbacks(wakeStableCheck)
+        destroyRecognizer()
+        try {
+            speaker?.stopSpeaking()
+        } catch (t: Throwable) {
+            // 무시
+        }
+        try {
+            speaker?.stopEndSound()
+        } catch (t: Throwable) {
+            // 무시
+        }
+        showOverlayIfNeeded()
+        setPhase(VoicePhase.PREPARING, "듣기 준비 중…")
+        try {
+            LiveTranscriptBus.onWakeDetected(keyword, 0f, 0f)
+        } catch (t: Throwable) {
+            // 무시
+        }
+        LogBus.add("호출어", "감지! \"" + keyword + "\" → 1.14 호출부 명령 캡처 시작 (안내 + LeadIn 160ms · 배경 " + fmt(ambient.toFloat(), 1) + ")")
+        return true
+    }
+
+    /** 엔진 스레드의 캡처 진행 상태 → 메인에서 상태·오버레이 갱신 (250ms 스로틀) */
+    private fun engineCaptureInfo(info: String, rms: Double, partial: String) {
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastCaptureInfoAt < 250L) return
+        lastCaptureInfoAt = now
+        main.post {
+            if (!captureConversation || !conversation || paused) return@post
+            AppState.update(VoicePhase.RECOGNIZING, info)
+            val db = if (rms > 0.0) 20.0 * Math.log10(Math.max(rms, 1.0) / Math.max(commandAmbient, 50.0)) else 0.0
+            LiveTranscriptBus.updatePartial(if (partial.isEmpty()) "듣는 중…" else partial, rms.toFloat(), db.toFloat())
+        }
+    }
+
+    /** 1.14 캡처 결과 처리 (메인 스레드) — 빈 결과는 무음 재시도, 있으면 handleHeard 로 */
+    private fun handleCaptureResult(text: String) {
+        if (!captureConversation || !conversation) return
+        val gen = turnGen
+        if (!isTurnActive(gen)) return
+        listeningActive = false
+        cancelRecognitionTimeout()
+        LogBus.add("인식", "명령 캡처 종료 · " + (if (text.isEmpty()) "결과 없음" else text.length.toString() + "자"))
+        if (text.isEmpty()) {
+            handleSilence(gen)
+        } else {
+            handleHeard(text, gen)
+        }
+    }
+
+    /** 한국어 인식 모델을 열지 못했을 때 — 기존 SpeechRecognizer 대화로 넘긴다 */
+    private fun fallbackToSpeechRecognizer(keyword: String, ambient: Double) {
+        if (mediaOwner != null || !running || paused || conversation || phase != VoicePhase.WAKEWORD) return
+        commandAmbient = ambient
+        lastWakeAt = SystemClock.elapsedRealtime()
+        LogBus.add("호출어", "1.14 명령 캡처를 쓸 수 없어 기존 SpeechRecognizer 대화로 전환")
+        beginConversation()
+    }
+
+    // ───────────────────────────── v3.5.5-wake114-eco: 자동 주소 전환 네트워크 감시 ─────────────────────────────
+
+    /** 자동 주소 전환 설정에 따라 네트워크 변경 콜백을 등록/해제한다 (변경 때만 내부 /health 재확인). */
+    private fun syncAutoUrlNetworkCallback() {
+        val want = running && Settings.autoUrlEnabled(this)
+        if (want && autoUrlNetworkCallback == null) {
+            try {
+                val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+                val cb = object : ConnectivityManager.NetworkCallback() {
+                    override fun onAvailable(network: Network) {
+                        LogBus.add("주소", "네트워크 연결 변경 감지 → 자동 주소 확인")
+                        AutoUrl.refreshAsync(applicationContext, "네트워크 연결")
+                    }
+
+                    override fun onLost(network: Network) {
+                        LogBus.add("주소", "네트워크 끊김 감지 → 자동 주소 확인")
+                        AutoUrl.refreshAsync(applicationContext, "네트워크 끊김")
+                    }
+
+                    override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+                        // 신호 세기 등 빈번한 변화는 무시 (onAvailable/onLost 때만 확인)
+                    }
+                }
+                cm.registerNetworkCallback(NetworkRequest.Builder().build(), cb)
+                autoUrlNetworkCallback = cb
+            } catch (t: Throwable) {
+                LogBus.add("주소", "네트워크 감시 등록 실패 · " + t.javaClass.simpleName)
+                autoUrlNetworkCallback = null
+            }
+        } else if (!want && autoUrlNetworkCallback != null) {
+            unregisterAutoUrlNetworkCallback()
+        }
+    }
+
+    private fun unregisterAutoUrlNetworkCallback() {
+        val cb = autoUrlNetworkCallback
+        autoUrlNetworkCallback = null
+        if (cb != null) {
+            try {
+                val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                cm?.unregisterNetworkCallback(cb)
+            } catch (t: Throwable) {
+                // 무시
+            }
         }
     }
 

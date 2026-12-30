@@ -451,9 +451,16 @@ object KwsModelManager {
     /**
      * 설정의 호출어 목록 + 현재 민감도(threshold)로 keywords.txt 를 다시 만든다.
      * 모델 폴더가 준비되지 않았거나 등록할 호출어가 하나도 없으면 예외를 던진다.
+     *
+     * v3.5.5-wake114-eco: boost 추가 — 호출 감도 '작은 목소리'면 2.4(1.14 soft.txt), '기존'이면 2.0.
      */
     @Synchronized
-    fun ensureKeywords(context: Context, wakeWords: List<String>, threshold: Float): KeywordBuildResult {
+    fun ensureKeywords(
+        context: Context,
+        wakeWords: List<String>,
+        threshold: Float,
+        boostValue: Float = KwsModelConfig.KEYWORD_BOOST
+    ): KeywordBuildResult {
         val app = context.applicationContext
         val dir = modelDir(app)
         if (!isReady(app)) {
@@ -464,7 +471,7 @@ object KwsModelManager {
         val skipped = ArrayList<String>()
         val seen = HashSet<String>()
         val thr = KwsModelConfig.formatThreshold(threshold)
-        val boost = String.format(Locale.US, "%.1f", KwsModelConfig.KEYWORD_BOOST)
+        val boost = String.format(Locale.US, "%.1f", boostValue)
         for (raw in wakeWords) {
             val word = raw.trim()
             if (word.isEmpty()) continue
