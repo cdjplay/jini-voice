@@ -22,6 +22,30 @@
 
 ---
 
+## v3.5.3-safe-fix 변경 (2026-12-30 · `versionCode 46`) — 과금 안전 최소 수정 (P0-1 · P0-2 앱 연동 · P1-4)
+
+> v3.5.2-diag-gpt-ui(`14cf22e`) 전체가 그대로 들어 있습니다. 조용한 방 호출 개선(`QuietWakePolicy.kt` · `SherpaKwsWakeEngine.kt` · `DocumentName.java`)과
+> 상세 진단 로그 · GPT 상속 UI 는 무변경이며, GPT 독립 크로스체크에서 확인된 **앱 측 결함 3건만 최소 수정**했습니다.
+
+- **[P0-1] 과금 안전 (설정 → GPT 스위치 설정)**
+  - `추천 안전 세팅` 은 이제 **`제한 해제(gpt_limits_bypass)` 를 항상 OFF** 로 채웁니다(서버에 해제 ON 이 남아 있어도 패치에 `false` 가 들어감).
+  - 자동 협업이 **OFF → ON** 이 되는 경우(추천 안전 세팅 포함)에는 `suppressGptDialogs` 로 확인창을 생략하지 않고 **유료 자동 협업 확인**을 거칩니다. 취소하면 기존 값 유지.
+  - **저장 직전 최종 확인**: 자동 협업 ON 또는 제한 해제 ON 상태로 저장하려 하면 `유료 GPT 설정 최종 확인` 창에 실제 전송될 값(자동 협업 / 대체 기능 / 보완 제안 / 제한 해제 / 시간당·일일·입력 상한 / 변경분)을 한 번 더 보여 주고, 취소하면 저장하지 않습니다.
+  - **저장 후 비교**: 요청(`patch`) · 저장 응답 · 재조회 `GET /voice/ai/config` 유효값을 비교해, 환경변수 우선(`env_override_keys`) · 상속 유지 · 값 누락 등으로 실제 적용값이 요청과 다르면 `주의: 일부 값이 요청과 다름 (환경변수 우선 등)` 경고를 분명히 표시하고 `적용 확인됨` 성공 문구를 띄우지 않습니다.
+  - **조회 실패 시 저장 차단**: 서버 GET 이 실패했거나 성공적으로 불러온 적이 없으면(`gptLoaded=false`) 저장 버튼으로 이전 화면값을 덮어쓰지 못하게 막고 `서버 설정을 먼저 불러와야 저장할 수 있어요` 를 안내합니다.
+- **[P0-2 앱 연동] 부분 PATCH**
+  - 서버 GET 값과 비교해 **실제로 바꾼 키만** `POST /voice/ai/config` 로 보냅니다(변경 없으면 저장하지 않고 `변경된 값이 없어 저장할 내용이 없어요` 안내).
+  - `gpt_collab_enabled_inherited == true`(장애 전환 상속)이고 자동 협업 스위치를 건드리지 않았으면 `gpt_collab_enabled` 를 보내지 않아 서버의 `inherited_fallback` 상태를 보존합니다. 단, 추천 안전 세팅을 명시 확인한 경우에만 상속 중 ON 을 명시값으로 고정합니다.
+  - 구버전 서버(`gpt_limits_bypass` 필드 없음)에는 기존처럼 `gpt_limits_bypass` 를 보내지 않습니다.
+- **[P1-4] 진단 로그 — G1 차감 미확인 표시**
+  - `diagnostic.call_counts.g1_charged` / 최상위 `g1_charged` 가 `null` · 누락 · 비정수이거나 `g1_charged_known == false` 또는 `g1_charged_status == "unknown"` 이면 `0건` 으로 단정하지 않고 **`G1 차감: 미확인`** 으로 표시합니다(정확한 정수일 때만 `이 질문 N건`).
+    다른 카운트(질문 / 모델 호출 / 검색 호출 / 전체 시도)는 `미확인 (...)` 뒤에 계속 표시합니다.
+- 순수 로직은 `GptConfigPolicy.kt`(신규 · Android 의존 0)로 분리해 JVM 단위시험으로 검증합니다.
+- `versionCode = 46`, `versionName = "3.5.3-safe-fix"` — v3.5.2 위 덮어쓰기(같은 고정 서명 키 `jini-release.jks`).
+- 수치 검증: `checks/VoiceDiagnosticTest.kt`(243 checks) + `checks/QuietWakePolicyTest.kt`(125,078 checks) ALL PASS.
+
+---
+
 ## v3.5.2-diag-gpt-ui 변경 (2026-12-30 · `versionCode 45`) — 상세 진단 로그 + GPT 상속·제한 해제 UI
 
 > v3.5.1-quiet-wake(`1306358`) 전체가 그대로 들어 있습니다. 조용한 방 호출 개선(`QuietWakePolicy.kt` · `SherpaKwsWakeEngine.kt`) · 민감도/BOOST/쿨다운 ·

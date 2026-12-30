@@ -19,7 +19,7 @@ data class DiagLine(val tag: String, val message: String)
  */
 object VoiceDiagnostic {
     /** 앱 버전 (app/build.gradle.kts versionName 과 같게 유지) */
-    const val APP_VERSION = "3.5.2-diag-gpt-ui"
+    const val APP_VERSION = "3.5.3-safe-fix"
 
     /** HOTFIX7+ 에서만 생기는 상세 진단 키 — 하나라도 있으면 상세 진단 지원 서버 */
     private val DETAILED_KEYS = arrayOf(
@@ -50,15 +50,26 @@ object VoiceDiagnostic {
     private fun intOf(o: JSONObject?, vararg keys: String): Int? {
         if (o == null) return null
         for (k in keys) {
-            if (!o.has(k) || o.isNull(k)) continue
-            val v = o.opt(k)
-            if (v is Number) return v.toInt()
-            if (v is String) {
-                val n = v.trim().toIntOrNull()
-                if (n != null) return n
-            }
+            val n = strictIntOf(o, k)
+            if (n != null) return n
         }
         return null
+    }
+
+    /** 정수만 인정한다 — null · 누락 · 비정수("unknown", 1.5, true 등)는 null (v3.5.3-safe-fix [P1-4]) */
+    private fun strictIntOf(o: JSONObject?, key: String): Int? {
+        if (o == null || !o.has(key) || o.isNull(key)) return null
+        return when (val v = o.opt(key)) {
+            is Int -> v
+            is Long -> if (v >= Int.MIN_VALUE.toLong() && v <= Int.MAX_VALUE.toLong()) v.toInt() else null
+            is Double -> if (v.isFinite() && v == Math.floor(v) && v >= Int.MIN_VALUE && v <= Int.MAX_VALUE) v.toInt() else null
+            is Number -> {
+                val d = v.toDouble()
+                if (d.isFinite() && d == Math.floor(d) && d >= Int.MIN_VALUE && d <= Int.MAX_VALUE) d.toInt() else null
+            }
+            is String -> v.trim().toIntOrNull()
+            else -> null
+        }
     }
 
     private fun boolOf(o: JSONObject?, key: String): Boolean? {
@@ -324,16 +335,31 @@ object VoiceDiagnostic {
         }
 
         // 7) G1 실제 차감량 (요청별 합산) · 오늘 누적/잔여
-        val chargedTop = intOf(info, "g1_charged")
-        if (cc == null && chargedTop == null) {
+        // v3.5.3-safe-fix [P1-4]: g1_charged 가 null · 누락 · 비정수이거나 g1_charged_known == false /
+        // g1_charged_status == "unknown" 이면 0건으로 단정하지 않고 "미확인"으로 표시한다(정확한 정수일 때만 숫자).
+        val chargedTop = strictIntOf(info, "g1_charged")
+        val chargedCc = strictIntOf(cc, "g1_charged")
+        val knownRaw = boolOf(cc, "g1_charged_known") ?: boolOf(info, "g1_charged_known")
+        val statusRaw = (if (cc != null && cc.has("g1_charged_status")) str(cc, "g1_charged_status")
+        else str(info, "g1_charged_status")).trim().lowercase(Locale.US)
+        val hasG1Keys = (cc != null && (cc.has("g1_charged") || cc.has("g1_charged_known") || cc.has("g1_charged_status"))) ||
+            info.has("g1_charged") || info.has("g1_charged_known") || info.has("g1_charged_status")
+        val unknownByFlag = knownRaw == false || statusRaw == "unknown" || statusRaw == "미확인"
+        val charged: Int? = when {
+            unknownByFlag -> null
+            chargedCc != null -> chargedCc
+            chargedTop != null -> chargedTop
+            else -> null
+        }
+        if (cc == null && !hasG1Keys) {
             out += DiagLine("진단 G1", "G1 차감: 미지원")
         } else {
-            val charged = intOf(cc, "g1_charged") ?: chargedTop ?: 0
-            val uq = intOf(cc, "user_questions")
-            val mc = intOf(cc, "model_calls")
-            val sc = intOf(cc, "search_calls")
-            val ta = intOf(cc, "total_attempts")
-            val sb = StringBuilder("G1 차감: 이 질문 ").append(charged).append("건")
+            val uq = strictIntOf(cc, "user_questions")
+            val mc = strictIntOf(cc, "model_calls")
+            val sc = strictIntOf(cc, "search_calls")
+            val ta = strictIntOf(cc, "total_attempts")
+            val sb = StringBuilder("G1 차감: ")
+            if (charged != null) sb.append("이 질문 ").append(charged).append("건") else sb.append("미확인")
             val parts = ArrayList<String>()
             if (uq != null) parts += "질문 " + uq + "건"
             if (mc != null) parts += "모델 호출 " + mc
