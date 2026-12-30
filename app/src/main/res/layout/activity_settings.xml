@@ -34,22 +34,6 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="8dp"
-            android:text="8095 주소"
-            android:textColor="@color/text_muted"
-            android:textSize="13sp" />
-
-        <EditText
-            android:id="@+id/etBaseUrl"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:hint="https://myhome8095.duckdns.org 또는 http://192.168.75.130:8095"
-            android:inputType="textUri"
-            android:textSize="16sp" />
-
-        <TextView
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="10dp"
             android:text="8095 토큰 (가려서 저장)"
             android:textColor="@color/text_muted"
             android:textSize="13sp" />
@@ -64,7 +48,66 @@
 
         <!-- 2. 호출어 -->
         </LinearLayout>
-        <!-- v3.5.5-wake114-eco: 1.14 호출부(호출 감도 2단 · 배터리 절약 모드) + 자동 주소 전환 -->
+        <!-- v3.5.8-unified-url: 서버 주소 하나로 통합 — 자동 전환은 항상 켜짐(스위치 없음) · 내부/외부 주소 + 현재 사용 줄 -->
+        <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="14dp" android:orientation="vertical" android:gravity="center_vertical" android:padding="16dp" android:background="@drawable/surface_jini">
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="서버 주소"
+                android:textColor="@color/section_title"
+                android:textSize="16sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:text="집 와이파이에선 내부, 밖에선 외부 주소로 자동 연결돼요."
+                android:textColor="@color/text_muted"
+                android:textSize="12sp" />
+
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="10dp"
+                android:text="내부 주소 (집 와이파이)"
+                android:textColor="@color/text_muted"
+                android:textSize="13sp" />
+
+            <EditText
+                android:id="@+id/etInternalUrl"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:hint="http://192.168.75.130:8095"
+                android:inputType="textUri"
+                android:textSize="16sp" />
+
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="10dp"
+                android:text="외부 주소 (밖)"
+                android:textColor="@color/text_muted"
+                android:textSize="13sp" />
+
+            <EditText
+                android:id="@+id/etExternalUrl"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:hint="https://myhome8095.duckdns.org"
+                android:inputType="textUri"
+                android:textSize="16sp" />
+
+            <TextView
+                android:id="@+id/tvAutoUrlStatus"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:text="현재 사용: 확인 중…"
+                android:textColor="@color/text_main"
+                android:textSize="14sp" />
+        </LinearLayout>
+        <!-- v3.5.5-wake114-eco: 1.14 호출부(호출 감도 2단 · 배터리 절약 모드) -->
 <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="14dp"  android:orientation="vertical" android:gravity="center_vertical" android:padding="16dp" android:background="@drawable/surface_jini">
 <TextView
             android:layout_width="match_parent"
@@ -146,60 +189,6 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:text="배터리 사용 중엔 조용할 때 쉬어서 전력을 아껴요. 충전 중엔 그대로 동작해요."
-            android:textColor="@color/text_muted"
-            android:textSize="12sp" />
-
-        <androidx.appcompat.widget.SwitchCompat
-            android:id="@+id/swAutoUrl"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="14dp"
-            android:text="자동 주소 전환 (기본 켜짐)" />
-
-        <TextView
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:text="내부 주소 (집 Wi-Fi)"
-            android:textColor="@color/text_muted"
-            android:textSize="13sp" />
-
-        <EditText
-            android:id="@+id/etInternalUrl"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:hint="http://192.168.75.130:8095"
-            android:inputType="textUri"
-            android:textSize="16sp" />
-
-        <TextView
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="10dp"
-            android:text="외부 주소 (밖)"
-            android:textColor="@color/text_muted"
-            android:textSize="13sp" />
-
-        <EditText
-            android:id="@+id/etExternalUrl"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:hint="https://myhome8095.duckdns.org"
-            android:inputType="textUri"
-            android:textSize="16sp" />
-
-        <TextView
-            android:id="@+id/tvAutoUrlStatus"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="8dp"
-            android:text="자동 주소 전환: 확인 중…"
-            android:textColor="@color/text_main"
-            android:textSize="14sp" />
-
-        <TextView
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:text="폰 구분 없이 집 Wi-Fi면 내부 주소, 밖이면 외부 주소를 자동으로 써요."
             android:textColor="@color/text_muted"
             android:textSize="12sp" />
 

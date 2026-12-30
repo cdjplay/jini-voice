@@ -22,6 +22,27 @@
 
 ---
 
+## v3.5.8-unified-url 변경 (2026-12-31 · `versionCode 51`) — 설정의 `8095 주소` + `자동 주소 전환` 중복을 `서버 주소` 하나로 통합 (스위치 없이 항상 자동)
+
+> v3.5.7-simple-gpt(`f96194d`) 전체가 그대로 들어 있습니다. `GPT 사용` 스위치 하나, 호출 응답음 선택·볼륨·미리 듣기, 1.14 호출부·배터리 절약·호출 감도 2단, 상세 진단·멀티모달·8095 연동은 **무변경**이며,
+> 설정 화면에서 두 곳으로 겹쳐 있던 주소 항목을 **`서버 주소` 카드 하나**로 합쳤습니다.
+
+- **`서버 주소` 하나로 통합 (`activity_settings.xml · SettingsActivity.kt`)**
+  - 설정 → **`서버 연결`** 카드: **`8095 토큰`** 입력칸만 남습니다.
+  - 설정 → **`서버 주소`** 카드: 한 줄 안내(`집 와이파이에선 내부, 밖에선 외부 주소로 자동 연결돼요.`) + **`내부 주소`** 입력칸(기본 `http://192.168.75.130:8095`) + **`외부 주소`** 입력칸(기본 `https://myhome8095.duckdns.org`) + **`현재 사용: ...`** 상태 줄.
+  - 중복이던 **`8095 주소`** 입력칸(`etBaseUrl`)과 **`자동 주소 전환`** 카드 묶음(호출·절전 카드 안)은 화면에서 **제거**했습니다.
+- **자동 주소 전환 스위치 제거 — 항상 켜짐 (`Settings.kt · AutoUrlPolicy.kt · AutoUrl.kt`)**
+  - `자동 주소 전환` 스위치(`swAutoUrl`)를 없앴습니다. `Settings.autoUrlEnabled()` 는 저장값과 관계없이 **항상 true** 를 돌려주어, 집 Wi-Fi면 내부 주소, 밖이거나 내부 연결이 안 되면 외부 주소를 자동으로 씁니다.
+  - 확인은 기존처럼 앱 시작·서비스 시작·네트워크 변경 때만 1초 제한으로 1회(계속 폴링 없음), 실패하면 외부 주소로 바로 넘어갑니다.
+- **`baseUrl` ↔ `externalUrl` 동기화 · 업그레이드 보존 (`Settings.kt · AutoUrlPolicy.kt`)**
+  - 설정을 저장할 때(`saveUnifiedUrlSettings` / `syncUnifiedUrl`) 내부 주소(빈 값 → `http://192.168.75.130:8095`) · 외부 주소(빈 값 → `https://myhome8095.duckdns.org`)를 저장하고, 예전 `8095 주소`(`base_url`)를 **외부 주소로 자동 동기화**합니다. 그래서 예전 호출부가 `config.baseUrl` 을 읽어도 최신 외부 주소가 그대로 보입니다.
+  - 업그레이드 때 `external_url` 이 비어 있고 예전 `base_url` 을 사용자가 기본값이 아닌 값으로 직접 바꿔 둔 경우에는 **그 값을 외부 주소로 이어받아** 덮어쓰지 않습니다(`AutoUrlPolicy.resolveExternalUrl`). 기본 설치·기본값이면 그대로 `https://myhome8095.duckdns.org` · `http://192.168.75.130:8095` 입니다.
+  - `Settings.baseUrl` 속성/프리퍼런스와 기존 공개 함수(`internalUrl`·`externalUrl`·`autoUrlEnabled` 등)는 그대로 유지해 다른 모듈·서비스는 바뀌지 않습니다.
+- `versionCode = 51`, `versionName = "3.5.8-unified-url"` — 같은 고정 서명 키(`jini-release.jks`)로 덮어쓰기 설치.
+- 수치 검증: `checks/SimpleGptTest.kt`(v3.5.8 통합 주소 항목 추가) + `checks/ChimeTest.kt` + `checks/Wake114Test.kt` + `checks/VoiceDiagnosticTest.kt` + `checks/QuietWakePolicyTest.kt` ALL PASS.
+
+---
+
 ## v3.5.7-simple-gpt 변경 (2026-12-31 · `versionCode 50`) — GPT 사용 ON/OFF 한 개 스위치 + 자동 주소 기본값 고정·기본 켜짐 + 설정 설명문 정리
 
 > v3.5.6-chime(`2ba3344`) 전체가 그대로 들어 있습니다. 호출 응답음 선택·볼륨·미리 듣기, 1.14 호출부·배터리 절약·호출 감도 2단, 상세 진단·멀티모달·8095 연동은 **무변경**이며,

@@ -29,7 +29,6 @@ import java.util.Locale
 
 class SettingsActivity : AppCompatActivity() {
 
-    private lateinit var etBaseUrl: EditText
     private lateinit var etToken: EditText
     private lateinit var etWakeWords: EditText
     private lateinit var tvSensitivity: TextView
@@ -86,7 +85,7 @@ class SettingsActivity : AppCompatActivity() {
     private lateinit var rbEcoAuto: RadioButton
     private lateinit var rbEcoOn: RadioButton
     private lateinit var rbEcoOff: RadioButton
-    private lateinit var swAutoUrl: SwitchCompat
+    // v3.5.8-unified-url: 자동 주소 전환 스위치 없음(항상 켜짐) — 내부·외부 주소 입력칸 + 현재 사용 상태 줄만 있다
     private lateinit var etInternalUrl: EditText
     private lateinit var etExternalUrl: EditText
     private lateinit var tvAutoUrlStatus: TextView
@@ -127,7 +126,6 @@ class SettingsActivity : AppCompatActivity() {
         setContentView(R.layout.activity_settings)
         LogBus.init(this)
 
-        etBaseUrl = findViewById(R.id.etBaseUrl)
         etToken = findViewById(R.id.etToken)
         etWakeWords = findViewById(R.id.etWakeWords)
         tvSensitivity = findViewById(R.id.tvSensitivity)
@@ -181,7 +179,6 @@ class SettingsActivity : AppCompatActivity() {
         rbEcoAuto = findViewById(R.id.rbEcoAuto)
         rbEcoOn = findViewById(R.id.rbEcoOn)
         rbEcoOff = findViewById(R.id.rbEcoOff)
-        swAutoUrl = findViewById(R.id.swAutoUrl)
         etInternalUrl = findViewById(R.id.etInternalUrl)
         etExternalUrl = findViewById(R.id.etExternalUrl)
         tvAutoUrlStatus = findViewById(R.id.tvAutoUrlStatus)
@@ -204,7 +201,6 @@ class SettingsActivity : AppCompatActivity() {
     }
 
     private fun loadValues() {
-        etBaseUrl.setText(Settings.baseUrl(this))
         etToken.setText(Settings.token(this))
         etWakeWords.setText(Settings.wakeWordsText(this))
 
@@ -240,7 +236,7 @@ class SettingsActivity : AppCompatActivity() {
             Settings.ECO_MODE_OFF -> rbEcoOff.isChecked = true
             else -> rbEcoAuto.isChecked = true
         }
-        swAutoUrl.isChecked = Settings.autoUrlEnabled(this)
+        // v3.5.8-unified-url: 통합 '서버 주소' — 자동 전환은 항상 켜짐(스위치 없음). 예전 base_url 사용자 값은 externalUrl 이 이어받는다
         etInternalUrl.setText(Settings.internalUrl(this))
         etExternalUrl.setText(Settings.externalUrl(this))
         updateAutoUrlStatus()
@@ -258,12 +254,6 @@ class SettingsActivity : AppCompatActivity() {
     }
 
     private fun bindListeners() {
-        etBaseUrl.doAfterTextChanged {
-            if (!loading) {
-                Settings.setBaseUrl(this, it?.toString().orEmpty())
-                configDirty = true
-            }
-        }
         etToken.doAfterTextChanged {
             if (!loading) {
                 Settings.setToken(this, it?.toString().orEmpty())
@@ -433,26 +423,21 @@ class SettingsActivity : AppCompatActivity() {
                 configDirty = true // 닫을 때 VoiceService.reload → 호출어 엔진이 새 절전 설정으로 다시 시작
             }
         }
-        swAutoUrl.setOnCheckedChangeListener { _, checked ->
+        // v3.5.8-unified-url: 통합 '서버 주소' 저장 — 내부·외부(빈 값은 기본값) + base_url = external_url 동기화
+        etInternalUrl.doAfterTextChanged {
             if (!loading) {
-                Settings.setAutoUrlEnabled(this, checked)
+                Settings.saveUnifiedUrlSettings(this, it?.toString().orEmpty(), etExternalUrl.text.toString())
                 AutoUrl.reset()
                 configDirty = true // 닫을 때 VoiceService.reload → 자동 주소 재확인 시작
                 updateAutoUrlStatus()
             }
         }
-        etInternalUrl.doAfterTextChanged {
-            if (!loading) {
-                Settings.setInternalUrl(this, it?.toString().orEmpty())
-                AutoUrl.reset()
-                configDirty = true
-            }
-        }
         etExternalUrl.doAfterTextChanged {
             if (!loading) {
-                Settings.setExternalUrl(this, it?.toString().orEmpty())
+                Settings.saveUnifiedUrlSettings(this, etInternalUrl.text.toString(), it?.toString().orEmpty())
                 AutoUrl.reset()
                 configDirty = true
+                updateAutoUrlStatus()
             }
         }
 
@@ -498,9 +483,9 @@ class SettingsActivity : AppCompatActivity() {
         }
     }
 
-    /** v3.5.5-wake114-eco: 자동 주소 전환 현재 상태 문구 */
+    /** v3.5.8-unified-url: 통합 '서버 주소' 현재 사용 상태 줄 (지금 실제로 쓰는 주소) */
     private fun updateAutoUrlStatus() {
-        tvAutoUrlStatus.text = "자동 주소 전환: " + AutoUrl.describe(this)
+        tvAutoUrlStatus.text = AutoUrl.activeAddressText(this)
     }
 
     private fun updateSliderLabels() {
@@ -535,6 +520,8 @@ class SettingsActivity : AppCompatActivity() {
 
     override fun onPause() {
         super.onPause()
+        // v3.5.8-unified-url: 내부·외부 주소 기본값 채움 + 예전 '8095 주소'(base_url)를 외부 주소로 동기화
+        Settings.syncUnifiedUrl(this)
         if (configDirty) {
             configDirty = false
             if (AppState.serviceRunning) VoiceService.reload(this)

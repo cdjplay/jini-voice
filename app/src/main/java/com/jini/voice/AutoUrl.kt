@@ -7,8 +7,8 @@ import java.net.URL
 /**
  * v3.5.5-wake114-eco: 자동 주소 전환 실제 동작 (내부 LAN ↔ 외부 DuckDNS).
  *
- *  - 자동 주소 전환 설정이 꺼져 있으면 아무 일도 하지 않고 기존 단일 '8095 주소' 그대로 동작한다.
- *    (v3.5.7부터 기본값은 켜짐 — 저장된 설정이 없으면 켜짐으로 동작한다.)
+ *  - v3.5.8부터 자동 주소 전환은 항상 켜짐(설정 스위치 없음) — 저장된 설정과 관계없이 집 Wi-Fi면 내부, 밖이면 외부 주소.
+ *    (Settings.autoUrlEnabled 는 항상 true 를 돌려준다.)
  *  - 켜져 있으면 내부 /health 를 1초 제한으로 확인한다. 확인 시점은 앱 시작 · 서비스 시작 · 네트워크 변경 때만(계속 폴링 X).
  *  - 선택한 주소는 cached 에 둔다. 확인 전에는 외부 주소를 우선 사용한다 (밖에서도 접속 가능하므로 안전).
  *  - 메인 스레드에서는 네트워크 작업 없이 cached 값만 읽는다 ([effectiveBaseUrl]).
@@ -42,6 +42,14 @@ object AutoUrl {
         Settings.internalUrl(context),
         Settings.externalUrl(context),
         probeState
+    )
+
+    /** v3.5.8-unified-url: 설정 화면 '현재 사용: ...' 줄 */
+    fun activeAddressText(context: Context): String = AutoUrlPolicy.activeAddressLine(
+        Settings.internalUrl(context),
+        Settings.externalUrl(context),
+        Settings.baseUrl(context),
+        probeState == AutoUrlPolicy.PROBE_INTERNAL_OK
     )
 
     fun chosenLabel(context: Context): String = AutoUrlPolicy.chosenLabel(

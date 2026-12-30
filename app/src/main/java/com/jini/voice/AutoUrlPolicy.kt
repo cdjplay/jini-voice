@@ -3,8 +3,8 @@ package com.jini.voice
 /**
  * v3.5.5-wake114-eco: 자동 주소 전환(내부 LAN ↔ 외부 DuckDNS) 순수 정책 (Android 의존 없음 · JVM 단위시험 가능).
  *
- *  - 자동 주소 전환 스위치가 꺼져 있으면 이 정책은 쓰이지 않고 기존 단일 '8095 주소' 그대로다.
- *    (v3.5.7부터 기본값은 켜짐 — 사용자가 설정에서 끈 경우에만 꺼진다.)
+ *  - v3.5.8부터 자동 주소 전환은 항상 켜짐(설정 스위치 없음) — 집 Wi-Fi면 내부 주소, 밖이거나 연결이 안 되면 외부 주소.
+ *    (v3.5.7까지는 설정 스위치가 있었고 기본값이 켜짐이었다.)
  *  - 켜져 있으면 내부 /health 확인 결과에 따라
  *      성공 → 내부 주소, 실패(또는 내부 주소 없음/잘못됨) → 외부 주소, 외부도 없으면 기존 8095 주소.
  *  - 확인은 앱 시작 · 서비스 시작 · 네트워크 변경 때만 1초 제한으로 1회 (계속 폴링하지 않는다).
@@ -15,7 +15,7 @@ object AutoUrlPolicy {
     const val DEFAULT_INTERNAL_URL = "http://192.168.75.130:8095"
     /** 외부 주소 기본값 — 밖에서 쓰는 DuckDNS HTTPS 주소 (비어 있거나 없으면 이 값으로 채운다) */
     const val DEFAULT_EXTERNAL_URL = "https://myhome8095.duckdns.org"
-    /** 자동 주소 전환 스위치 기본값 — v3.5.7: 켜짐 (폰 구분 없이 집 Wi-Fi → 내부 주소, 밖 → 외부 주소 자동 선택) */
+    /** 자동 주소 전환 — v3.5.8부터 항상 켜짐 (폰 구분 없이 집 Wi-Fi → 내부 주소, 밖 → 외부 주소 자동 선택) */
     const val DEFAULT_AUTO_URL_ENABLED = true
 
     /** 내부 주소 — 비어 있거나 저장된 값이 없으면 기본 내부 주소로 채운다 */
@@ -79,6 +79,26 @@ object AutoUrlPolicy {
             else -> "켜짐 — 내부 연결 확인 전 (우선 외부 주소 사용)"
         }
     }
+
+    // ── v3.5.8-unified-url: 통합 '서버 주소' 저장 정책 ──
+    /**
+     * v3.5.8-unified-url: 외부 주소 결정 (저장값 우선 · 업그레이드 이전).
+     * 1) 저장된 외부 주소가 있으면 그 값을 쓴다(공백 정리).
+     * 2) 외부 주소가 없거나 비어 있으면: 예전 '8095 주소'(base_url)를 사용자가 기본값이 아닌 값으로 직접 바꿔 두었을 때
+     *    그 값을 외부 주소로 이어받는다(덮어쓰지 않음).
+     * 3) 아니면 기본 외부 주소.
+     */
+    fun resolveExternalUrl(rawExternal: String?, rawBaseUrl: String?): String {
+        val ext = rawExternal?.trim().orEmpty()
+        if (ext.isNotEmpty()) return ext
+        val base = rawBaseUrl?.trim().orEmpty()
+        if (base.isNotEmpty() && normalize(base) != normalize(DEFAULT_EXTERNAL_URL)) return base
+        return DEFAULT_EXTERNAL_URL
+    }
+
+    /** v3.5.8-unified-url: 설정 화면 '현재 사용' 상태 줄 — 지금 실제로 쓰는 주소를 그대로 보여 준다 */
+    fun activeAddressLine(internalUrl: String, externalUrl: String, settingsBaseUrl: String, internalProbeOk: Boolean): String =
+        "현재 사용: " + choose(internalUrl, externalUrl, settingsBaseUrl, internalProbeOk)
 
     /** 로그에 남길 사용 주소 종류 (실제 주소 문자열은 개인정보 마스킹 대상이라 쓰지 않는다) */
     fun chosenLabel(internalUrl: String, externalUrl: String, settingsBaseUrl: String, internalProbeOk: Boolean): String {
