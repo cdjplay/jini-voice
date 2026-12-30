@@ -987,6 +987,8 @@ class VoiceService : Service() {
         lastCaptureInfoAt = now
         main.post {
             if (!captureConversation || !conversation || paused) return@post
+            // 캡처가 끝나 답변(THINKING/SPEAKING)으로 넘어간 뒤 뒤늦게 도착한 상태 갱신은 버린다
+            if (phase != VoicePhase.RECOGNIZING && phase != VoicePhase.PREPARING) return@post
             AppState.update(VoicePhase.RECOGNIZING, info)
             val db = if (rms > 0.0) 20.0 * Math.log10(Math.max(rms, 1.0) / Math.max(commandAmbient, 50.0)) else 0.0
             LiveTranscriptBus.updatePartial(if (partial.isEmpty()) "듣는 중…" else partial, rms.toFloat(), db.toFloat())
