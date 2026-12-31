@@ -35,6 +35,13 @@ import java.util.Locale
  *  - v3.6.10-anti-echo: 대비가 [LOW_CONTRAST_MAX_DB](22dB) 미만인 저대비 주변 잡음은 길이와 무관하게
  *    Whisper 로 보내지 않는다 (실사고 13:53:06~13:54:38: 대비 15.0~20.0dB · 140~660ms 잡음 5턴 → "눈을 감고").
  *    실제 발화 6턴은 31.0~37.2dB · 조용한 방 작은 목소리는 보통 24dB 이상 → 그대로 통과.
+ *  - v3.6.13 (P1-2): 22dB 기준은 그대로 두고, 저대비(<22dB) 녹음을 '통째로 폐기' 하던 단일 조건을 다중 조건 판정으로 바꾼다.
+ *    [classifyLowContrast] 가 ① 짧은 잡음 조각 ② 배경음(TV·주변 소음) ③ 배경음 위의 실제 사용자 발화 를 가른다.
+ *    실제 사용자 발화는 연속 발화 길이([FOREGROUND_MIN_RUN_MS] 900ms)에 더해 발화량·신호시간·발화비율·
+ *    시작 상승폭(onset) · 최고/바닥 동적범위 · 연속 발화 분포 중 [FOREGROUND_MIN_SIGNALS]개 이상이 맞을 때만 통과한다.
+ *    실사고 20:51:20~20:52:02 (TV 켜짐 · 대비 15.9~18.9dB · 유효음성 9.4~12.4초 · 연속 1.24~1.28초)은 통과하고,
+ *    환각 잡음 13:53:06 (15.8dB · 연속 660ms) · 14:23:40~50 (13.4~15.1dB · 연속 100~220ms)은 그대로 차단된다.
+ *    힌트 메아리([WhisperHintPolicy.isHintEcho]) 차단은 그대로다.
  *
  *  인증은 기존 8095 호출과 같다: `Authorization: Bearer {token}` · 본문은 `Content-Type: audio/wav` 원음 WAV.
  *  응답: {"ok": true, "text": "...", "provider": "groq", "model": "whisper-large-v3-turbo", "latency_ms": 812}
@@ -91,6 +98,29 @@ object WhisperSttClient {
     /** v3.6.10-anti-echo: 아주 짧은 저대비 잡음 기준 — 신호 ≤ 250ms 이고 대비 < 21dB */
     const val LOW_CONTRAST_SHORT_DB = 21.0
     const val LOW_CONTRAST_SHORT_ACTIVE_MS = 250
+    // ── v3.6.13 (P1-2): 저대비 다중 판정 (22dB 기준은 그대로 — 판정 근거를 여러 신호로 나눈다) ──
+    /** 저대비라도 '앞쪽 발화'로 보려면 필요한 최소 연속 발화 (900ms). 환각 잡음 13:53:06 은 660ms 로 못 미친다 */
+    const val FOREGROUND_MIN_RUN_MS = 900
+    /** 앞쪽 발화로 볼 최소 유효 발화 누적 (6초) */
+    const val FOREGROUND_MIN_VOICED_MS = 6000
+    /** 앞쪽 발화로 볼 최소 신호(활성) 시간 (6초) */
+    const val FOREGROUND_MIN_ACTIVE_MS = 6000
+    /** 발화가 녹음 전체에서 차지하는 비율 최소 (35%) — 녹음 대부분이 잡음인 경우를 거른다 */
+    const val FOREGROUND_MIN_DUTY = 0.35
+    /** 발화 시작 상승폭 최소 (dB) — 가장 긴 연속 발화 시작 전 바닥 대비 첫 100ms 최고 RMS */
+    const val FOREGROUND_MIN_ONSET_RISE_DB = 6.0
+    /** 최고 음량 / 배경 바닥 동적범위 최소 (dB) */
+    const val FOREGROUND_MIN_PEAK_TO_FLOOR_DB = 19.0
+    /** 유효 발화 중 '연속 발화 구간([ORGANIZED_RUN_MS] 이상)'에 들어간 비율 최소 */
+    const val FOREGROUND_ORGANIZED_SHARE = 0.6
+    /** 연속 발화 구간으로 묶는 최소 길이 (200ms = 20ms 프레임 10개) */
+    const val ORGANIZED_RUN_MS = 200
+    /** 연속 발화(첫 조건) 외에 더 맞아야 하는 신호 수 (발화량·신호시간·발화비율·시작상승·동적범위·발화분포 6개 중) */
+    const val FOREGROUND_MIN_SIGNALS = 3
+    /** 시작 상승폭을 잴 때 연속 발화 시작 전에 보는 바닥 구간 (200ms = 10프레임) */
+    const val ONSET_LOOKBACK_FRAMES = 10
+    /** 시작 상승폭을 잴 때 연속 발화 시작 뒤에 보는 최고 음량 구간 (100ms = 5프레임) */
+    const val ONSET_PEAK_FRAMES = 5
     /** CommandEnd 가 active 누적에서 빼는 첫 0.2초 — 응답음·TTS 꼬리가 떨어지는 창 */
     const val GUARD_TAIL_MS = CommandEnd.SOUND_SKIP_SAMPLES * 1000 / SAMPLE_RATE
     /** 꼬리 판정용 10ms 하위 프레임 (160샘플) */
@@ -227,11 +257,39 @@ object WhisperSttClient {
         val contrastDb: Double,
         val attackRatio: Double,
         val decayRatio: Double,
-        val fadingTail: Boolean
+        val fadingTail: Boolean,
+        // ── v3.6.13 (P1-2): 저대비 다중 판정 신호 (기본값은 기존 호출부 호환용 · analyzeSpeech 가 채운다) ──
+        /** 연속 발화 구간 개수 */
+        val runCount: Int = 0,
+        /** 연속 발화 구간([ORGANIZED_RUN_MS] 이상)에 들어간 유효 발화 합 (ms) */
+        val organizedVoicedMs: Int = 0,
+        /** 가장 긴 연속 발화의 시작 상승폭(dB) — 시작 전 바닥 대비 첫 100ms 최고 RMS */
+        val onsetRiseDb: Double = 0.0,
+        /** 최고 RMS / 배경 바닥 (dB) — 동적범위 */
+        val peakToFloorDb: Double = 0.0
     )
 
     /** 업로드 판단 결과 — [send] 와 진단용 [reason] */
     data class SpeechDecision(val send: Boolean, val reason: String)
+
+    /** v3.6.13 (P1-2): 저대비(<22dB) 녹음의 다중 판정 종류 */
+    enum class LowContrastKind {
+        /** 대비 ≥ 22dB — 저대비 규칙 적용 대상이 아님 */
+        NONE,
+        /** (a) 짧은 잡음 조각 — 차단 */
+        SHORT_BURST,
+        /** (b) 꾸준한 배경음(TV·주변 소음) — 차단 */
+        STEADY_BACKGROUND,
+        /** (c) 배경음 위의 실제 사용자 발화 — Whisper 로 보낸다 */
+        FOREGROUND_OVER_FLOOR
+    }
+
+    /** v3.6.13 (P1-2): 다중 판정 결과 — 종류 · 맞은 신호들 · 로그용 사유 */
+    data class LowContrastVerdict(
+        val kind: LowContrastKind,
+        val signals: List<String>,
+        val reason: String
+    )
 
     /**
      * v3.6.8-context-vad: 원음 PCM(16kHz 모노 PCM16)을 20ms 프레임으로 재어 발화 근거를 만든다.
@@ -273,6 +331,9 @@ object WhisperSttClient {
         var bestMs = 0
         var runStart = -1
         var runMs = 0
+        // v3.6.13 (P1-2): 연속 발화 구간 기록 (구간 개수 · 구간 안에 들어간 발화 길이 분포)
+        val runMsList = IntArray(frames)
+        var runCount = 0
         for (f in 0 until frames) {
             if (rms[f] > peakRms) peakRms = rms[f]
             if (rms[f] >= threshold) {
@@ -292,10 +353,14 @@ object WhisperSttClient {
                 }
             } else {
                 bg[bgCount++] = rms[f]
-                runStart = -1
-                runMs = 0
+                if (runStart >= 0) {
+                    runMsList[runCount++] = runMs
+                    runStart = -1
+                    runMs = 0
+                }
             }
         }
+        if (runStart >= 0) runMsList[runCount++] = runMs
         val voicedRms = if (voicedFrames > 0) Math.sqrt(voicedSq / voicedFrames) else 0.0
         val backgroundRms = if (bgCount > 0) {
             val b = bg.copyOf(bgCount)
@@ -303,6 +368,36 @@ object WhisperSttClient {
             if (bgCount % 2 == 1) b[bgCount / 2] else (b[bgCount / 2 - 1] + b[bgCount / 2]) / 2.0
         } else 0.0
         val contrastDb = if (voicedRms > 0.0) 20.0 * Math.log10(voicedRms / Math.max(backgroundRms, 1.0)) else 0.0
+        // v3.6.13 (P1-2): 연속 발화 구간에 들어간 발화 길이 합 (흩어진 잡음 조각과 이어지는 말소리를 가른다)
+        var organizedVoicedMs = 0
+        for (r in 0 until runCount) if (runMsList[r] >= ORGANIZED_RUN_MS) organizedVoicedMs += runMsList[r]
+        // v3.6.13 (P1-2): 시작 상승폭 — 가장 긴 연속 발화가 시작되기 전 바닥과 시작 직후 100ms 최고 RMS 의 차이(dB)
+        var onsetRiseDb = 0.0
+        if (bestStart >= 0 && bestEnd > bestStart) {
+            var preCount = 0
+            val pre = DoubleArray(ONSET_LOOKBACK_FRAMES)
+            var p = bestStart - 1
+            while (p >= 0 && bestStart - p <= ONSET_LOOKBACK_FRAMES) {
+                if (rms[p] < threshold) pre[preCount++] = rms[p]
+                p--
+            }
+            val baseline: Double = if (preCount > 0) {
+                val arr = pre.copyOf(preCount)
+                Arrays.sort(arr)
+                arr[arr.size / 2]
+            } else {
+                backgroundRms
+            }
+            if (baseline > 0.0) {
+                var onsetPeak = 0.0
+                val to = Math.min(bestEnd, bestStart + ONSET_PEAK_FRAMES)
+                for (f in bestStart until to) if (rms[f] > onsetPeak) onsetPeak = rms[f]
+                onsetRiseDb = 20.0 * Math.log10(Math.max(onsetPeak, 1.0) / Math.max(baseline, 1.0))
+            }
+        }
+        val peakToFloorDb = if (backgroundRms > 0.0) {
+            20.0 * Math.log10(Math.max(peakRms, 1.0) / Math.max(backgroundRms, 1.0))
+        } else 0.0
         // 가장 긴 구간의 10ms 하위 프레임 모양 (어택·감쇠·꼬리)
         var attackRatio = 0.0
         var decayRatio = 0.0
@@ -351,7 +446,11 @@ object WhisperSttClient {
             contrastDb = contrastDb,
             attackRatio = attackRatio,
             decayRatio = decayRatio,
-            fadingTail = fadingTail
+            fadingTail = fadingTail,
+            runCount = runCount,
+            organizedVoicedMs = organizedVoicedMs,
+            onsetRiseDb = onsetRiseDb,
+            peakToFloorDb = peakToFloorDb
         )
     }
 
@@ -376,9 +475,11 @@ object WhisperSttClient {
      *  - 첫 0.2초([GUARD_TAIL_MS]) 안에서 가장 긴 구간이 시작부터 단조 감소하는 꼬리 모양([SpeechEvidence.fadingTail])이면
      *    호출 응답음·TTS 잔향 꼬리로 보고 탈락 — 어택이 있는('초기 200ms'의 실제 짧은 한 음절) 발화는 통과한다.
      *  - [trimmedBytes] 는 44바이트 WAV 헤더를 포함한 WAV 전체 크기 (여기서는 '오디오가 있는지'만 본다).
-     *  - v3.6.10-anti-echo: 배경 대비 < 22dB 인 저대비 주변 잡음([isLowContrastNoise])은
-     *    짧든 길든 Whisper 로 보내지 않는다 (실사고 13:53:06~13:54:38 환각 루프).
+     *  - v3.6.10-anti-echo: 배경 대비 < 22dB 인 저대비 주변 잡음은 Whisper 로 보내지 않는다 (실사고 13:53:06~13:54:38 환각 루프).
      *    실제 발화(31~37dB) · 조용한 방 작은 목소리(보통 24dB 이상) · 보호 발화 11종은 그대로 통과.
+     *  - v3.6.13 (P1-2): 저대비(<22dB) 라고 무조건 버리지 않고 [classifyLowContrast] 다중 판정을 거친다 —
+     *    (a) 짧은 잡음 · (b) 꾸준한 배경음은 그대로 차단(사유 "저대비 잡음(...)"),
+     *    (c) 배경음 위의 실제 사용자 발화(TV 켜짐 환경 20:51:20~20:52:02)는 "배경음 위 발화(...)" 로 통과시킨다.
      */
     fun evaluateSpeech(
         voicedFrames: Int,
@@ -411,12 +512,14 @@ object WhisperSttClient {
                 return SpeechDecision(false, "호출 응답음 꼬리 의심(첫 " + evidence.longestRunStartMs + "ms · 단조 감쇠)")
             }
         }
-        // v3.6.10-anti-echo: 저대비 주변 잡음 — 강한 발화(3프레임·300ms)라도 대비<22dB·보내지 않는다
-        if (isLowContrastNoise(evidence, activeMs)) {
-            return SpeechDecision(
-                false,
-                String.format(Locale.US, "저대비 잡음(대비 %.1fdB · 연속 %dms)", evidence.contrastDb, evidence.longestRunMs)
-            )
+        // v3.6.13 (P1-2): 저대비 다중 판정 — 짧은 잡음/배경음은 차단, 배경음 위의 진짜 발화는 통과
+        val low = classifyLowContrast(evidence, activeMs)
+        when (low.kind) {
+            LowContrastKind.SHORT_BURST, LowContrastKind.STEADY_BACKGROUND ->
+                return SpeechDecision(false, low.reason)
+            LowContrastKind.FOREGROUND_OVER_FLOOR ->
+                return SpeechDecision(true, low.reason)
+            LowContrastKind.NONE -> { /* 대비 ≥ 22dB — 아래 기존 판정 그대로 */ }
         }
         if (strong) return SpeechDecision(true, "정상 발화")
         val why = if (voicedFrames == 1 && activeMs == 0) "짧은 한 음절(초기 구간)" else "짧은 발화"
@@ -424,20 +527,72 @@ object WhisperSttClient {
     }
 
     /**
-     * v3.6.10-anti-echo: 저대비 주변 잡음 판정 (실사고 13:53:06 ~ 13:54:38).
+     * v3.6.13 (P1-2): 저대비(대비 < [LOW_CONTRAST_MAX_DB] 22dB) 녹음 다중 판정.
+     *  22dB 기준은 그대로다 — 다만 "22dB 미만 = 무조건 폐기" 를 세 갈래로 나눈다.
+     *   (a) [LowContrastKind.SHORT_BURST] 짧은 잡음 조각 — 연속 < [LOW_CONTRAST_RUN_MS] 300ms 또는 신호 ≤ [LOW_CONTRAST_SHORT_ACTIVE_MS] 250ms
+     *       (실사고 13:53:27 · 13:53:52 · 13:54:19 · 13:54:38 · 14:23:40 · 14:23:47 · 14:23:50)
+     *   (b) [LowContrastKind.STEADY_BACKGROUND] 꾸준한 배경음(TV·주변 소음) — 연속 발화가 짧거나([FOREGROUND_MIN_RUN_MS] 900ms 미만)
+     *       또는 여러 신호가 [FOREGROUND_MIN_SIGNALS] 개에 못 미친다 (실사고 13:53:06 · 15.8dB · 연속 660ms)
+     *   (c) [LowContrastKind.FOREGROUND_OVER_FLOOR] 배경음 위의 실제 사용자 발화 —
+     *       연속 발화 ≥ 900ms 이고, 아래 6개 신호 중 3개 이상이 맞을 때만:
+     *         · 발화량 [FOREGROUND_MIN_VOICED_MS] 6초 이상
+     *         · 신호(활성) 시간 [FOREGROUND_MIN_ACTIVE_MS] 6초 이상
+     *         · 발화 비율(voicedMs / totalMs) ≥ [FOREGROUND_MIN_DUTY] 0.35
+     *         · 시작 상승폭 onsetRiseDb ≥ [FOREGROUND_MIN_ONSET_RISE_DB] 6dB
+     *         · 동적범위 peakToFloorDb ≥ [FOREGROUND_MIN_PEAK_TO_FLOOR_DB] 19dB (field 가 0이면 peakRms/backgroundRms 로 계산)
+     *         · 연속 발화 분포 — 연속 구간(≥[ORGANIZED_RUN_MS] 200ms) 안의 발화가 유효 발화의 [FOREGROUND_ORGANIZED_SHARE] 60% 이상
+     *       (실사고 20:51:20 · 20:51:41 · 20:52:02 — TV 켜짐 · 대비 15.9~18.9dB · 유효음성 9.4~12.4초 · 연속 1240~1280ms · 발화 비율 0.47~0.62)
+     *  힌트 메아리([WhisperHintPolicy.isHintEcho]) · 응답음 꼬리 · 작은 목소리 보호는 이 판정과 별개로 그대로 동작한다.
+     */
+    fun classifyLowContrast(evidence: SpeechEvidence, activeMs: Int): LowContrastVerdict {
+        val c = evidence.contrastDb
+        if (c >= LOW_CONTRAST_MAX_DB) return LowContrastVerdict(LowContrastKind.NONE, emptyList(), "")
+        // (a) 짧은 잡음 조각
+        if (evidence.longestRunMs < LOW_CONTRAST_RUN_MS || activeMs <= LOW_CONTRAST_SHORT_ACTIVE_MS) {
+            return LowContrastVerdict(
+                LowContrastKind.SHORT_BURST, emptyList(),
+                String.format(Locale.US, "저대비 잡음(대비 %.1fdB · 연속 %dms · 짧은 잡음)", c, evidence.longestRunMs)
+            )
+        }
+        val duty = if (evidence.totalMs > 0) evidence.voicedMs.toDouble() / evidence.totalMs else 0.0
+        val peakToFloor = if (evidence.peakToFloorDb > 0.0) evidence.peakToFloorDb
+        else if (evidence.backgroundRms > 0.0 && evidence.peakRms > 0.0) 20.0 * Math.log10(evidence.peakRms / evidence.backgroundRms)
+        else 0.0
+        val organizedShare = if (evidence.voicedMs > 0) evidence.organizedVoicedMs.toDouble() / evidence.voicedMs else 0.0
+        val signals = ArrayList<String>(6)
+        if (evidence.voicedMs >= FOREGROUND_MIN_VOICED_MS) signals.add("발화량")
+        if (activeMs >= FOREGROUND_MIN_ACTIVE_MS) signals.add("신호시간")
+        if (duty >= FOREGROUND_MIN_DUTY) signals.add("발화비율")
+        if (evidence.onsetRiseDb >= FOREGROUND_MIN_ONSET_RISE_DB) signals.add("시작상승")
+        if (peakToFloor >= FOREGROUND_MIN_PEAK_TO_FLOOR_DB) signals.add("동적범위")
+        if (organizedShare >= FOREGROUND_ORGANIZED_SHARE) signals.add("발화분포")
+        val sustained = evidence.longestRunMs >= FOREGROUND_MIN_RUN_MS
+        if (sustained && signals.size >= FOREGROUND_MIN_SIGNALS) {
+            return LowContrastVerdict(
+                LowContrastKind.FOREGROUND_OVER_FLOOR, signals,
+                String.format(
+                    Locale.US, "배경음 위 발화(대비 %.1fdB · 연속 %dms · 유효음성 %dms · %s)",
+                    c, evidence.longestRunMs, evidence.voicedMs, signals.joinToString("+")
+                )
+            )
+        }
+        return LowContrastVerdict(
+            LowContrastKind.STEADY_BACKGROUND, signals,
+            String.format(Locale.US, "저대비 잡음(대비 %.1fdB · 연속 %dms · 배경음)", c, evidence.longestRunMs)
+        )
+    }
+
+    /**
+     * v3.6.10-anti-echo + v3.6.13 (P1-2): 저대비 주변 잡음 판정 (실사고 13:53:06 ~ 13:54:38 · 14:23:40~50).
      *  - 짧은 저대비 잡음: 대비 < 22dB && 연속 < 300ms — 13:53:27(15.0dB · 연속 160ms) ·
-     *    13:53:52(19.2dB · 200ms) · 13:54:19(18.6dB · 200ms) · 13:54:38(20.0dB · 200ms)
-     *  - 아주 짧은 저대비 잡음: 신호 ≤ 250ms && 대비 < 21dB
-     *  - 긴 저대비 배경 잡음: 길지만 대비 < 22dB — 13:53:06(15.8dB · 14.7초 · 연속 660ms)
-     *  - 실제 발화 6턴은 31.0~37.2dB · 조용한 방 작은 목소리는 보통 24dB 이상 → 보호된다.
-     *  → 결국 대비 22dB 미만은 길이와 무관하게 Whisper 로 보내지 않는다.
+     *    13:53:52(19.2dB · 200ms) · 13:54:19(18.6dB · 200ms) · 13:54:38(20.0dB · 200ms) · 14:23:40~50(13.4~15.1dB · 100~220ms)
+     *  - 긴 저대비 배경 잡음: 길지만 대비 < 22dB — 13:53:06(15.8dB · 14.7초 · 연속 660ms) → 연속 발화 660ms < 900ms 라 그대로 차단
+     *  - v3.6.13: 배경음 위의 실제 사용자 발화(연속 ≥ 900ms + 다중 신호 3개 이상)는 잡음으로 보지 않는다.
+     *  → 대비 22dB 미만은 여전히 Whisper 로 보내지 않는다 (단, 배경음 위 실제 발화만 통과).
      */
     fun isLowContrastNoise(evidence: SpeechEvidence, activeMs: Int): Boolean {
-        val c = evidence.contrastDb
-        val shortLowContrast = c < LOW_CONTRAST_MAX_DB && evidence.longestRunMs < LOW_CONTRAST_RUN_MS
-        val veryShortLowContrast = activeMs <= LOW_CONTRAST_SHORT_ACTIVE_MS && c < LOW_CONTRAST_SHORT_DB
-        val longLowContrast = c < LOW_CONTRAST_MAX_DB
-        return shortLowContrast || veryShortLowContrast || longLowContrast
+        val k = classifyLowContrast(evidence, activeMs).kind
+        return k == LowContrastKind.SHORT_BURST || k == LowContrastKind.STEADY_BACKGROUND
     }
 
     /** v3.6.8-context-vad: evaluateSpeech 의 통과 여부만 — 이름 유지 (hasEnoughSpeech) */

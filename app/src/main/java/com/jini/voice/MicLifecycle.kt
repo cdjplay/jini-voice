@@ -773,3 +773,109 @@ class MicInputHealth(
         return MicRecoveryAction.RECREATE_NOW
     }
 }
+
+/**
+ * v3.6.13 (P1-3): Android `NoiseSuppressor` 안전 연결 수명주기 (Android 의존 없음 — JVM 단위시험 가능).
+ *
+ * 실사고(2026-12-31 20:48~20:54 · TV 켜짐): Whisper 녹음 10회 중 7회가 20초 상한이었고, TV 대사가 섞여 들어왔다.
+ *  - Android `NoiseSuppressor.isAvailable()` 이 true 인 기기에서만, Whisper 녹음의 AudioRecord(audioSessionId)에
+ *    조용히 붙여 본다. 지원하지 않으면 시도조차 하지 않는다.
+ *  - `create` → null · 예외 → "생성 실패" (녹음은 그대로 계속)
+ *  - `enable` → false · 예외 → 만든 효과를 곧바로 `release` 하고 "활성 실패" (녹음은 그대로 계속)
+ *  - 절대 예외를 밖으로 던지지 않는다 — 이 클래스의 어떤 실패도 Whisper 녹음을 막지 않는다.
+ *  - [close] 는 몇 번을 불러도 실제 `release` 는 정확히 한 번 (stop/release 경로와 finally 가 겹쳐도 안전).
+ *  - 한계: 표준 NoiseSuppressor 는 기기·제조사마다 동작이 다르고, 한 마이크로 다른 스피커(TV)의 말소리를
+ *    완전히 분리하지 못한다. 연결 여부·결과만 로그로 남기고 성능을 보장하지 않는다.
+ */
+class NoiseSuppressorLifecycle(
+    private val available: Boolean,
+    private val create: (Int) -> Any?,
+    private val enable: (Any) -> Boolean,
+    private val release: (Any) -> Unit
+) {
+    private var effect: Any? = null
+
+    /** 마지막 연결 결과 상태 (진단 로그용): 미시도 · 미지원 · 세션 없음 · 생성 실패 · 활성 실패 · 연결됨 · 해제됨 */
+    var state: String = "미시도"
+        private set
+    /** 지금 기기에 억제 효과가 실제로 붙어 켜져 있는가 */
+    var active: Boolean = false
+        private set
+    var attachCalls: Int = 0
+        private set
+    var createCalls: Int = 0
+        private set
+    var enableCalls: Int = 0
+        private set
+    var releaseCalls: Int = 0
+        private set
+    var errorCount: Int = 0
+        private set
+
+    /** AudioRecord 생성 직후(세션 id 확보 뒤) 한 번 호출 — 결과를 한 줄 로그 문구로 돌려준다 */
+    fun attach(sessionId: Int): String {
+        if (active) return "노이즈억제 이미 연결됨"
+        attachCalls++
+        if (!available) {
+            state = "미지원"
+            return "노이즈억제 미지원 — 그대로 녹음"
+        }
+        if (sessionId <= 0) {
+            state = "세션 없음"
+            return "노이즈억제 세션 없음 — 그대로 녹음"
+        }
+        createCalls++
+        val fx = try {
+            create(sessionId)
+        } catch (t: Throwable) {
+            errorCount++
+            null
+        }
+        if (fx == null) {
+            state = "생성 실패"
+            return "노이즈억제 연결 실패(생성) — 그대로 녹음"
+        }
+        enableCalls++
+        val ok = try {
+            enable(fx)
+        } catch (t: Throwable) {
+            false
+        }
+        if (!ok) {
+            errorCount++
+            try {
+                releaseCalls++
+                release(fx)
+            } catch (t: Throwable) {
+                errorCount++
+            }
+            state = "활성 실패"
+            return "노이즈억제 활성 실패 — 그대로 녹음"
+        }
+        effect = fx
+        active = true
+        state = "연결됨"
+        return "노이즈억제(NoiseSuppressor) 연결 — 기기 기본 억제 켬"
+    }
+
+    /** 녹음 stop/release 때 호출 — 실제 release 는 한 번만, 예외는 삼킨다 */
+    fun close(): String {
+        val fx = effect
+        effect = null
+        active = false
+        if (fx == null) {
+            if (state == "연결됨") state = "해제됨"
+            return "노이즈억제 해제 — 연결된 것 없음"
+        }
+        releaseCalls++
+        return try {
+            release(fx)
+            state = "해제됨"
+            "노이즈억제 해제 완료"
+        } catch (t: Throwable) {
+            errorCount++
+            state = "해제 오류"
+            "노이즈억제 해제 오류 무시"
+        }
+    }
+}

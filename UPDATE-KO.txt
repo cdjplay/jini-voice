@@ -1,3 +1,15 @@
+Jini 3.6.13 (versionCode 66) — 3.6.12 전체 포함 + TV 켜짐 환경 저대비 다중 판정(P1-2) · 높은 바닥 발화 끝 판정 + NoiseSuppressor 안전 연결(P1-3)
+0) 최우선 원칙: 8095/8096 서버 무변경 · 마이크 감도·20초 상한·호출 감도·작은 목소리·1음절 제어·저대비 차단(22dB 기준)·anti-echo(26dB · 짧은 키워드 힌트)·배터리 절약·MediaPlayer WAV 호출음(ToneGenerator/AudioTrack 0건)·220ms 여유·잠금화면·마이크 단일 소유권·고정 서명 키 그대로 · 특정 테스트 낱말 하드코딩 없음.
+1) [P1-2 저대비 다중 판정] WhisperSttClient: LOW_CONTRAST_MAX_DB 22dB 기준은 그대로. "대비<22dB = 길이와 무관하게 버림(longLowContrast)" 제거 → classifyLowContrast 다중 판정: (a) SHORT_BURST(연속<300ms 또는 신호≤250ms) 차단 · (b) STEADY_BACKGROUND(연속<900ms 또는 신호 3개 미만) 차단 · (c) FOREGROUND_OVER_FLOOR(연속≥900ms + 6신호 중 3개 이상: 발화량≥6초·신호시간≥6초·발화비율≥0.35·시작상승≥6dB·동적범위≥19dB·연속발화분포≥60%) 전송. analyzeSpeech 에 runCount·organizedVoicedMs·onsetRiseDb·peakToFloorDb 추가(기본값 있는 필드). 실사고 20:51:20(16.3dB/12420ms/연속1240) · 20:51:41(15.9dB/9780ms/1280) · 20:52:02(18.9dB/9380ms/1240) 통과 · 13:53:06(15.8dB/연속660ms) · 14:23:40~50(13.4~15.1dB/100~220ms) 차단 유지. 차단 사유 "저대비 잡음(대비 … · 연속 … · 짧은 잡음/배경음)" · 통과 사유 "배경음 위 발화(...)". isHintEcho·응답음 꼬리·작은 목소리 보호 그대로.
+2) [P1-3 높은 바닥(TV) 발화 끝 판정] CommandEnd: floor≥ELEVATED_FLOOR_RMS(60) 이면 앞쪽 발화 수준(foregroundLevelRms, 바닥×3=+9.5dB 이상만 인정)을 기억 → 그 0.5배(−6dB) 이하로 내려온 프레임은 문턱을 넘어도 quiet 로(returnedFrames). 말 끝+2초 뒤 정상 종료(20초 상한 아님), 이어지는 말은 20초 상한 유지, 중간 1.5초 쉼은 끊지 않음. 조용한 방(바닥<60)은 규칙 미적용(느린 말 안 끊김). 마이크 감도·문턱·20초 상한 무변경. 높은 바닥 판정 시 진단 로그 한 줄.
+3) [P1-3 NoiseSuppressor] MicLifecycle.kt NoiseSuppressorLifecycle(순수 정책) + VoiceService.runWhisperCapture: NoiseSuppressor.isAvailable() 인 기기에서만 AudioRecord.audioSessionId 에 연결, 결과 로그(연결/미지원/생성 실패/활성 실패/해제), create null·예외·enable false·예외·release 예외 모두 삼켜 녹음 안 막음, AudioRecord.release 전에 정확히 1회 해제. 한계: 한 마이크+표준 NS 로 외부 TV 말소리 완전 분리 불가(문서·보고 명시).
+4) [P2 화자 구분] 등록 사용자 vs TV 화자 검증은 이번 버전 미탑재 — 비용 대비 효과 검토 메모만 작성.
+5) 버전 3.6.13 / versionCode 66 — app/build.gradle.kts · VoiceDiagnostic.kt(APP_VERSION).
+수정 파일: app/src/main/java/com/jini/voice/{WhisperSttClient.kt, CommandEnd.kt, MicLifecycle.kt, VoiceService.kt, VoiceDiagnostic.kt}, app/build.gradle.kts, README.md, UPDATE-KO.txt.
+검증: checks/WhisperSttTest.kt(892 = 801 + 15부 91) · checks/MicLifecycleTest.kt(598 = 374 + 5부 224) · VoiceDiagnosticTest(380) · OnlineSttTest(99) · WakeWordGuardTest(478) · EndCommandTest(298) · SimpleGptTest(123) · ChimeTest(601) · Wake114Test(1,602,827) · QuietWakePolicyTest(125,078) ALL PASS · GitHub Actions assembleDebug · apksigner verify(고정 서명 3cb82c26…8ae0e8) · zipalign · dex ToneGenerator/AudioTrack/TONE_PROP_BEEP/MODE_STATIC 0건.
+미검증(실기기): 보조폰 실설치·덮어쓰기, 실제 TV 켜진 방에서 대화 끝 2초 종료·TS 무선·기기별 NoiseSuppressor 효과, TV 대사와 사용자 음성이 비슷한 크기일 때 한계. 기존 APK 삭제 금지(같은 고정 서명 키라 덮어쓰기 설치 가능).
+
+---
 Jini 3.6.12 (versionCode 65) — 3.6.11 전체 포함 + 독립 교차검증 P1 5건 · P2 최소 수정
 0) 최우선 원칙: 8095/8096 서버 무변경 · 호출 감도·작은 목소리·저대비 잡음 차단·anti-echo·배터리 절약·MediaPlayer WAV 호출음(ToneGenerator/AudioTrack 0건)·220ms 여유·잠금화면·고정 서명 키 그대로 · 특정 테스트 낱말 하드코딩 없음.
 1) [P1-1 소유권 누수] MicLifecycle.kt MicOpenFlow.open: mic.acquire 성공 직후 bindLease 로 그 세대에 소유권 저장 → AudioRecord 생성자 예외·생성 실패·시작 실패·시작 예외·취소 어느 경로에서도 releaseAll(stop→release→소유권 반납, 멱등) 정확히 1회. SherpaKwsWakeEngine/SherpaWakeEngine openOwned 와 BargeInListener(획득 즉시 lease 저장) 적용.

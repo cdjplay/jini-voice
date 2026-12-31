@@ -15,6 +15,7 @@ import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.AudioRecordingConfiguration
 import android.media.MediaRecorder
+import android.media.audiofx.NoiseSuppressor
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.os.Build
@@ -852,6 +853,7 @@ class VoiceService : Service() {
                 return
             }
             var rec: AudioRecord? = null
+            var nsLease: NoiseSuppressorLifecycle? = null
             try {
                 val source = if (Settings.micSource(this) == Settings.MIC_SOURCE_VOICE) {
                     MediaRecorder.AudioSource.VOICE_RECOGNITION
@@ -887,6 +889,34 @@ class VoiceService : Service() {
                 }
                 // v3.6.12 (P2-6): 실제 녹음 객체 수명주기 추적 등록 (release 완료 뒤 finally 에서 해제)
                 micOwnership.attachRecord(r)
+                // v3.6.13 (P1-3): NoiseSuppressor — NoiseSuppressor.isAvailable() 인 기기에서만 Whisper AudioRecord 세션에 조용히 연결.
+                //  지원 안 함 · 생성 실패 · 활성 실패 · 예외 모두 녹음을 막지 않는다 (finally 에서 한 번만 release).
+                val nsLife = NoiseSuppressorLifecycle(
+                    available = try {
+                        NoiseSuppressor.isAvailable()
+                    } catch (t: Throwable) {
+                        false
+                    },
+                    create = { sid ->
+                        try {
+                            NoiseSuppressor.create(sid)
+                        } catch (t: Throwable) {
+                            null
+                        }
+                    },
+                    enable = { fx ->
+                        val ns = fx as NoiseSuppressor
+                        try {
+                            ns.enabled = true
+                            ns.enabled
+                        } catch (t: Throwable) {
+                            false
+                        }
+                    },
+                    release = { fx -> (fx as NoiseSuppressor).release() }
+                )
+                nsLease = nsLife
+                LogBus.add("마이크", nsLife.attach(r.audioSessionId) + " · 세션=" + r.audioSessionId + " · 세대=" + lease.generation)
                 LogBus.add(
                     "마이크",
                     "입력 시작 — Whisper 녹음 · 소유자=" + lease.owner.label + " · 세대=" + lease.generation + " · " + micOwnership.snapshot()
@@ -929,6 +959,17 @@ class VoiceService : Service() {
                     activeMs = end.active / 16
                     voicedFrames = end.voicedFrames
                     frames = end.totalFrames
+                    // v3.6.13 (P1-3): 높은 바닥(TV·배경 소음) 발화 끝 판정이 쓰였는지 진단 한 줄
+                    if (end.elevatedFloor && end.foregroundLevelRms > 0.0) {
+                        LogBus.add(
+                            "인식",
+                            String.format(
+                                Locale.US,
+                                "Whisper 종료 판정 — 높은 바닥 모드 · 앞쪽 발화 수준 %.0f · 바닥 %.0f · 배경 복귀 %d프레임 · 사유=%s",
+                                end.foregroundLevelRms, if (level.floorRms > 0.0) level.floorRms else ambient, end.returnedFrames, end.reason
+                            )
+                        )
+                    }
                 }
             } finally {
                 // v3.6.11: 원음이 이미 메모리(pcm)에 확보됐다 — 네트워크 업로드(최대 12초) 전에 AudioRecord 를 즉시 stop/release 하고
@@ -941,6 +982,12 @@ class VoiceService : Service() {
                         // 무시
                     }
                     micOwnership.markStopped(lease.owner, lease.generation)
+                    try {
+                        // v3.6.13 (P1-3): NoiseSuppressor 는 AudioRecord.release 전에 정확히 한 번 해제
+                        nsLease?.close()
+                    } catch (t: Throwable) {
+                        // 무시
+                    }
                     try {
                         r.release()
                     } catch (t: Throwable) {

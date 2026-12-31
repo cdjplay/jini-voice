@@ -22,6 +22,31 @@
 
 ---
 
+## v3.6.13 변경 (2026-12-31 · `versionCode 66`) — TV 켜짐 환경 · 저대비 다중 판정(P1-2) · 높은 바닥 발화 끝 판정 + NoiseSuppressor 안전 연결(P1-3)
+
+> v3.6.12(`c7d1d4b`) 전체가 그대로 들어 있습니다. 8095/8096 서버 무변경. 호출 감도 · 작은 목소리 · 1음절 제어 · 잠금화면 · 배터리 절약 · `MediaPlayer` `.wav` 호출음(`ToneGenerator`/`AudioTrack`/`TONE_PROP_BEEP`/`MODE_STATIC` 0건) · anti-echo(힌트 메아리 26dB · 짧은 키워드 힌트) · 마이크 단일 소유권(`MicOpenFlow` · `NativeModelGate` · `MicRecreateBudget` · `AcceptGenerationGate` · `attachRecord`/`detachRecord`) · 220ms 여유 · 고정 서명(`3cb82c26…8ae0e8`)은 **무변경**입니다. 마이크 감도와 20초 상한은 **그대로**입니다(낮추거나 줄이지 않음). 특정 테스트 낱말·시간 하드코딩 없음.
+
+- **① P1-2 저대비 다중 판정 — `contrast < 22dB` 통째 폐기 제거 (`WhisperSttClient.kt` `classifyLowContrast` · `analyzeSpeech` · `evaluateSpeech`)**
+  - `LOW_CONTRAST_MAX_DB = 22.0` 기준은 **그대로** 둡니다. 바뀐 것은 "22dB 미만 = 길이와 무관하게 버림(`longLowContrast`)" 이 아니라, 저대비 녹음을 세 갈래로 나누는 **다중 조건 판정**입니다:
+    - **(a) `SHORT_BURST` 짧은 잡음 조각** (연속 < 300ms 또는 신호 ≤ 250ms) → 차단 (13:53:27 · 13:53:52 · 13:54:19 · 13:54:38 · 14:23:40 · 14:23:47 · 14:23:50)
+    - **(b) `STEADY_BACKGROUND` 꾸준한 배경음(TV·주변 소음)** — 연속 발화가 900ms 미만이거나 아래 신호가 3개 미만 → 차단 (13:53:06 · 15.8dB · 연속 660ms · 14.7초)
+    - **(c) `FOREGROUND_OVER_FLOOR` 배경음 위의 실제 사용자 발화** → Whisper 로 **전송** (20:51:20 · 20:51:41 · 20:52:02 — TV 켜짐 · 대비 15.9~18.9dB · 유효음성 9.4~12.4초 · 연속 1.24~1.28초)
+  - 통과 조건: **연속 발화 ≥ 900ms** 이고, 6개 신호 중 **3개 이상** — ① 발화량 ≥ 6초 ② 신호(활성) 시간 ≥ 6초 ③ 발화 비율(voicedMs/전체) ≥ 0.35 ④ 시작 상승폭(onsetRiseDb) ≥ 6dB ⑤ 동적범위(peakRms / 바닥) ≥ 19dB ⑥ 연속 발화 분포(≥200ms 구간 안의 발화 ≥ 60%).
+  - `analyzeSpeech` 가 원음 20ms 프레임에서 새로 재는 값: `runCount` · `organizedVoicedMs` · `onsetRiseDb`(가장 긴 연속 발화 시작 전 200ms 바닥 대비 첫 100ms 최고 RMS) · `peakToFloorDb`. `SpeechEvidence` 끝에 기본값 있는 필드로만 추가해 기존 호출부 호환.
+  - 차단 사유 문구는 그대로 `저대비 잡음(대비 X dB · 연속 Y ms · 짧은 잡음/배경음)` — 로그 `사유=저대비 잡음(...)` 유지. 통과 사유는 `배경음 위 발화(대비 … · 연속 … · 유효음성 … · 맞은 신호)`.
+  - 힌트 메아리(`WhisperHintPolicy.isHintEcho`)·응답음 꼬리·작은 목소리 보호는 이 판정과 별개로 그대로 동작합니다.
+- **② P1-3 높은 바닥(TV·배경 소음) 발화 끝 판정 + NoiseSuppressor 안전 연결 (`CommandEnd.kt` · `VoiceService.runWhisperCapture` · `MicLifecycle.kt` `NoiseSuppressorLifecycle`)**
+  - 실사고 20:48~20:54(TV 켜짐): 10회 중 7회가 20초 상한 — 사용자가 말을 멈춰도 TV 대사가 문턱(2.2×바닥)을 넘어 "무음 2초"가 시작되지 않았습니다.
+  - `CommandEnd`: 바닥이 높을 때(`floor ≥ ELEVATED_FLOOR_RMS` 60 — 조용한 방 바닥은 보통 30~52, TV 켜짐 실측 82~139) **앞쪽 발화 수준(`foregroundLevelRms`)** 을 기억하고, 그 수준의 **0.5배(−6dB) 이하**로 내려온 프레임은 문턱을 넘어도 "배경으로 돌아간 것"으로 보고 quiet 로 셉니다 → 말 끝 + 2초 뒤 정상 종료(20초 상한 아님). 말이 이어지면(수준 유지) 끝나지 않습니다.
+  - **조용한 방(바닥 < 60)에서는 이 규칙을 쓰지 않습니다** — 느리게·쉬면서 말하는 사람을 끊지 않습니다(기존 1.14 문턱·2초 규칙 그대로). 마이크 감도·문턱·20초 상한 무변경. 높은 바닥 판정이 쓰인 녹음은 진단 한 줄(`Whisper 종료 판정 — 높은 바닥 모드 …`)을 남깁니다.
+  - **NoiseSuppressor**: `NoiseSuppressor.isAvailable()` 이 true 인 기기에서만 Whisper `AudioRecord.audioSessionId` 에 조용히 연결합니다. 연결 결과를 로그(`노이즈억제(NoiseSuppressor) 연결 …` / `미지원` / `연결 실패(생성)` / `활성 실패`)로 남기고, `create` null·예외, `enable` 실패·예외, `release` 예외 모두 삼켜 **녹음을 절대 막지 않습니다**. 해제는 stop/release 경로에서 정확히 한 번(`finally`), `audioRecord.release()` **전에** 수행합니다(`NoiseSuppressorLifecycle` 순수 정책으로 JVM 시험).
+  - 한계(문서·보고에 명시): 한 마이크 + 표준 `NoiseSuppressor` 로 **다른 스피커(TV)의 말소리를 완전히 분리하지 못합니다**. 화자 구분(등록 사용자 vs TV 화자)은 이번 버전에 넣지 않았고 별도 검토 메모로만 정리했습니다.
+- **③ 버전 `3.6.13` / `versionCode 66`** — `app/build.gradle.kts` · `VoiceDiagnostic.kt`(APP_VERSION).
+- **검증**: `checks/WhisperSttTest.kt`(892 checks = 801 + 15부 91 — TV 켜짐 실사고 3턴 통과 · 연속 900/899 경계 · 신호 2개뿐 차단 · 14:23:40~50 · 13:53:06 차단 유지 · 합성 PCM TV 대사 조각 차단 · 합성 PCM TV 바닥 위 발화 통과(시작 상승·연속 분포·runCount) · 작은 목소리 4종·1음절 3종 보존 · CommandEnd 높은 바닥 종료/연속 말 20초/중간 쉼/약한 TV 소리/조용한 방 쉼) · `checks/MicLifecycleTest.kt`(598 checks = 374 + 5부 224 — NoiseSuppressor 미지원·정상 연결·중복 attach·세션 없음·create null/예외·enable false/예외·release 예외·100회 반복) · `VoiceDiagnosticTest`(380) · OnlineSttTest(99) · WakeWordGuardTest(478) · EndCommandTest(298) · SimpleGptTest(123) · ChimeTest(601) · Wake114Test(1,602,827) · QuietWakePolicyTest(125,078) ALL PASS · GitHub Actions assembleDebug · apksigner verify(고정 서명) · zipalign · dex `ToneGenerator`/`AudioTrack`/`TONE_PROP_BEEP`/`MODE_STATIC` 0건.
+- **미검증(실기기)**: 보조폰(S10+)·S23+ 실설치·덮어쓰기, 실제 TV 켜진 방에서 대화 끝 2초 종료 실측, 기기별 `NoiseSuppressor` 연결·효과 차이, TV 대사와 사용자 음성이 비슷한 크기일 때의 한계. (JVM 정책·합성 PCM 시험과 Android 빌드까지만 확인)
+
+---
+
 ## v3.6.12 변경 (2026-12-31 · `versionCode 65`) — 독립 교차검증 P1 5건 + P2 최소 수정
 
 > v3.6.11(`7e5c404`) 전체가 그대로 들어 있습니다. 호출 감도 · 작은 목소리 본문 인식 · 저대비 잡음 차단 · anti-echo · 배터리 절약 · `MediaPlayer` `.wav` 호출음(`ToneGenerator`/`AudioTrack` 0건) · 220ms 여유 · 잠금화면 · 고정 서명(`3cb82c26…8ae0e8`)은 **무변경**입니다. 특정 테스트 낱말을 예외 목록에 하드코딩하지 않았습니다.

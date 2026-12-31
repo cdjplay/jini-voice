@@ -20,6 +20,16 @@ package com.jini.voice
  *  `신호 Xms` 가 같은 기준이 된다. 바닥은 [QuietCommand.floorRms] 를 받거나(없으면 ambient) ambient 이하로 묶는다.
  *  시끄러운 방(배경 ≥ 150 · TV 켜짐)은 1.14 원래 문턱(1.48×배경) 그대로다.
  *  → 말이 끝나면 2.0초 뒤 "무음 2초"(글자 있음) 또는 2.5초 뒤 "신호 후 무음"으로 바로 끝나고, 20초 상한은 진짜 안전망으로만 남는다.
+ *
+ * v3.6.13 (P1-3) — TV·배경 소음이 있는 '높은 바닥' 환경의 발화 끝 판정:
+ *  실사고(2026-12-31 20:48~20:54 · TV 켜짐): 10회 중 7회가 20초 상한. 사용자가 말을 멈춰도 TV 대사가 계속
+ *  문턱(2.2×바닥)을 넘어 "무음 2초"가 시작되지 않았다.
+ *  고침(마이크 감도·20초 상한은 그대로): 바닥이 높을 때(floor ≥ [ELEVATED_FLOOR_RMS] 60 — 조용한 방 바닥은 보통 30~52)
+ *  **앞쪽 발화 수준([foregroundLevelRms])을 기억**하고, 그 수준보다 [ELEVATED_RETURN_RATIO] 0.5배(−6dB) 이하로 내려온
+ *  프레임은 소리가 문턱보다 커도 "배경으로 돌아간 것"으로 보고 조용함(quiet)으로 센다.
+ *  → 사용자가 말을 끝내고 TV 소리만 남으면 2초 뒤 정상 종료(20초 상한 아님).
+ *  → 말이 이어지는 동안에는 수준이 유지되어 끝나지 않는다. 조용한 방(바닥 < 60)에서는 이 규칙을 쓰지 않는다 —
+ *  느리게·쉬면서 말하는 사람을 끊지 않는다.
  */
 class CommandEnd {
     var samples: Int = 0
@@ -38,6 +48,15 @@ class CommandEnd {
         private set
     var totalFrames: Int = 0
         private set
+    /** v3.6.13 (P1-3): 높은 바닥(TV·배경 소음) 모드가 켜졌는가 (floor ≥ [ELEVATED_FLOOR_RMS]) */
+    var elevatedFloor: Boolean = false
+        private set
+    /** v3.6.13 (P1-3): 기억 중인 앞쪽 발화 수준(RMS) · 0 이면 아직 발화 없음 */
+    var foregroundLevelRms: Double = 0.0
+        private set
+    /** v3.6.13 (P1-3): 앞쪽 발화 수준 대비 −6dB 이하로 내려와 '배경으로 돌아간' 것으로 센 프레임 수 */
+    var returnedFrames: Int = 0
+        private set
 
     /** @param floor v3.6.2: 자체 측정 배경 바닥(QuietCommand.floorRms). 0 이하면 ambient 를 쓴다. */
     /** @return true = 수집 종료 */
@@ -48,12 +67,22 @@ class CommandEnd {
         totalFrames++
         val th = voiceThreshold(ambient, floor)
         lastThreshold = th
+        // v3.6.13 (P1-3): 바닥이 높은(TV·배경 소음) 환경인지 — 조용한 방 바닥은 보통 30~52
+        val base = if (floor > 0.0) floor else Math.max(ambient, 0.0)
+        elevatedFloor = base >= ELEVATED_FLOOR_RMS
         val sound = rms >= th
-        if (sound) {
+        // 앞쪽 발화(바닥보다 3배 = 약 +9.5dB 이상)가 있었고 지금 프레임이 그 수준보다 −6dB 이상 낮으면 TV·배경으로 돌아간 것으로 본다
+        val foregroundSeen = elevatedFloor && foregroundLevelRms > 0.0 && foregroundLevelRms >= base * ELEVATED_SPEECH_OVER_FLOOR
+        val returned = foregroundSeen && rms <= foregroundLevelRms * ELEVATED_RETURN_RATIO
+        if (sound && !returned) {
+            if (elevatedFloor) {
+                foregroundLevelRms = if (foregroundLevelRms <= 0.0) rms else Math.max(rms, foregroundLevelRms * ELEVATED_LEVEL_DECAY)
+            }
             voicedFrames++
             quiet = 0
             if (samples > SOUND_SKIP_SAMPLES) active += n
         } else {
+            if (returned) returnedFrames++
             quiet += n
         }
         val stop: Boolean
@@ -106,6 +135,15 @@ class CommandEnd {
         /** 9초 결과 없음 */
         const val NO_RESULT_SAMPLES = 144000
         const val NO_RESULT_QUIET_SAMPLES = 16000
+        // ── v3.6.13 (P1-3): 높은 바닥(TV·배경 소음) 발화 끝 판정 ──
+        /** 이 바닥 RMS 이상이면 TV·배경 소음이 깔린 '높은 바닥'으로 본다 (조용한 방 바닥 30~52 · TV 켜짐 실측 82~139) */
+        const val ELEVATED_FLOOR_RMS = 60.0
+        /** 바닥보다 이만큼(배) 높은 소리가 들어와야 '앞쪽 발화'로 인정한다 (3배 ≈ +9.5dB) */
+        const val ELEVATED_SPEECH_OVER_FLOOR = 3.0
+        /** 앞쪽 발화 수준보다 이 비율(0.5 = −6dB) 이하로 내려오면 배경으로 돌아간 것으로 본다 */
+        const val ELEVATED_RETURN_RATIO = 0.5
+        /** 앞쪽 발화 수준 기억의 프레임당 감쇠 (100ms 프레임 · 0.97 → 1초에 약 −1.3dB) */
+        const val ELEVATED_LEVEL_DECAY = 0.97
 
         /**
          * v3.6.2-online-stt: 프레임이 '발화(소리)'인지 가르는 문턱.
