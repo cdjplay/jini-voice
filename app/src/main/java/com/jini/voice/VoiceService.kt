@@ -72,6 +72,12 @@ class VoiceService : Service() {
         private const val MAX_SILENCE_RETRIES = 2
         /** v3.6.0-wake-guard: 본문 중 호출어 단독("지니야?" · 오인식 "기미야?")으로 다시 듣기를 반복할 수 있는 최대 횟수 (무음 재시도와 같은 2) */
         private const val MAX_WAKE_RETRIES = 2
+        /** v3.6.1-capture-fix: 잘린 1글자·군말 조각("아" · "음" · "ㅇ")으로 다시 듣기를 반복할 수 있는 최대 횟수 */
+        private const val MAX_FRAGMENT_RETRIES = 2
+        /** v3.6.1-capture-fix: 잘린 조각일 때의 짧은 안내 */
+        private const val FRAGMENT_PROMPT = "잘 못 들었어요, 다시 말씀해 주세요."
+        /** v3.6.1-capture-fix: 이만큼(ms) 이상 소리가 있었는데 1글자면 잘린 파편으로 본다 */
+        private const val FRAGMENT_MIN_SIGNAL_MS = 600
         private const val RECOG_TIMEOUT_MS = 20000L
         private const val WATCHDOG_MS = 30000L
         private const val THINKING_TIMEOUT_MS = 70000L
@@ -146,6 +152,8 @@ class VoiceService : Service() {
     private var silenceRetries = 0
     /** v3.6.0-wake-guard: 본문 중 호출어 단독(또는 오인식)이 연달아 들린 횟수 — AI로 보내지 않고 다시 듣기 */
     private var wakeRetries = 0
+    /** v3.6.1-capture-fix: 잘린 1글자·군말 조각이 연달아 들린 횟수 — AI로 보내지 않고 다시 듣기 */
+    private var fragmentRetries = 0
     private var lastWakeAt = 0L
     private var backoffMs = BACKOFF_MIN_MS
 
@@ -628,6 +636,7 @@ class VoiceService : Service() {
         listeningActive = false
         silenceRetries = 0
         wakeRetries = 0
+        fragmentRetries = 0
         cueChimePlayedByBargeIn = false
         stopBargeIn()
         cancelRecognitionTimeout()
@@ -816,7 +825,46 @@ class VoiceService : Service() {
             handleWakeOnly(text, gen)
             return
         }
+        // v3.6.1-capture-fix: 잘린 1글자·군말 조각("아" · "음" · "ㅇ" 등)은 8095/8096 AI로 보내지 않고 다시 듣는다
+        if (WakeWordGuard.isIncompleteFragment(text, captureHadStrongSignal())) {
+            handleFragment(text, gen)
+            return
+        }
         askJini(text, gen)
+    }
+
+    /** v3.6.1-capture-fix: 1.14 QuietCommand 캡처에서 소리(발화)가 0.6초 이상 있었는지 (SpeechRecognizer 경로는 false) */
+    private fun captureHadStrongSignal(): Boolean {
+        if (!captureConversation) return false
+        val eng = wakeEngine as? SherpaKwsWakeEngine ?: return false
+        return eng.lastCaptureActiveMs >= FRAGMENT_MIN_SIGNAL_MS
+    }
+
+    /**
+     * v3.6.1-capture-fix: 본문이 1글자 조각·군말("아" · "음" · "ㅇ")로만 들어오면 AI 호출 없이(8095/8096 0회 · 문맥 변화 0)
+     * "잘 못 들었어요, 다시 말씀해 주세요." 안내 뒤 바로 다시 듣는다. 연달아 MAX_FRAGMENT_RETRIES 번까지 다시 듣고,
+     * 그 뒤에도 또 조각이면 대화를 끝낸다(무한 반복 없음).
+     */
+    private fun handleFragment(text: String, gen: Int) {
+        if (!isTurnActive(gen)) return
+        fragmentRetries++
+        if (fragmentRetries > MAX_FRAGMENT_RETRIES) {
+            LogBus.add("대화", "너무 짧은 인식(\"" + VoicePrivacy.safe(text) + "\")이 계속돼 대화를 끝낼게요")
+            finishConversation("", gen)
+            return
+        }
+        LogBus.add("대화", "너무 짧은 인식(\"" + VoicePrivacy.safe(text) + "\") — 다시 들을게요")
+        setPhase(VoicePhase.RECOGNIZING, "다시 말씀해 주세요")
+        LiveTranscriptBus.updatePartial("다시 말씀해 주세요", lastRmsLevel, lastDbLevel)
+        val cfg = config
+        val sp = speaker
+        if (sp == null) {
+            main.postDelayed({ if (isTurnActive(gen)) startListening(gen) }, 150L)
+            return
+        }
+        sp.speak(FRAGMENT_PROMPT, cfg.ttsRate) {
+            main.postDelayed({ if (isTurnActive(gen)) startListening(gen) }, 100L)
+        }
     }
 
     /**
@@ -857,6 +905,7 @@ class VoiceService : Service() {
         val cfg = config
         silenceRetries = 0
         wakeRetries = 0
+        fragmentRetries = 0
         val seq = ++requestSeq
         thinkingStartedAt = SystemClock.elapsedRealtime()
         setPhase(VoicePhase.THINKING, "지니가 생각 중…")
@@ -990,6 +1039,7 @@ class VoiceService : Service() {
         captureConversation = false
         listeningActive = false
         wakeRetries = 0
+        fragmentRetries = 0
         cueChimePlayedByBargeIn = false
         stopBargeIn()
         cancelRecognitionTimeout()
@@ -1098,6 +1148,7 @@ class VoiceService : Service() {
         pcmFailures = 0
         silenceRetries = 0
         wakeRetries = 0
+        fragmentRetries = 0
         cueChimePlayedByBargeIn = false
         stopBargeIn()
         cancelRecognitionTimeout()

@@ -12,6 +12,15 @@ package com.jini.voice
  *    설정에 적힌 호출어(예: "뚱이 대답" · "지니야 나와")와 통째로 같을 때만 인정한다.
  *  - "기미 없애는 법" · "기미가 뭐야?" · "기미 원인 알려 줘" · "김이야 뭐야" · "지니야 오늘 날씨 어때" · "지니야 불 켜"처럼
  *    호출어 뒤에 다른 말이 붙거나 호출어가 문장 속에 있는 질문·기기 제어는 절대 가로채지 않는다(AI로 그대로 전달).
+ *
+ * v3.6.1-capture-fix: [isIncompleteFragment] — 본문이 1글자 조각·군말("아" · "음" · "ㅇ")로만 들어온 경우.
+ *  실사고(2026-12-31 08:58:13 · v3.6.0): 4.6초 말씀하셨는데 오프라인 STT 가 "아"(1자)만 뱉었고, 그 1자를 8096 AI 로 보내
+ *  '가리키는 재대상이 없습니다' 헛소리 답변이 나왔다. 이제 VoiceService 가 AI 호출 없이 "잘 못 들었어요, 다시 말씀해 주세요." 후 다시 듣는다.
+ *  - 공백·문장부호를 떼고 자모(ㄱ~ㅎ · ㅏ~ㅣ)만 있거나,
+ *  - 1글자이고 [FRAGMENT_SINGLE] 군말·감탄사(아 · 어 · 으 · 이 · 오 · 우 · 에 · 야 · 음 · 흠 · 하 · 흐 · 크 · 그 · 저 · 뭐)이면 참.
+ *  - 1글자라도 실제 대답 [MEANINGFUL_SINGLE](네 · 응 · 예 · 노 · 켜 · 꺼)은 절대 가로채지 않는다.
+ *  - 그 밖의 1글자(예: "달")는 발화가 0.6초 이상 있었을 때(strongSignal=true)만 잘린 파편으로 본다.
+ *  - 2글자 이상 문장("다낭" · "아파" · "아냐" · "아침 날씨")은 절대 참이 되지 않는다.
  */
 object WakeWordGuard {
     /** 단독 호출어로 인정하는 최대 길이(공백·문장부호 제외) */
@@ -75,6 +84,38 @@ object WakeWordGuard {
             if (wc.isNotEmpty() && c == wc) return c
         }
         return null
+    }
+
+    /** v3.6.1-capture-fix: 1글자라도 그대로 두어야 하는 실제 대답(긍정·부정·제어) */
+    private val MEANINGFUL_SINGLE: Set<String> = setOf("네", "응", "예", "노", "켜", "꺼")
+
+    /** v3.6.1-capture-fix: 1글자짜리 군말·감탄사 — 말이 잘린 파편으로 본다 */
+    private val FRAGMENT_SINGLE: Set<String> = setOf(
+        "아", "어", "으", "이", "오", "우", "에", "야", "음", "흠", "하", "흐", "크", "그", "저", "뭐"
+    )
+
+    /** 한글 자모(호환 자모 ㄱ~ㅎ · ㅏ~ㅣ 및 첫가끝 자모) */
+    private fun isJamo(ch: Char): Boolean =
+        ch in '\u3131'..'\u318E' || ch in '\u1100'..'\u11FF' || ch in '\uA960'..'\uA97F'
+
+    /**
+     * v3.6.1-capture-fix: 본문이 말이 잘린 1글자 조각·군말인가(→ AI 로 보내지 않고 다시 듣기).
+     *  - 자모만("ㄱ", "ㅇ", "ㅏ", "ㅇㅇ") → 참
+     *  - 1글자: [MEANINGFUL_SINGLE](네 · 응 · 예 · 노 · 켜 · 꺼) → 거짓 / [FRAGMENT_SINGLE] → 참
+     *  - 그 밖의 1글자: [strongSignal] (1.14 캡처에서 소리가 0.6초 이상 있었는지) 일 때만 참
+     *  - 공백·문장부호뿐이거나 2글자 이상 → 거짓
+     */
+    fun isIncompleteFragment(text: String?, strongSignal: Boolean = false): Boolean {
+        val raw = text?.trim().orEmpty()
+        if (raw.isEmpty()) return false
+        val t = compact(trimPunctuation(raw))
+        if (t.isEmpty()) return false
+        if (t.all { isJamo(it) }) return true
+        if (t.length >= 2) return false
+        val ch = t[0].toString()
+        if (ch in MEANINGFUL_SINGLE) return false
+        if (ch in FRAGMENT_SINGLE) return true
+        return strongSignal
     }
 
     private fun isTrimChar(ch: Char): Boolean = ch.isWhitespace() || ch in PUNCT

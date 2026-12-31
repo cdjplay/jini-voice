@@ -122,6 +122,16 @@ class SherpaKwsWakeEngine(
             return arr[idx]
         }
 
+        /**
+         * v3.6.1-capture-fix: 호출 직전 배경의 보수적 추정 — 최근 5초 창의 10% 분위.
+         * 25% 분위(ambientPercentile)는 창 안에 호출어·앱 시작음·이전 TTS 가 2초 이상 섞이면 부풀려진다
+         * (2026-12-31 08:55:42 실사고: 실제 바닥 30 인 방에서 배경=253 → 대화 내내 253.1 고정).
+         * 10% 분위는 창의 90% 가 소리여도 바닥을 찾아낸다. 캡처(QuietCommand·CommandEnd)의 배경은 이 값과
+         * 25% 분위 중 낮은 쪽을 쓴다. 호출 판정(QuietWakePolicy.decide)은 기존 25% 분위 그대로다.
+         */
+        fun captureAmbientPercentile(samples: DoubleArray, count: Int): Double =
+            QuietWakePolicy.captureAmbientPercentile(samples, count)
+
         private val CLEAN_PATTERN: Pattern = Pattern.compile("^(?:네[,.!? ]*)?말씀 *하세요[,.!? ]*")
 
         /** 1.14 clean: 앞의 "네, 말씀하세요." 꼬리를 지운다 */
@@ -458,6 +468,8 @@ class SherpaKwsWakeEngine(
             } catch (t: Throwable) {
                 // 무시
             }
+            // v3.6.1-capture-fix: 이 캡처에서 소리(발화)가 있던 시간 — VoiceService 의 잘린 1글자 파편 판정에 쓴다
+            lastCaptureActiveMs = end.active / 16
             LogBus.add(
                 "인식",
                 "수집 종료 · 포화 근접 " + clipped + "/" + total + " · " + end.reason + " · " + total / 16 +
@@ -476,6 +488,16 @@ class SherpaKwsWakeEngine(
                     Locale.KOREA,
                     "문장 보정 · 배경 %.1f · 최대 RMS %.1f · 최대 %.1f배 · 첫 신호 %s · 길이 %dms",
                     level.ambient, level.maxRms, level.maxScale, if (first < 0) "미확인" else first.toString() + "ms", total / 16
+                )
+            )
+            // v3.6.1-capture-fix: 원음·게인·리미터 정직한 진단 로그 (0자/1자 원인이 음량·포화·과증폭 중 무엇인지 로그만으로 판별)
+            LogBus.add(
+                "인식",
+                String.format(
+                    Locale.KOREA,
+                    "원음 진단 · 피크 %d · 최대 RMS %.1f · 게인 %.1f~%.1f배 · 출력 최대 %.2f · 리미터 %d프레임 · 발화 %d/%d프레임 · 바닥 %.1f→%.1f",
+                    level.maxPeak, level.maxRms, level.minGain, level.maxGain, level.peakOut, level.limitedFrames,
+                    level.voicedFrames, level.totalFrames, level.ambient, level.floorRms
                 )
             )
             val review = ShortResult.check(result, end.active)
@@ -548,6 +570,8 @@ class SherpaKwsWakeEngine(
                         thirdText.length + "자 · 최종 " + result.length + "자"
                 )
             }
+            // v3.6.1-capture-fix: 꼬리 무음(마지막 1.2초)에서 잰 배경 — 연속 대화 다음 문장의 배경으로 갱신한다
+            lastCaptureTail = level.tailAmbient()
             return result
         } finally {
             level.clear()
@@ -573,12 +597,15 @@ class SherpaKwsWakeEngine(
         mySession: Int
     ): Boolean {
         var firstRound = true
+        // v3.6.1-capture-fix: 1.14 는 호출마다 배경을 새로 쟀지만 앱은 연속 대화에서 호출 순간 배경을 계속 재사용했다.
+        // 이제 문장마다 직전 캡처의 꼬리 무음에서 잰 바닥으로 배경을 갱신한다 (낮아질 때만).
+        var curAmbient = ambient
         while (running && session == mySession) {
             val text: String
             if (firstRound) {
                 val lead = promptAndLeadIn(host, mic, mySession)
                 if (!running || session != mySession) return false
-                text = if (lead == null) "" else captureCommand(host, mic, asrEngine, buf, ambient, lead, true, mySession)
+                text = if (lead == null) "" else captureCommand(host, mic, asrEngine, buf, curAmbient, lead, true, mySession)
             } else {
                 if (mic.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
                     mic.startRecording()
@@ -586,10 +613,16 @@ class SherpaKwsWakeEngine(
                 }
                 val lead = preRollLead(mic, mySession)
                 if (!running || session != mySession) return false
-                text = captureCommand(host, mic, asrEngine, buf, ambient, lead, false, mySession)
+                text = captureCommand(host, mic, asrEngine, buf, curAmbient, lead, false, mySession)
             }
             firstRound = false
             if (!running || session != mySession) return false
+            val tail = lastCaptureTail
+            if (tail > 0.0 && tail < curAmbient) {
+                val before = curAmbient
+                curAmbient = tail
+                LogBus.add("인식", String.format(Locale.US, "배경 갱신 · 꼬리 무음 기준 %.1f → %.1f (다음 문장)", before, curAmbient))
+            }
             host.onCommandResult(text)
             val cmd = awaitCaptureCommand(CAPTURE_WAIT_MS)
             if (!running || session != mySession) return false
@@ -924,7 +957,9 @@ class SherpaKwsWakeEngine(
                                         " · boost " + fmt1(boost) + " · 호출 감도 " + KwsModelConfig.wakeSensitivityLabel(wakeSens) +
                                         (if (eco) " · 절전 1스레드" else "")
                                 )
-                                lastCommandAmbient = amb
+                                // v3.6.1-capture-fix: 캡처 배경은 25% 분위(amb)와 10% 분위 중 낮은 쪽 — 호출어·시작음에 덜 오염된 값
+                                val capAmb = Math.min(amb, captureAmbientPercentile(rmsWindow, rmsWindowCount))
+                                lastCommandAmbient = capAmb
                                 val useCapture = host != null && !captureDisabled && SherpaModelManager.isReady(context)
                                 if (!useCapture) {
                                     // 기존 3.5.4 경로: VoiceService.beginConversation (SpeechRecognizer)
@@ -933,7 +968,7 @@ class SherpaKwsWakeEngine(
                                     resetUtter()
                                 } else {
                                     val accepted = try {
-                                        host!!.onWakeAccepted(kw, amb)
+                                        host!!.onWakeAccepted(kw, capAmb)
                                     } catch (t: Throwable) {
                                         LogBus.add("호출어", "1.14 호출 전달 실패 · " + t.javaClass.simpleName)
                                         false
@@ -948,13 +983,13 @@ class SherpaKwsWakeEngine(
                                         val asrEngine = ensureAsr()
                                         if (asrEngine == null) {
                                             captureDisabled = true
-                                            host!!.onCaptureUnavailable(kw, amb)
+                                            host!!.onCaptureUnavailable(kw, capAmb)
                                             kws.reset(st)
                                             if (!running || session != mySession) break@wakeLoop
                                         } else {
                                             var fault = false
                                             try {
-                                                runCaptureConversation(host!!, ar, asrEngine, frame, amb, mySession)
+                                                runCaptureConversation(host!!, ar, asrEngine, frame, capAmb, mySession)
                                             } catch (t: Throwable) {
                                                 fault = true
                                                 if (running && session == mySession) {
@@ -1171,6 +1206,15 @@ class SherpaKwsWakeEngine(
 
     @Volatile
     var lastCommandAmbient: Double = -1.0
+        private set
+
+    /** v3.6.1-capture-fix: 직전 캡처 꼬리(마지막 1.2초) 무음에서 잰 배경 RMS — 다음 문장 배경 갱신용 (-1 = 측정 불가) */
+    @Volatile
+    private var lastCaptureTail: Double = -1.0
+
+    /** v3.6.1-capture-fix: 직전 캡처에서 소리(발화)가 있던 시간(ms) — 잘린 1글자 파편 판정용 */
+    @Volatile
+    var lastCaptureActiveMs: Int = 0
         private set
 
     override fun stop() {

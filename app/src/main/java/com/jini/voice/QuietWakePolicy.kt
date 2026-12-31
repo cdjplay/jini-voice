@@ -55,6 +55,21 @@ object QuietWakePolicy {
     fun isVeryQuiet(ambient: Double): Boolean = ambient < QUIET_RMS
 
     /**
+     * v3.6.1-capture-fix: 캡처(QuietCommand·CommandEnd)용 보수적 배경 추정 — 최근 5초 프레임 RMS 창의 10% 분위.
+     * 25% 분위(engine.ambientPercentile)는 창 안에 호출어·앱 시작음·이전 TTS 가 2초 이상 섞이면 부풀려진다
+     * (2026-12-31 08:55:42 실사고: 실제 바닥 30 인 방에서 배경=253 → 대화 내내 253.1 고정).
+     * 10% 분위는 창의 90% 가 소리여도 바닥을 찾아낸다. 호출 판정(decide)은 기존 25% 분위 그대로다.
+     */
+    fun captureAmbientPercentile(samples: DoubleArray, count: Int): Double {
+        val n = count.coerceIn(0, samples.size)
+        if (n <= 0) return 0.0
+        val arr = samples.copyOfRange(0, n)
+        arr.sort()
+        val idx = (n / 10).coerceIn(0, n - 1)
+        return arr[idx]
+    }
+
+    /**
      * 완화 계수 0.0~1.0 — amb ≤ 130 이면 1.0, 130~150 은 선형 감소, 150 이상은 0.0.
      */
     fun quietFactor(ambient: Double): Double {
