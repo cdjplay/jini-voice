@@ -22,6 +22,30 @@
 
 ---
 
+## v3.6.7-chime-fix 변경 (2026-12-31 · `versionCode 60`) — 호출 응답음 재생을 MediaPlayer + 캐시 WAV 로 교체 (1번 띵 · 2번 딩동 · 3번 딩동뎅이 실제로 서로 다른 소리)
+
+> v3.6.6-chime-2x(`51b2444`) 전체가 그대로 들어 있습니다. `AnswerGuide` 무지시문(질문 원문만 전송) · Whisper(Groq `whisper-large-v3-turbo`) · `hasEnoughSpeech` · Whisper 여유 +220ms · `no_speech` 무음 판정 · 구글 STT → 오프라인 1.14 대체 · 1.14 호출어 KWS·`StandbyGate` 절전 · 바지인(0.120/2.0) · `CommandEnd` 무음 2초 · 쉼표 보존 · `WakeWordGuard` · `EndCommandMatcher` · 통합 `서버 주소` · `GPT 사용` 스위치 · 설정 '고정밀 음성인식 (Whisper, 권장)' 은 **무변경**입니다.
+> 주인님 신고: **“호출음 1 2 3 소리가 똑같은데.. 라벨만 바꿨네...ㅋㅋㅋ 이걸 그냥”**
+> 원인: `WakeChime.kt` 는 세 가지 벨을 서로 다르게 합성했지만, `WakeChimePlayer.kt` 의 `AudioTrack(MODE_STATIC)` 재생이 기기에서 실패하면 아무 기록 없이 `ToneGenerator(TONE_PROP_BEEP, 120ms)` 하나로 떨어졌습니다 → **1번·2번·3번이 모두 똑같은 120ms 삐 소리**.
+
+- **① 재생기를 MediaPlayer + WAV 로 교체 (`WakeChimePlayer.kt`)** — 설정의 종료음 미리 듣기(`previewEndSound`)가 이 폰에서 잘 도는 바로 그 재생 엔진(MediaPlayer)과 같은 방식입니다.
+  - 합성한 소리를 `context.cacheDir/jini_chime_<option>_<volume>.wav` 에 표준 44바이트 RIFF/WAVE(16-bit LE 모노 · 44100Hz)로 저장하고, `MediaPlayer.setAudioAttributes(USAGE_MEDIA · CONTENT_TYPE_SONIFICATION)` + `setDataSource(경로)` + `prepare()` + `start()` 로 재생합니다. 같은 이름·같은 크기의 WAV 가 이미 있으면 다시 합성하지 않고 재사용합니다.
+  - **`AudioTrack(MODE_STATIC)` · `ToneGenerator(TONE_PROP_BEEP)` 대체를 완전히 삭제** — 세 선택지가 같은 삐 소리로 떨어지는 일이 없습니다.
+  - 재생에 성공하면 로그 한 줄: `[응답음] 재생 · 2번 딩동 · 420ms · 볼륨 100 · MediaPlayer`. 실패하면 `WakeChimePlayer: fail <opt> <err>` logcat + `[응답음] 재생 실패 · <라벨> · <err>` 앱 로그 + 설정 미리 듣기에서는 토스트로 드러납니다(조용히 삼키지 않음).
+- **② 세 소리가 길이·간격까지 분명히 다르게 (`WakeChime.kt`)** — 세 선택지 파형은 v3.6.6 과 같은 음높이(E6 / G5→E5 / C5→E5→G5)를 쓰되, 길이를 넓히고 음 사이에 **20ms 완전 무음**을 두어 세 소리가 귀에도 분명히 다릅니다:
+  - **`1번 띵`** (`ding`) — E6 1318.5Hz 단음 벨, **240ms**
+  - **`2번 딩동`** (`dingdong` · 기본) — G5 784Hz(0~190ms) → 20ms 무음 → E5 659.25Hz(210~420ms), **420ms**
+  - **`3번 딩동뎅`** (`dingdongdeng`) — C5 523.25Hz(0~175ms) → 20ms 무음 → E5 659.25Hz(195~370ms) → 20ms 무음 → G5 784Hz(390~620ms), **620ms**
+  - **`4번 끄기`** (`off`) — 소리 없음, **0ms** (WAV 도 만들지 않음)
+  - 새 공개 함수: `WakeChime.toWavBytes(option, volume)` (표준 RIFF/WAVE 바이트) · `WakeChime.cacheFileName(option, volume)` (`jini_chime_<option>_<volume>.wav`) · `WakeChime.wavBytesFor(option)`.
+  - **2배 볼륨 유지**: `FULL_VOLUME_PEAK = 0.92 FS` · tanh 소프트 리미터 · 볼륨 20~100(기본 **100**, 저장된 80 도 구동 1.08). 실측(볼륨 80): 최대 진폭 31,397 · RMS 띵 13,180 / 딩동 13,842 / 딩동뎅 13,872 (v3.6.5 딩동 6,960 · 띵띵 5,327 대비 **1.89~2.60배**). 볼륨 100: 최대 진폭 32,499(99.2% FS · ±32767 클리핑 0샘플) · RMS 13,936~14,662.
+  - 예전 저장값 이전(`beep` → `ding`, `tingting` → `dingdong`) 은 그대로.
+- **③ 설정 화면 (`SettingsActivity.kt`)** — 라디오 버튼을 고르면 **그 즉시 한 번 들려줍니다**(첫 화면 복원 때는 재생 안 함 · `4번 끄기`는 정지만). 미리 듣기 버튼은 저장값이 아니라 **지금 체크된 라디오 버튼**과 **지금 볼륨 슬라이더 위치**를 직접 읽어 재생하고, 실패하면 토스트로 알립니다.
+- **④ 마이크 열기 지연 (`OnlineSttPolicy.kt`)** — 새 길이에 맞춰 자동 계산: 구글 STT = 응답음 길이 + 120ms (**띵 360 · 딩동 540 · 딩동뎅 740 · 끄기 120ms**), Whisper = 응답음 길이 + 220ms (**띵 460 · 딩동 640 · 딩동뎅 840 · 끄기 220ms**).
+- **⑤ 버전 3.6.7-chime-fix / versionCode 60** — `app/build.gradle.kts` · `VoiceDiagnostic.APP_VERSION`. 고정 서명 키(`3cb82c26…8ae0e8`) 그대로라 덮어쓰기 설치됩니다.
+
+검증: `checks/ChimeTest.kt`(601 checks — 길이 240/420/620ms · 20ms 완전 무음 간격 · 음 구조 · 마이크 지연 · 2배 볼륨 · **WAV 44바이트 머리/44100Hz/16-bit LE 모노/data 크기 = pcm.size×2/본문 일치/클리핑 0/1·2·3번 SHA-256 서로 다름/캐시 파일 이름 서로 다름/JDK AudioSystem 파싱**) · `WhisperSttTest`(235) · `OnlineSttTest`(99) · `Wake114Test`(1,602,827) · `EndCommandTest`(298) · `SimpleGptTest`(123) · `VoiceDiagnosticTest`(269) · `WakeWordGuardTest`(478) · `QuietWakePolicyTest`(125,078) ALL PASS.
+
 ## v3.6.6-chime-2x 변경 (2026-12-31 · `versionCode 59`) — 호출 응답음 새 PCM 벨(1번 띵 · 2번 딩동 · 3번 딩동뎅 · 4번 끄기) · 소리 2배
 
 > v3.6.5-clean-prompt(`24c2d9b`) 전체가 그대로 들어 있습니다. `AnswerGuide` 무지시문(질문 원문만 전송) · Whisper(Groq `whisper-large-v3-turbo`) · `hasEnoughSpeech` · Whisper 여유 +220ms · `no_speech` 무음 판정 · 구글 STT → 오프라인 1.14 대체 · 1.14 호출어 KWS·`StandbyGate` 절전 · 바지인(0.120/2.0) · `CommandEnd` 무음 2초 · 쉼표 보존 · `WakeWordGuard` · `EndCommandMatcher` · 통합 `서버 주소` · `GPT 사용` 스위치 · 설정 '고정밀 음성인식 (Whisper, 권장)' 은 **무변경**입니다.

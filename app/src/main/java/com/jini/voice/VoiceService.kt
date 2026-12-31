@@ -687,7 +687,7 @@ class VoiceService : Service() {
         val cfg = config
         val chime = WakeChime.normalizeOption(cfg.wakeChime)
         val chimeVolume = WakeChime.normalizeVolume(cfg.wakeChimeVolume)
-        val played = runCatching { WakeChimePlayer.play(chime, chimeVolume) }.getOrDefault(false)
+        val played = runCatching { WakeChimePlayer.play(this, chime, chimeVolume) }.getOrDefault(false)
         // v3.6.4-whisper-fix: Whisper 경로는 응답음 꼬리가 섞이지 않게 여유를 220ms 로 넓힌다 (구글 STT 는 120ms 그대로)
         val whisperPath = usesWhisperCapture()
         val waitMs = micOpenDelayFor(chime, played)
@@ -721,7 +721,7 @@ class VoiceService : Service() {
     private var commandAmbient = -1.0
 
     private fun releaseCue() {
-        // v3.5.6-chime: 호출 응답음 재생기 정리 (재생 중이면 멈추고 AudioTrack/ToneGenerator 해제)
+        // v3.6.7-chime-fix: 호출 응답음 재생기 정리 (재생 중이면 멈추고 MediaPlayer 해제 · v3.6.7: 재생 전 WAV 캐시 파일은 남긴다)
         runCatching { WakeChimePlayer.cancel() }
     }
 
@@ -1276,7 +1276,7 @@ class VoiceService : Service() {
         val cfg = config
         val chime = WakeChime.normalizeOption(cfg.wakeChime)
         val chimeVolume = WakeChime.normalizeVolume(cfg.wakeChimeVolume)
-        val played = runCatching { WakeChimePlayer.play(chime, chimeVolume) }.getOrDefault(false)
+        val played = runCatching { WakeChimePlayer.play(this, chime, chimeVolume) }.getOrDefault(false)
         setPhase(VoicePhase.RECOGNIZING, "다시 말씀해 주세요")
         LiveTranscriptBus.updatePartial("다시 말씀해 주세요", lastRmsLevel, lastDbLevel)
         // v3.6.2-online-stt: 응답음이 끝난 뒤 +120ms 여유 뒤에 마이크를 연다 (응답음 누출 방지)
@@ -1423,7 +1423,7 @@ class VoiceService : Service() {
         // 선택한 호출 응답음(또는 짧은 준비음)을 울린 뒤 바로 다음 문장을 듣는다
         val chime = WakeChime.normalizeOption(cfg.wakeChime)
         val chimeVolume = WakeChime.normalizeVolume(cfg.wakeChimeVolume)
-        val played = runCatching { WakeChimePlayer.play(chime, chimeVolume) }.getOrDefault(false)
+        val played = runCatching { WakeChimePlayer.play(this, chime, chimeVolume) }.getOrDefault(false)
         setPhase(VoicePhase.RECOGNIZING, "다시 말씀해 주세요")
         LiveTranscriptBus.updatePartial("다시 말씀해 주세요", lastRmsLevel, lastDbLevel)
         // v3.6.2-online-stt: 응답음이 끝난 뒤 +120ms 여유 뒤에 마이크를 연다 (응답음 누출 방지)

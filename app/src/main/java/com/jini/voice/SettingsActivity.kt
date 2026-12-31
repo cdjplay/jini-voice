@@ -452,18 +452,15 @@ class SettingsActivity : AppCompatActivity() {
             }
         }
 
-        // ── v3.6.6-chime-2x: 호출 응답음 선택 · 볼륨 · 미리 듣기 ──
+        // ── v3.6.6-chime-2x · v3.6.7-chime-fix: 호출 응답음 선택 · 볼륨 · 미리 듣기 ──
         rgWakeChime.setOnCheckedChangeListener { _, checkedId ->
             if (!loading) {
-                val value = when (checkedId) {
-                    R.id.rbChimeDing -> Settings.WAKE_CHIME_DING
-                    R.id.rbChimeDingDongDeng -> Settings.WAKE_CHIME_DINGDONGDENG
-                    R.id.rbChimeOff -> Settings.WAKE_CHIME_OFF
-                    else -> Settings.WAKE_CHIME_DINGDONG
-                }
+                val value = chimeOptionFor(checkedId)
                 Settings.setWakeChime(this, value)
                 configDirty = true // 닫을 때 VoiceService.reload → 다음 호출부터 새 응답음 적용
                 updateSliderLabels()
+                // v3.6.7-chime-fix: 라디오를 고르는 즉시 그 소리를 한 번 들려준다 (4번 끄기는 멈춤 · 첫 화면 복원 때는 loading 이라 재생 안 함)
+                if (value == Settings.WAKE_CHIME_OFF) WakeChimePlayer.cancel() else playChimePreview(value)
             }
         }
         sbWakeChimeVolume.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
@@ -497,15 +494,49 @@ class SettingsActivity : AppCompatActivity() {
         }
     }
 
-    /** v3.6.6-chime-2x: 설정 화면에서 호출 응답음을 바로 들어 본다 (지니야 하지 않아도 됨) — 호출 때와 같은 PCM 합성기 */
+    /** v3.6.7-chime-fix: 라디오 id → 응답음 키 (1번 띵 · 2번 딩동 · 3번 딩동뎅 · 4번 끄기) */
+    private fun chimeOptionFor(checkedId: Int): String = when (checkedId) {
+        R.id.rbChimeDing -> Settings.WAKE_CHIME_DING
+        R.id.rbChimeDingDongDeng -> Settings.WAKE_CHIME_DINGDONGDENG
+        R.id.rbChimeOff -> Settings.WAKE_CHIME_OFF
+        else -> Settings.WAKE_CHIME_DINGDONG
+    }
+
+    /** v3.6.7-chime-fix: 지금 화면에서 실제로 선택된 라디오 버튼의 응답음 (낡은 필드·저장값을 믿지 않는다) */
+    private fun currentChimeOption(): String = chimeOptionFor(rgWakeChime.checkedRadioButtonId)
+
+    /** v3.6.7-chime-fix: 지금 볼륨 슬라이더 위치의 볼륨 (20~100) */
+    private fun currentChimeVolume(): Int =
+        WakeChime.normalizeVolume(Settings.WAKE_CHIME_VOLUME_MIN + sbWakeChimeVolume.progress)
+
+    /**
+     * v3.6.6-chime-2x · v3.6.7-chime-fix: 설정 화면에서 호출 응답음을 바로 들어 본다 (지니야 하지 않아도 됨).
+     *  - 호출 때와 같은 합성기·같은 재생기(WakeChimePlayer → MediaPlayer WAV)를 쓴다.
+     *  - 지금 체크된 라디오 버튼(currentChimeOption)과 지금 슬라이더 볼륨을 그대로 쓴다.
+     */
     private fun previewWakeChime() {
-        val option = Settings.wakeChime(this)
+        val option = currentChimeOption()
         if (option == Settings.WAKE_CHIME_OFF) {
+            WakeChimePlayer.cancel()
             Toast.makeText(this, "호출 응답음이 '4번 끄기'로 되어 있어요", Toast.LENGTH_SHORT).show()
             return
         }
-        val played = runCatching { WakeChimePlayer.play(option, Settings.wakeChimeVolume(this)) }.getOrDefault(false)
-        if (!played) {
+        playChimePreview(option)
+    }
+
+    /** v3.6.7-chime-fix: 지금 선택된 응답음을 한 번 재생 — 실패하면 토스트로 알린다 */
+    private fun playChimePreview(option: String) {
+        if (option == Settings.WAKE_CHIME_OFF) {
+            WakeChimePlayer.cancel()
+            return
+        }
+        val volume = currentChimeVolume()
+        val requested = runCatching {
+            WakeChimePlayer.play(this, option, volume) { err ->
+                Toast.makeText(this, "응답음을 재생하지 못했어요 (" + err + ")", Toast.LENGTH_SHORT).show()
+            }
+        }.getOrDefault(false)
+        if (!requested) {
             Toast.makeText(this, "소리를 낼 수 없어요 — 미디어 볼륨을 확인해 주세요", Toast.LENGTH_SHORT).show()
         }
     }

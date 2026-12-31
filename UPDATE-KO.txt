@@ -1,3 +1,30 @@
+Jini 3.6.7 chime-fix (versionCode 60) — 3.6.6-chime-2x 전체 포함 + 호출 응답음 재생을 MediaPlayer + 캐시 WAV 로 교체 (1번 띵 · 2번 딩동 · 3번 딩동뎅이 실제로 서로 다른 소리)
+기존 3.6.6-chime-2x(51b2444) 위 1커밋. AnswerGuide 무지시문 · Whisper(Groq whisper-large-v3-turbo) · hasEnoughSpeech · Whisper 여유 +220ms · no_speech 무음 판정 · 구글 STT → 오프라인 1.14 대체 · 1.14 호출어 KWS · StandbyGate 절전 · CommandEnd 무음 2초 · 바지인 0.120/2.0 · WakeWordGuard · EndCommandMatcher · 쉼표 보존 · 통합 '서버 주소' · GPT 사용 스위치 · 설정 '고정밀 음성인식 (Whisper, 권장)' 은 100% 그대로입니다.
+주인님 신고: "호출음 1 2 3 소리가 똑같은데.. 라벨만 바꿨네...ㅋㅋㅋ 이걸 그냥"
+원인: WakeChime.kt 는 세 벨을 다르게 합성했지만 WakeChimePlayer.kt 의 AudioTrack(MODE_STATIC) 재생이 기기에서 실패하면 아무 기록 없이 ToneGenerator(TONE_PROP_BEEP, 120ms) 하나로 떨어져 1·2·3번이 모두 같은 삐 소리가 났습니다.
+1) 재생기 (수정 WakeChimePlayer.kt) — MediaPlayer + 캐시 WAV (설정 종료음 미리 듣기 previewEndSound 와 같은 재생 엔진)
+   - WakeChime.toWavBytes(option, volume) 로 만든 표준 44바이트 RIFF/WAVE(16-bit LE 모노 · 44100Hz)를 context.cacheDir/jini_chime_<option>_<volume>.wav 에 저장하고 MediaPlayer(USAGE_MEDIA · CONTENT_TYPE_SONIFICATION · setDataSource(경로) · prepare · start)로 재생합니다. 같은 이름·같은 크기의 WAV 가 있으면 다시 합성하지 않고 재사용합니다.
+   - AudioTrack(MODE_STATIC) · ToneGenerator(TONE_PROP_BEEP) 대체를 완전히 삭제 — 세 선택지가 같은 삐 소리로 떨어지지 않습니다.
+   - 성공 로그 한 줄: [응답음] 재생 · 2번 딩동 · 420ms · 볼륨 100 · MediaPlayer. 실패: logcat "WakeChimePlayer: fail <opt> <err>" + [응답음] 재생 실패 · <라벨> · <err> + 설정 미리 듣기 토스트 (조용히 삼키지 않음).
+   - play(context, option, volume, onError=null) 시그니처 — 호출부는 VoiceService 3곳 · SettingsActivity 미리 듣기.
+2) 세 소리가 길이·간격까지 분명히 다르게 (수정 WakeChime.kt)
+   - 1번 띵 = ding: E6 1318.5Hz 단음, 240ms.
+   - 2번 딩동 = dingdong (기본): G5 784Hz(0~190ms) → 20ms 완전 무음 → E5 659.25Hz(210~420ms), 420ms.
+   - 3번 딩동뎅 = dingdongdeng: C5 523.25Hz(0~175ms) → 20ms 무음 → E5 659.25Hz(195~370ms) → 20ms 무음 → G5 784Hz(390~620ms), 620ms.
+   - 4번 끄기 = off: 0ms (WAV 도 만들지 않음).
+   - 새 공개 함수: toWavBytes(option, volume) · cacheFileName(option, volume) · wavBytesFor(option). 파형 모양(4ms 어택 · τ=120ms · 18ms 꼬리 페이드 · 사인 + 2·3배음)과 2배 볼륨(tanh 소프트 리미터 · FULL_VOLUME_PEAK 0.92 FS · 볼륨 20~100 기본 100 · 80 → 구동 1.08)은 그대로. 실측 볼륨 80 최대 진폭 31,397 · RMS 띵 13,180 / 딩동 13,842 / 딩동뎅 13,872 (v3.6.5 딩동 6,960 · 띵띵 5,327 대비 1.89~2.60배). 볼륨 100 최대 진폭 32,499 · RMS 13,936~14,662 · 클리핑 0샘플.
+3) 설정 화면 (수정 SettingsActivity.kt)
+   - 라디오 버튼을 고르면 그 즉시 한 번 들려줍니다(첫 화면 복원 때는 재생 안 함 · 4번 끄기는 정지만).
+   - 미리 듣기는 저장값이 아니라 지금 체크된 라디오 버튼(currentChimeOption)과 지금 슬라이더 볼륨(currentChimeVolume)을 직접 읽어 재생하고, 실패하면 토스트로 알립니다.
+4) 마이크 열기 지연 (OnlineSttPolicy.kt — 새 길이 기준 자동 계산)
+   - 구글 STT = 응답음 길이 + 120ms: 띵 360 · 딩동 540 · 딩동뎅 740 · 끄기 120ms.
+   - Whisper = 응답음 길이 + 220ms: 띵 460 · 딩동 640 · 딩동뎅 840 · 끄기 220ms.
+5) 버전 3.6.7-chime-fix / versionCode 60 — app/build.gradle.kts · VoiceDiagnostic.kt(APP_VERSION).
+수정 파일: WakeChime.kt · WakeChimePlayer.kt · SettingsActivity.kt · VoiceService.kt · VoiceDiagnostic.kt · app/build.gradle.kts · README.md · UPDATE-KO.txt.
+검증: checks/ChimeTest.kt(601 checks — 길이 240/420/620ms · 20ms 완전 무음 간격 · 음 구조 · 마이크 지연 · 2배 볼륨 · WAV 44바이트 머리/44100Hz/16-bit LE 모노/data 크기 = pcm.size×2/본문 일치/클리핑 0/1·2·3번 SHA-256 서로 다름/캐시 파일 이름 서로 다름/JDK AudioSystem 파싱) · WhisperSttTest(235) · OnlineSttTest(99) · Wake114Test(1,602,827) · EndCommandTest(298) · SimpleGptTest(123) · VoiceDiagnosticTest(269) · WakeWordGuardTest(478) · QuietWakePolicyTest(125,078) ALL PASS · GitHub Actions assembleDebug · apksigner verify(고정 서명 3cb82c26…8ae0e8) · zipalign.
+미검증(실기기): 보조폰(S10+)·S23+ 실설치·덮어쓰기, 실제 스피커로 1번 띵 · 2번 딩동 · 3번 딩동뎅이 서로 다르게 들리는지(MediaPlayer 실재생) · 4번 끄기 무음 · 설정 라디오 선택 즉시 재생·미리 듣기·실패 토스트. 기존 APK 삭제 금지(같은 고정 서명 키라 덮어쓰기 설치 가능).
+
+---
 Jini 3.6.6 chime-2x (versionCode 59) — 3.6.5-clean-prompt 전체 포함 + 호출 응답음 새 PCM 벨(1번 띵 · 2번 딩동 · 3번 딩동뎅 · 4번 끄기) · 소리 2배
 기존 3.6.5-clean-prompt(24c2d9b) 위 1커밋. AnswerGuide 무지시문 · Whisper(Groq whisper-large-v3-turbo) · hasEnoughSpeech · Whisper 여유 +220ms · no_speech 무음 판정 · 구글 STT → 오프라인 1.14 대체 · 1.14 호출어 KWS · StandbyGate 절전 · CommandEnd 무음 2초 · 바지인 0.120/2.0 · WakeWordGuard · EndCommandMatcher · 쉼표 보존 · 통합 '서버 주소' · GPT 사용 스위치 · 설정 '고정밀 음성인식 (Whisper, 권장)' 은 100% 그대로입니다.
 주인님 요청: "호출 인식하면 신호음 이상함 / 소리는 지금보다 2배 키우고 / 1번 띵 2번 딩동 3번 딩동뎅 4번 끄기 / 이렇게 나오게 잘 수정해줘"
