@@ -61,6 +61,19 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
         media = MediaPanel(this)
+        val typed = findViewById<android.widget.EditText>(R.id.typedQuestion)
+        findViewById<Button>(R.id.sendTyped).setOnClickListener {
+            val problem = TypedQuestion.send(applicationContext, typed.text.toString())
+            if (problem != null) {
+                Toast.makeText(this, problem, Toast.LENGTH_SHORT).show()
+            } else {
+                typed.text.clear()
+                typed.clearFocus()
+                val keyboard = getSystemService(Context.INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager
+                keyboard.hideSoftInputFromWindow(typed.windowToken, 0)
+                renderState()
+            }
+        }
         findViewById<Button>(R.id.btnCapture).setOnClickListener { shareScreen() }
         findViewById<Button>(R.id.btnDoc).setOnClickListener { media.choose(2) }
         findViewById<Button>(R.id.btnPhoto).setOnClickListener { media.choose(0) }
@@ -197,6 +210,12 @@ class MainActivity : AppCompatActivity() {
     // ───────────────────────────── 화면 갱신 ─────────────────────────────
 
     private fun renderState() {
+        val busy = TypedQuestion.busy
+        findViewById<Button>(R.id.sendTyped).apply {
+            isEnabled = !busy
+            text = if (busy) "전송 중" else "전송"
+        }
+        btnTalkNow.isEnabled = !busy
         val panel=findViewById<View>(R.id.answerCard)
         val reply=AppState.lastReply
         panel.visibility=if(reply.isBlank()) View.GONE else View.VISIBLE

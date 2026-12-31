@@ -46,6 +46,10 @@ object AppState {
     fun update(newPhase: VoicePhase, newStatus: String) {
         phase = newPhase
         statusText = newStatus
+        notifyScreen()
+    }
+
+    fun notifyScreen() {
         main.post {
             for (l in listeners) {
                 try {

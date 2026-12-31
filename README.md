@@ -22,6 +22,28 @@
 
 ---
 
+## v3.6.14-typing 변경 (2027-01-01 · `versionCode 67`) — 입력창으로 질문·명령 보내기(타이핑 모드)
+
+> v3.6.13(`b46e5ed`) 전체가 그대로 들어 있습니다. 8095/8096 서버 무변경. 앱 이름 · 패키지 ID `com.jini.voice` · 고정 서명(`3cb82c26…8ae0e8`) 그대로라 **덮어쓰기 설치**됩니다. 음성 인식 · TV 대응(`NoiseSuppressor` · 저대비 다중 판정 · 높은 바닥 발화 끝) · 배터리 절약 · `MediaPlayer` `.wav` 호출음(`ToneGenerator`/`AudioTrack`/`TONE_PROP_BEEP`/`MODE_STATIC` 0건) · Whisper 힌트 보호 · 마이크 수명주기 · 기존 설정/데이터는 **무변경**입니다. 권한·서비스·매니페스트도 변경 없습니다.
+
+- **① 타이핑 입력 UI (`activity_main.xml` · `MainActivity.kt`)**
+  - 첫 화면 "음성 비서" 카드 아래 · "기기 예약 관리" 버튼 위에 **입력창(`typedQuestion`) + "전송" 버튼(`sendTyped`)** 한 줄을 추가했습니다. 여러 줄 입력(최대 5줄 표시)을 지원하고, 전송이 접수되면 입력칸을 비우고 키보드를 내립니다.
+  - 전송 중에는 "전송" 버튼이 "전송 중"으로 바뀌고 비활성화되며 **"말하기" 버튼도 비활성화**됩니다. 답변이 도착하면 다시 활성화됩니다.
+  - 화면이 다시 만들어져도(회전·재생성) 진행 중인 전송 상태(`TypedQuestion.busy`)를 유지하고, **이미 보낸 질문을 다시 보내지 않습니다**.
+- **② 새 파일 `TypedQuestion.kt` — 타이핑 질문·명령 한 곳 처리**
+  - 입력은 `trim()` 후 빈 문자열이면 "질문이나 명령을 입력해 주세요.", **1,500자를 넘으면** "한 번에 1,500자까지 입력해 주세요." 로 안내합니다(앞뒤 공백은 먼저 제거). 전송 중 새 입력은 "이전 답변을 기다려 주세요." 로 거절합니다.
+  - `Settings.baseUrl` · `token` 이 비어 있으면 "설정에서 서버 주소와 인증 정보를 확인해 주세요." 로 안내하고 서버를 부르지 않습니다.
+  - **음성 대화 중이거나 첨부(사진·문서) 처리가 진행 중이면**(`VoiceService.holdMedia` 가 false) "음성 대화나 첨부 처리가 끝난 뒤 전송해 주세요." 로 안내합니다. 전송이 접수되면 호출어 대기를 잠시 멈추고(`holdMedia`) 답변이 오면 다시 대기로 돌려보냅니다(`releaseMedia`). 전송은 작업 스레드(`JiniTyped`)에서 `JiniClient.ask(...)` 로 **기존 음성 대화와 같은 8095 `/voice` 경로**(예약 문장은 `/voice/schedule`)를 그대로 씁니다.
+  - 답변 표시는 음성 경로와 같은 규칙입니다 — `AnswerGuide.answer(q, reply)[0]` 표시, `paidAnswer` 면 "GPT 유료 답변" 접두, `reply.evidence` 붙임. 오류 응답이면 `errorSpeech`(없으면 "응답을 확인할 수 없어요.") + "기기 명령은 실행 여부를 확인한 뒤 다시 보내세요.", 빈 답변이면 "답변이 비어 있어요. 실행 여부를 확인해 주세요.", 통신 예외면 "응답을 확인하지 못했어요. 기기 상태를 확인한 뒤 다시 보내세요." 로 안내합니다. **화면 표시만 하며 음성(TTS)으로 읽어 주지는 않습니다.**
+  - 결과는 `AppState.answerQuestion` · `AppState.lastReply` 에 반영되고 화면은 기존 답변 카드에 그대로 표시됩니다.
+- **③ `AppState.kt`** — 기존 `update()` 안의 화면 알림 코드를 `notifyScreen()` 공개 함수로 분리(동작 동일).
+- **④ 버전 `3.6.14-typing` / `versionCode 67`** — `app/build.gradle.kts` · `VoiceDiagnostic.kt`(APP_VERSION).
+- **검증**: `checks/TypedQuestionTest.kt`(311 checks — 빈 입력·공백 8종 · 1,500/1,501 경계 · 특수문자 11종 원문 그대로 · idle/busy 거절과 재전송 · 설정 누락 · holdMedia 차단과 소유자 동일성 · 정상/유료/근거/오류/빈 답변/예외/AnswerGuide 폴백 · 스레드 이름 JiniTyped · 메인 예약 순서·중복 실행 없음) · `VoiceDiagnosticTest`(380, 앱 3.6.14-typing) · `WhisperSttTest`(892) · `MicLifecycleTest`(598) · `OnlineSttTest`(99) · `WakeWordGuardTest`(478) · `EndCommandTest`(298) · `SimpleGptTest`(123) · `ChimeTest`(601) · `Wake114Test`(1,602,827) · `QuietWakePolicyTest`(125,078) ALL PASS · 로컬 kotlinc 컴파일(MainActivity + UI 제외 42파일 + 스텁) 오류 0 · aapt2 리소스 컴파일 OK · GitHub Actions assembleDebug · apksigner verify(고정 서명) · zipalign · dex `ToneGenerator`/`AudioTrack`/`TONE_PROP_BEEP`/`MODE_STATIC` 0건.
+- **미검증(실기기)**: 보조폰(S10+)·S23+ 실설치·덮어쓰기, 실제 키보드·입력창 UX(한글 IME 조합·줄바꿈·키보드 내림), 전송 중 화면 회전·전화 수신 등 실제 생명주기, 실제 8095 서버와의 타이핑 질문·예약 전송, 음성 대화 중 전송 차단 체감. (JVM 단위시험·로컬 컴파일·Android 빌드까지만 확인)
+- **참고**: 입력창은 `textMultiLine` 이라 키보드의 Enter/줄바꿈 키는 **줄바꿈**으로 들어가고, 전송은 "전송" 버튼으로 합니다. 타이핑 경로는 `AnswerGuide.request()` 의 "반값→방값" 보정 없이 trim 한 원문을 서버로 보냅니다(음성 경로만 보정).
+
+---
+
 ## v3.6.13 변경 (2026-12-31 · `versionCode 66`) — TV 켜짐 환경 · 저대비 다중 판정(P1-2) · 높은 바닥 발화 끝 판정 + NoiseSuppressor 안전 연결(P1-3)
 
 > v3.6.12(`c7d1d4b`) 전체가 그대로 들어 있습니다. 8095/8096 서버 무변경. 호출 감도 · 작은 목소리 · 1음절 제어 · 잠금화면 · 배터리 절약 · `MediaPlayer` `.wav` 호출음(`ToneGenerator`/`AudioTrack`/`TONE_PROP_BEEP`/`MODE_STATIC` 0건) · anti-echo(힌트 메아리 26dB · 짧은 키워드 힌트) · 마이크 단일 소유권(`MicOpenFlow` · `NativeModelGate` · `MicRecreateBudget` · `AcceptGenerationGate` · `attachRecord`/`detachRecord`) · 220ms 여유 · 고정 서명(`3cb82c26…8ae0e8`)은 **무변경**입니다. 마이크 감도와 20초 상한은 **그대로**입니다(낮추거나 줄이지 않음). 특정 테스트 낱말·시간 하드코딩 없음.
