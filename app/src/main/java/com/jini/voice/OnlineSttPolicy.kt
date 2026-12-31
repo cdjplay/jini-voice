@@ -1,0 +1,49 @@
+package com.jini.voice
+
+/**
+ * v3.6.2-online-stt: 온라인 음성인식(SpeechRecognizer · 구글 한국어 STT) ↔ 오프라인 1.14 모델 라우팅 정책 (Android 의존 없음 · JVM 단위시험 가능).
+ *
+ *  - 호출어("지니야")는 언제나 1.14 전용 호출어 KWS(ko-kws-zipformer-tiny 8.9MB · StandbyGate 절전)가 잡는다.
+ *  - 본문·명령 인식은 설정 [Settings.onlineStt] (기본 ON):
+ *      · ON  → Android SpeechRecognizer(온라인 구글 한국어 STT). 고유명사("산티탐 무카타")·명령어("사무실 주등 꺼")를 정확히 받는다.
+ *      · OFF → 1.14 오프라인 모델(약 126MB) 명령 캡처 (v3.6.1 QuietCommand·CommandEnd 그대로). 모델이 없으면 SpeechRecognizer 로 대체.
+ *  - 시작음·안내 TTS 는 마이크를 열기 전에 끝내고 [MIC_GUARD_MS](120ms) 여유 뒤에 SpeechRecognizer.startListening() 을 호출한다
+ *    → 시작음·TTS 문장이 온라인 STT 결과에 섞이지 않는다.
+ *  - 온라인 인식이 네트워크 오류(ERROR_NETWORK · ERROR_NETWORK_TIMEOUT · ERROR_SERVER)로 실패하면
+ *    오프라인 모델이 있을 때만 1.14 캡처로 이번 대화를 대신 이어 간다.
+ */
+object OnlineSttPolicy {
+    /** 기본값 — 온라인 음성인식(구글) 사용 */
+    const val DEFAULT_ONLINE_STT = true
+    /** 시작음·TTS 가 끝난 뒤 마이크를 열기까지 여유 (ms) — VoiceService.ONLINE_MIC_GUARD_MS 와 같다 */
+    const val MIC_GUARD_MS = 120
+    /** 온라인 SpeechRecognizer 무응답 감시 (ms) — 이 안에 아무 콜백이 없으면 다시 듣는다 */
+    const val RECOG_TIMEOUT_MS = 15000
+
+    /** 설정 화면 스위치 이름·설명 (한 줄) */
+    const val SWITCH_LABEL = "온라인 음성인식 (권장)"
+    const val SWITCH_NOTE = "고유명사·명령어 인식이 더 정확해요 (인터넷 필요)"
+
+    /** 본문 인식을 온라인 SpeechRecognizer(구글)로 할지 — 설정값 그대로 */
+    fun useOnlineStt(onlineStt: Boolean): Boolean = onlineStt
+
+    /** 1.14 오프라인 모델 명령 캡처(QuietCommand·CommandEnd)를 쓸지 — 토글이 OFF 이고 모델이 있을 때만 */
+    fun useOffline114Capture(onlineStt: Boolean, offlineModelReady: Boolean): Boolean =
+        !onlineStt && offlineModelReady
+
+    /** 호출 응답음이 끝난 뒤 마이크를 열 때까지 기다릴 시간 (ms) — 응답음 길이 + 120ms 여유 (꺼짐·재생 실패면 120ms) */
+    fun micOpenDelayMs(chimeOption: String, chimePlayed: Boolean): Long {
+        val chimeMs = if (chimePlayed) WakeChime.durationMs(chimeOption).toLong() else 0L
+        return chimeMs + MIC_GUARD_MS
+    }
+
+    /**
+     * SpeechRecognizer 오류 코드가 '온라인 인식 불가(네트워크·서버)'인가.
+     *  1 = ERROR_NETWORK_TIMEOUT · 2 = ERROR_NETWORK · 4 = ERROR_SERVER (android.speech.SpeechRecognizer 상수값)
+     */
+    fun isOnlineUnavailableError(code: Int): Boolean = code == 1 || code == 2 || code == 4
+
+    /** 네트워크 오류 때 오프라인 1.14 모델로 대신 이어 갈 수 있는가 (KWS 호출어 엔진 + 오프라인 모델 준비) */
+    fun canFallbackOffline(onlineUnavailable: Boolean, offlineModelReady: Boolean, kwsWakeEngine: Boolean): Boolean =
+        onlineUnavailable && offlineModelReady && kwsWakeEngine
+}

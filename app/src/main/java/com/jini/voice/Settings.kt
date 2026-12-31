@@ -29,7 +29,9 @@ data class AppConfig(
     val autoUrlEnabled: Boolean,
     // v3.5.6-chime
     val wakeChime: String,
-    val wakeChimeVolume: Int
+    val wakeChimeVolume: Int,
+    // v3.6.2-online-stt
+    val onlineStt: Boolean
 )
 
 /** SharedPreferences 저장소 — 비밀값(토큰)은 이 폰 앱 내부에만 저장된다. */
@@ -95,6 +97,9 @@ object Settings {
 
     // ── v3.5.9-bargein-end: 답변 낭독 중 "지니야" 로 말을 끊는 바지인 (기본 켜짐 · 설정 화면 스위치 없음) ──
     const val DEFAULT_BARGE_IN_ENABLED = BargeInPolicy.DEFAULT_ENABLED
+
+    // ── v3.6.2-online-stt: 온라인 음성인식(구글 SpeechRecognizer) — 기본 ON · OFF 면 1.14 오프라인 모델로 명령 캡처 ──
+    const val DEFAULT_ONLINE_STT = OnlineSttPolicy.DEFAULT_ONLINE_STT
 
     private fun sp(context: Context): SharedPreferences =
         context.applicationContext.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
@@ -382,6 +387,18 @@ object Settings {
     /** v3.5.6-chime: 호출 응답음 이름 (설정 화면 · 로그) */
     fun wakeChimeLabel(value: String): String = WakeChime.label(value)
 
+    /**
+     * v3.6.2-online-stt: 본문·명령 인식을 온라인 SpeechRecognizer(구글 한국어 STT)로 받을지 — 기본 켜짐(true).
+     *  - true  : 호출어("지니야")는 1.14 KWS 로 잡고, 명령은 SpeechRecognizer(온라인)로 받는다.
+     *  - false : 1.14 오프라인 모델(약 126MB) QuietCommand·CommandEnd 캡처 (v3.6.1 그대로).
+     */
+    fun onlineStt(context: Context): Boolean =
+        sp(context).getBoolean("online_stt", DEFAULT_ONLINE_STT)
+
+    fun setOnlineStt(context: Context, value: Boolean) {
+        sp(context).edit().putBoolean("online_stt", value).apply()
+    }
+
     fun get(context: Context): AppConfig = AppConfig(
         baseUrl = AutoUrl.effectiveBaseUrl(context),
         token = token(context),
@@ -404,6 +421,7 @@ object Settings {
         wakeSensitivity = wakeSensitivity(context),
         autoUrlEnabled = autoUrlEnabled(context),
         wakeChime = wakeChime(context),
-        wakeChimeVolume = wakeChimeVolume(context)
+        wakeChimeVolume = wakeChimeVolume(context),
+        onlineStt = onlineStt(context)
     )
 }

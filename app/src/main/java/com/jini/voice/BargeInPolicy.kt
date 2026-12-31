@@ -9,6 +9,12 @@ package com.jini.voice
  *  - 배경 대비 음량은 평소 dB 게이트 기준보다 [EXTRA_DELTA_DB] 더 높고(조용한 방 완화가 적용돼도 평소 기준 아래로는 내려가지 않음),
  *    피크는 [MIN_PEAK] 이상이어야 한다.
  *  - 한 번 끊은 뒤 [COOLDOWN_MS] 동안은 다시 잡지 않는다.
+ *
+ * v3.6.2-online-stt (실사고 2026-12-31 09:36:36~09:40:04 수정):
+ *  답변 낭독 중 중단 대기에 `threshold 0.200 · boost 1.4` 가 쓰여 평소 호출(0.080 · 2.4)보다 2.5배 둔감했다 —
+ *  사용자가 답변을 읽는 동안 "지니야" 라고 불러도 한 번도 끊기지 못했다.
+ *  → 바지인 문턱값 0.200 → 0.120(+0.04) · 가산점 1.4 → 2.0(−0.4). 그래도 평소 호출(0.080 · 2.4)보다
+ *  엄격해 스피커 자기 트리거(에코)는 계속 막는다. 350ms 에코 무시 · dB 추가 기준 · 피크 하한 · 쿨다운은 그대로다.
  */
 object BargeInPolicy {
     const val DEFAULT_ENABLED = true
@@ -16,14 +22,14 @@ object BargeInPolicy {
     const val DEFAULT_IDLE_DELTA_DB = 6.5f
     /** 낭독 시작 직후 폰 스피커 시작 에코를 무시하는 시간 (ms) */
     const val ECHO_IGNORE_MS = 350L
-    /** 바지인 문턱값을 평소보다 올리는 폭 */
-    const val THRESHOLD_MARGIN = 0.12f
-    /** 바지인 문턱값 하한 (평소 0.080 → 0.200) */
-    const val MIN_THRESHOLD = 0.20f
+    /** 바지인 문턱값을 평소보다 올리는 폭 (v3.6.2: 0.12 → 0.04 · 0.080 → 0.120) */
+    const val THRESHOLD_MARGIN = 0.04f
+    /** 바지인 문턱값 하한 (v3.6.2: 평소 0.080 → 0.120) */
+    const val MIN_THRESHOLD = 0.12f
     /** 바지인 문턱값 상한 (평소 0.450 까지 올라가는 설정도 0.450 그대로) */
     const val MAX_THRESHOLD = 0.45f
-    /** 바지인 가산점을 평소보다 낮추는 폭 */
-    const val BOOST_REDUCTION = 1.0f
+    /** 바지인 가산점을 평소보다 낮추는 폭 (v3.6.2: 1.0 → 0.4 · 2.4 → 2.0) */
+    const val BOOST_REDUCTION = 0.4f
     /** 바지인 가산점 하한 */
     const val MIN_BOOST = 1.0f
     /** 바지인 dB 게이트 추가 요구 (평소 기준 + 3.0dB) */
@@ -35,11 +41,11 @@ object BargeInPolicy {
     /** 답변 도중 말을 끊을 때 부르는 호출어 (설정의 호출어와 함께 항상 등록) */
     const val INTERRUPT_WAKE_WORD = "지니야"
 
-    /** 평소 호출 threshold 보다 엄격한 바지인 threshold (0.080 → 0.200 · 0.125 → 0.245 · 최대 0.45) */
+    /** 평소 호출 threshold 보다 엄격한 바지인 threshold (v3.6.2: 0.080 → 0.120 · 0.125 → 0.165 · 최대 0.45) */
     fun thresholdFor(idleThreshold: Float): Float =
         (idleThreshold + THRESHOLD_MARGIN).coerceIn(MIN_THRESHOLD, MAX_THRESHOLD)
 
-    /** 평소 호출 boost 보다 낮은 바지인 boost (2.4 → 1.4 · 2.0 → 1.0 · 최소 1.0) */
+    /** 평소 호출 boost 보다 낮은 바지인 boost (v3.6.2: 2.4 → 2.0 · 2.0 → 1.6 · 최소 1.0) */
     fun boostFor(idleBoost: Float): Float =
         maxOf(MIN_BOOST, idleBoost - BOOST_REDUCTION)
 

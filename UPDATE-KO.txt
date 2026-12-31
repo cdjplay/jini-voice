@@ -1,3 +1,29 @@
+Jini 3.6.2 online-stt (versionCode 55) — 3.6.1-capture-fix 전체 포함 + 온라인 음성인식(구글) 기본 · 바지인 민감도 · 20초 멈춤 수정 · 보정 질문 1줄
+기존 3.6.1(90cc8e8) 위 추가 변경. 1.14 호출어 KWS·절전(StandbyGate)·호출 감도 2단, QuietCommand(v3.6.1 게인·리미터), WakeWordGuard(호출어 단독·1글자 조각), 종료어 판정, 바지인 구조, 통합 '서버 주소', GPT 사용 스위치 하나, 호출 응답음 선택·볼륨·미리 듣기, 상세 진단·멀티모달·8095 연동은 100% 그대로입니다.
+실사고(2026-12-31 v3.6.1 라이브 로그): 게인/오디오는 정상이었지만 126MB 오프라인 STT 가 고유명사·명령어를 망쳤고("산티탐 무카타"→"산티 탐"·"못 갔더만 집"·"모카 타", "사무실 주등 꺼"→"사무실 주등권"), 바지인은 threshold 0.200·boost 1.4 로 "지니야"를 못 잡았고, 09:39:32·09:39:59·09:40:37 세 번 모두 20초 상한까지 멈췄습니다(발화 17~27/201프레임).
+1) 온라인 음성인식 기본 (신규 OnlineSttPolicy.kt · Settings.onlineStt · VoiceService.kt · SherpaKwsWakeEngine.kt)
+   - 호출어("지니야")는 1.14 KWS 그대로, 깨어난 뒤 본문·명령·연속 대화는 Android SpeechRecognizer(구글 온라인 한국어 STT)로 받습니다.
+   - 설정 맨 위 '음성 인식' 카드 → 스위치 '온라인 음성인식 (권장)' (기본 켜짐) · 한 줄 설명 "고유명사·명령어 인식이 더 정확해요 (인터넷 필요)". 끄면 v3.6.1 그대로 1.14 오프라인 모델(약 126MB) QuietCommand·CommandEnd 캡처.
+   - 시작음·TTS 누출 방지: 호출 응답음(딩동 260·띵띵 210·단음 80·끄기 0ms)이 끝난 뒤 +120ms 여유 뒤에 SpeechRecognizer.startListening() 으로 마이크를 엽니다(딩동 380·띵띵 330·단음 200·끄기 120ms). 답변 TTS 뒤 다음 문장도 TTS 완료 +120ms 뒤. QuietCommandAudio PCM 주입은 쓰지 않습니다.
+   - 온라인 경로에서는 1.14 캡처 루프를 타지 않아 08:55~08:58 오프라인 0자/1자 루프·20초 상한 멈춤이 없습니다. 온라인 무응답 감시 15초(아무 콜백이 없을 때만). 부분 결과는 자막 오버레이 표시.
+   - 오프라인 대체: ERROR_NETWORK_TIMEOUT(1)·ERROR_NETWORK(2)·ERROR_SERVER(4) 로 실패하면 오프라인 모델+KWS 호출어 엔진일 때 SherpaKwsWakeEngine.startOfflineCapture 로 호출어 없이 1.14 캡처를 바로 시작해 이번 대화를 오프라인으로 이어 갑니다. 모델이 없으면 "인터넷 연결이 없어 음성 인식을 못 했어요." 안내 후 호출어 대기.
+2) 바지인(답변 중 중단) 민감도 (수정 BargeInPolicy.kt · BargeInListener.kt)
+   - 문턱값 0.200 → 0.120(THRESHOLD_MARGIN 0.12→0.04 · MIN_THRESHOLD 0.20→0.12), 가산점 1.4 → 2.0(BOOST_REDUCTION 1.0→0.4). 평소 호출 0.080·2.4 보다 여전히 엄격. 기준 설정(0.125·2.0)은 0.165·1.6.
+   - 350ms 에코 무시 · dB 추가 기준(+3.0dB) · 최소 피크 1200 · 2500ms 쿨다운 그대로. 로그에 "threshold 0.120 (평소 0.080) · boost 2.0 (평소 2.4)" 와 후보 보류(니어미스)·감지 근거를 남깁니다.
+3) 20초 멈춤 수정 — 오프라인 1.14 경로 (수정 CommandEnd.kt · SherpaKwsWakeEngine.kt)
+   - 원인: 조용한 방(배경 32.9)에서 옛 소리 문턱 1.48×32.9=48.7 이 방 바닥 잡음(48~99)까지 소리로 세어 quiet 가 2초를 못 채우고 20초 상한까지 기다렸습니다.
+   - 고침: 조용한 방(<150)은 자체 바닥×2.2(최소 100 — QuietCommand 발화 판정과 같은 문턱), 바닥은 QuietCommand.floorRms. 시끄러운 방(≥150)은 1.14 그대로 1.48×배경. 말이 끝나면 2.0초 뒤 '무음 2초' 로 종료. 로그 "수집 종료 … · 무음 2초 … · 신호 …ms · 발화 N/M프레임".
+   - v3.6.1 QuietCommand 게인·리미터·꼬리 배경은 건드리지 않았습니다.
+4) 보정 질문 1줄 규칙 (수정 AnswerGuide.java)
+   - 09:36:34 실사고: 3문장 지시문이 [보정 질문]에 붙어 HOTFIX7.9 의 1~2문장 톤을 덮어쓰고 8문장 강의를 만들었습니다.
+   - 일반 예산 질문에는 한 줄만 덧붙입니다: "총 예상 비용과 기준(인원·기간·포함 항목)만 핵심 1~2문장으로 짧게 답하고, 표·링크·이모지는 빼세요." · STYLE 도 1~2문장 간결체로. '반값→방값'(question)과 구조화 stay() 계산(6박 7일)은 조건이 맞을 때만 그대로.
+   - 쉼표: 말로 읽는 KoreanSpeech.natural/brief 는 호흡 쉼표(, )를 그대로 두고 숫자 쉼표(1,500)만 말소리용으로 제거하는 기존 동작 그대로(새 변경 없음).
+5) 버전 3.6.2-online-stt / versionCode 55 — app/build.gradle.kts · VoiceDiagnostic.kt(APP_VERSION).
+수정 파일: OnlineSttPolicy.kt(신규) · Settings.kt · SettingsActivity.kt · activity_settings.xml · VoiceService.kt · SherpaKwsWakeEngine.kt · BargeInPolicy.kt · BargeInListener.kt · CommandEnd.kt · AnswerGuide.java · VoiceDiagnostic.kt · app/build.gradle.kts · README.md · UPDATE-KO.txt.
+검증: checks/OnlineSttTest.kt(신규 87) · checks/Wake114Test.kt(9부 신규 — CommandEnd 20초 멈춤 실사고 재현) · checks/EndCommandTest.kt(바지인 0.120/2.0) · SimpleGptTest · ChimeTest · VoiceDiagnosticTest · WakeWordGuardTest · QuietWakePolicyTest ALL PASS · GitHub Actions assembleDebug · apksigner verify(고정 서명 3cb82c26…8ae0e8) · zipalign.
+미검증(실기기): 보조폰(S10+)·S23+ 실설치·덮어쓰기, 실제 구글 SpeechRecognizer 한국어 인식 체감(고유명사 "산티탐 무카타"·"사무실 주등 꺼"), 시작음+120ms 뒤 마이크 열림 실동작, 인터넷 끊김에서 오프라인 1.14 대체 전환, 답변 중 "지니야" 바지인 감지율(0.120/2.0)과 스피커 자기 트리거 여부, 오프라인 토글 OFF 1.14 캡처의 2초 종료 체감. 기존 APK 삭제 금지(같은 고정 서명 키라 덮어쓰기 설치 가능).
+
+---
 Jini 3.6.1 capture-fix (versionCode 54) — 3.6.0-wake-guard 전체 포함 + 본문 캡처 정밀 수정 (낡은 배경 253.1 고정 · 조용한 방 19.2배 과증폭 · 잘린 1글자 "아" 방어)
 기존 3.6.0(5679d32) 위 추가 변경. 호출어 단독 방어, 답변 중 "지니야" 바지인, 종료어 판정, 통합 '서버 주소', GPT 사용 스위치 하나, 호출 응답음 선택·볼륨·미리 듣기, 1.14 호출부·배터리 절약(StandbyGate)·호출 감도 2단, 상세 진단·멀티모달·8095 연동은 100% 그대로입니다.
 실사고(2026-12-31 08:55~08:58): 4.6초 말씀하셨는데 오프라인 STT 가 0자 · "아"(1자) · "다낭에"(3자)로 무너졌고, "아" 1자를 8096 AI 로 보내 "가리키는 재대상이 없습니다" 헛소리 답변이 나왔습니다.

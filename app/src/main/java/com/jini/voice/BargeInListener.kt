@@ -62,6 +62,11 @@ class BargeInListener(
     private var thread: Thread? = null
     private var startedAtMs = 0L
     private var idleDeltaDb = BargeInPolicy.DEFAULT_IDLE_DELTA_DB
+    /** v3.6.2-online-stt: 로그용 평소 호출 문턱값·가산점 (바지인 0.120/2.0 ← 평소 0.080/2.4 확인용) */
+    @Volatile
+    private var idleThresholdLog = 0f
+    @Volatile
+    private var idleBoostLog = 0f
 
     fun isActive(): Boolean = running && thread != null
 
@@ -89,6 +94,8 @@ class BargeInListener(
                 MediaRecorder.AudioSource.MIC
             }
             idleDeltaDb = cfg.dbGateDeltaDb
+            idleThresholdLog = idleThreshold
+            idleBoostLog = idleBoost
             startedAtMs = SystemClock.elapsedRealtime()
             running = true
             val my = ++session
@@ -244,7 +251,9 @@ class BargeInListener(
                 "호출어",
                 "답변 중 중단 대기 시작 — 답변을 읽는 동안 \"" + BargeInPolicy.INTERRUPT_WAKE_WORD +
                     "\" 하면 바로 멈춰요 · threshold " + KwsModelConfig.formatThreshold(threshold) +
+                    " (평소 " + KwsModelConfig.formatThreshold(idleThresholdLog) + ")" +
                     " · boost " + String.format(Locale.US, "%.1f", boost) +
+                    " (평소 " + String.format(Locale.US, "%.1f", idleBoostLog) + ")" +
                     " · 에코 무시 " + BargeInPolicy.ECHO_IGNORE_MS + "ms"
             )
 

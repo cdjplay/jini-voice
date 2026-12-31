@@ -171,6 +171,12 @@ class SherpaKwsWakeEngine(
     private var captureWaiting: Boolean = false
     private var captureCommand: Int = REQUEST_NONE
 
+    /** v3.6.2-online-stt: 온라인 인식 네트워크 오류 → 호출어 없이 1.14 오프라인 캡처를 한 번 시작할 때 (메인 스레드 설정 · 엔진 스레드 읽기) */
+    @Volatile
+    private var forcedCapturePending: Boolean = false
+    @Volatile
+    private var forcedCaptureAmbient: Double = -1.0
+
     @Synchronized
     private fun ensureSpotter(key: String, threshold: Float, boost: Float, threads: Int): KeywordSpotter {
         val existing = spotter
@@ -337,6 +343,16 @@ class SherpaKwsWakeEngine(
         }
     }
 
+    /**
+     * v3.6.2-online-stt: 온라인 음성인식이 네트워크 오류로 실패했을 때 — 호출어 없이 바로 1.14 오프라인 캡처를 시작한다 (메인 스레드).
+     * 엔진 스레드가 켜지자마자 host.onWakeAccepted → runCaptureConversation 으로 이어 가고, 캡처 대화가 끝나면 스레드를 닫는다.
+     */
+    fun startOfflineCapture(ambient: Double) {
+        forcedCaptureAmbient = ambient
+        forcedCapturePending = true
+        start()
+    }
+
     private fun awaitCaptureCommand(timeoutMs: Long): Int {
         captureLock.lock()
         try {
@@ -457,7 +473,8 @@ class SherpaKwsWakeEngine(
                 s.acceptWaveform(frame, SAMPLE_RATE)
                 while (running && session == mySession && a.isReady(s)) a.decode(s)
                 val partial = cleanText(a.getResult(s).text)
-                val finish = end.feed(n, level.lastRms, level.ambient, partial.length, partial.isNotEmpty() && partial == last && a.isEndpoint(s))
+                // v3.6.2-online-stt: 발화 문턱은 자체 측정 바닥(level.floorRms)을 쓴다 — 조용한 방에서 20초 멈춤 방지
+                val finish = end.feed(n, level.lastRms, level.ambient, partial.length, partial.isNotEmpty() && partial == last && a.isEndpoint(s), level.floorRms)
                 last = partial
                 host.onCaptureInfo("문장 듣기 · 입력 " + Math.round(level.lastRms) + " · 인식 " + partial.length + "자", level.lastRms, partial)
                 if (finish) break
@@ -473,7 +490,8 @@ class SherpaKwsWakeEngine(
             LogBus.add(
                 "인식",
                 "수집 종료 · 포화 근접 " + clipped + "/" + total + " · " + end.reason + " · " + total / 16 +
-                    "ms · 신호 " + end.active / 16 + "ms · 0이 아닌 입력 " + end.nonzero / 16 + "ms · 최대 중간 결과 " + end.maxChars + "자"
+                    "ms · 신호 " + end.active / 16 + "ms · 발화 " + end.voicedFrames + "/" + end.totalFrames +
+                    "프레임 · 0이 아닌 입력 " + end.nonzero / 16 + "ms · 최대 중간 결과 " + end.maxChars + "자"
             )
             s.acceptWaveform(FloatArray(12800), SAMPLE_RATE)
             s.inputFinished()
@@ -734,10 +752,14 @@ class SherpaKwsWakeEngine(
                 )
                 LogBus.add(
                     "KWS",
-                    if (host != null && SherpaModelManager.isReady(context)) {
-                        "1.14 호출부 사용 — 안내 \"네, 말씀하세요.\" + LeadIn 160ms + QuietCommand 3단계 + CommandEnd"
-                    } else {
-                        "1.14 명령 캡처 불가(한국어 모델 없음) — 기존 SpeechRecognizer 대화 경로 사용"
+                    when {
+                        Settings.onlineStt(context) ->
+                            "명령 인식 — 온라인 음성인식(구글 SpeechRecognizer) · 호출어만 1.14 KWS 사용" +
+                                (if (SherpaModelManager.isReady(context)) " · 오프라인 모델은 설정 OFF 때 사용" else " · 오프라인 모델 없음")
+                        host != null && SherpaModelManager.isReady(context) ->
+                            "1.14 호출부 사용 — 안내 \"네, 말씀하세요.\" + LeadIn 160ms + QuietCommand 3단계 + CommandEnd"
+                        else ->
+                            "1.14 명령 캡처 불가(한국어 모델 없음) — 기존 SpeechRecognizer 대화 경로 사용"
                     }
                 )
                 ar.startRecording()
@@ -816,6 +838,53 @@ class SherpaKwsWakeEngine(
                 var zeroGaveUp = false
 
                 wakeLoop@ while (running && session == mySession) {
+                    // ── v3.6.2-online-stt: 온라인 인식 불가(네트워크) → 호출어 없이 1.14 오프라인 캡처를 바로 시작 ──
+                    if (forcedCapturePending) {
+                        forcedCapturePending = false
+                        val forcedHost = host
+                        val forcedAsr = if (forcedHost != null && SherpaModelManager.isReady(context)) ensureAsr() else null
+                        if (forcedHost != null && forcedAsr != null) {
+                            val capAmb = Math.max(0.0, forcedCaptureAmbient)
+                            LogBus.add(
+                                "인식",
+                                "오프라인 1.14 캡처 시작 · 온라인 인식 불가로 대체 (배경 " + fmt1(capAmb.toFloat()) + ")"
+                            )
+                            var accepted = false
+                            try {
+                                accepted = forcedHost.onWakeAccepted(BargeInPolicy.INTERRUPT_WAKE_WORD, capAmb)
+                            } catch (t: Throwable) {
+                                LogBus.add("호출어", "오프라인 대체 호출 전달 실패 · " + t.javaClass.simpleName)
+                            }
+                            if (accepted) {
+                                remaining = 0
+                                gate.reset()
+                                resetUtter()
+                                var fault = false
+                                try {
+                                    runCaptureConversation(forcedHost, ar, forcedAsr, frame, capAmb, mySession)
+                                } catch (t: Throwable) {
+                                    fault = true
+                                    if (running && session == mySession) {
+                                        LogBus.add(
+                                            "인식",
+                                            "명령 캡처 오류 · " + t.javaClass.simpleName + (t.message?.let { " " + it } ?: "")
+                                        )
+                                    }
+                                }
+                                if (running && session == mySession && fault) {
+                                    try {
+                                        forcedHost.onCommandResult("")
+                                    } catch (t: Throwable) {
+                                        // 무시
+                                    }
+                                }
+                                // 캡처 대화가 끝나면 이 스레드를 닫는다 — 대화가 끝나면 VoiceService 가 호출 대기 엔진을 새로 시작한다
+                                break@wakeLoop
+                            }
+                        } else {
+                            LogBus.add("인식", "오프라인 대체 불가 — 한국어 모델 없음 · 호출어 대기로 복귀")
+                        }
+                    }
                     // ── v3.5.5-wake114-eco: 절전(eco) 상태 전환 — 1스레드/2스레드·스트림 재생성 ──
                     val wantedEco = Settings.ecoActive(ecoMode, plugged)
                     val ecoChanged = wantedEco != eco
@@ -960,9 +1029,12 @@ class SherpaKwsWakeEngine(
                                 // v3.6.1-capture-fix: 캡처 배경은 25% 분위(amb)와 10% 분위 중 낮은 쪽 — 호출어·시작음에 덜 오염된 값
                                 val capAmb = Math.min(amb, captureAmbientPercentile(rmsWindow, rmsWindowCount))
                                 lastCommandAmbient = capAmb
-                                val useCapture = host != null && !captureDisabled && SherpaModelManager.isReady(context)
+                                // v3.6.2-online-stt: 본문 인식은 온라인 SpeechRecognizer(기본) — 호출어만 1.14 KWS 로 잡는다.
+                                // 설정 OFF + 오프라인 모델이 있을 때만 1.14 QuietCommand 캡처.
+                                val onlineStt = Settings.onlineStt(context)
+                                val useCapture = host != null && !captureDisabled && !onlineStt && SherpaModelManager.isReady(context)
                                 if (!useCapture) {
-                                    // 기존 3.5.4 경로: VoiceService.beginConversation (SpeechRecognizer)
+                                    // 온라인 STT(또는 모델 없는 폴백): VoiceService.beginConversation (SpeechRecognizer)
                                     onText(kw, true, 100)
                                     kws.reset(st)
                                     resetUtter()

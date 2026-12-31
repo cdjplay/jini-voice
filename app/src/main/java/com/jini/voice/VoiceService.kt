@@ -78,7 +78,10 @@ class VoiceService : Service() {
         private const val FRAGMENT_PROMPT = "잘 못 들었어요, 다시 말씀해 주세요."
         /** v3.6.1-capture-fix: 이만큼(ms) 이상 소리가 있었는데 1글자면 잘린 파편으로 본다 */
         private const val FRAGMENT_MIN_SIGNAL_MS = 600
-        private const val RECOG_TIMEOUT_MS = 20000L
+        /** v3.6.2-online-stt: 시작음·TTS 가 끝난 뒤 마이크를 열기까지 여유 (ms) — OnlineSttPolicy.MIC_GUARD_MS 와 같다 */
+        private const val ONLINE_MIC_GUARD_MS = 120L
+        /** v3.6.2-online-stt: 온라인 SpeechRecognizer 무응답 감시 (ms) — 이 안에 아무 콜백이 없으면 다시 듣는다 (OnlineSttPolicy.RECOG_TIMEOUT_MS 와 같다) */
+        private const val ONLINE_RECOG_TIMEOUT_MS = 15000L
         private const val WATCHDOG_MS = 30000L
         private const val THINKING_TIMEOUT_MS = 70000L
         private const val END_SOUND_TIMEOUT_MS = 12000L
@@ -144,8 +147,8 @@ class VoiceService : Service() {
     /** v3.5.9-bargein-end: 답변 낭독(SPEAKING) 중 "지니야" 로 말을 끊는 바지인 감시기 */
     private var bargeIn: BargeInListener? = null
     private var bargeInUnavailableLogged = false
-    /** v3.5.9-bargein-end: 바지인 때 호출 응답음을 이미 울렸으면 signalReady 가 또 울리지 않게 한다 */
-    private var cueChimePlayedByBargeIn = false
+    /** v3.6.2-online-stt: 온라인 인식 네트워크 오류 → 오프라인 1.14 캡처로 넘기는 중 (엔진의 강제 호출을 한 번만 받는다) */
+    private var offlineFallbackArmed = false
 
     private var turnGen = 0
     private var requestSeq = 0
@@ -631,13 +634,10 @@ class VoiceService : Service() {
         val gen = turnGen
         conversation = true
         captureConversation = false
-        quietFallback = false
-        pcmFailures = 0
         listeningActive = false
         silenceRetries = 0
         wakeRetries = 0
         fragmentRetries = 0
-        cueChimePlayedByBargeIn = false
         stopBargeIn()
         cancelRecognitionTimeout()
         cancelWakeRetry()
@@ -652,55 +652,38 @@ class VoiceService : Service() {
         destroyRecognizer()
         speaker?.stopSpeaking()
         speaker?.stopEndSound()
-        startListening(gen)
+        // v3.6.2-online-stt: 호출 응답음을 끝까지 울리고 +120ms 여유 뒤에 SpeechRecognizer 마이크를 연다
+        startCueThenSpeechListen(gen)
     }
 
-    private var gate: ReadyGate? = null
-    private var listenStart = 0L
-    private val readyCheck: Runnable = Runnable {
-        val active = gate
-        if (listeningActive && active != null && !active.ready() && !active.early()) {
-            LogBus.add("인식", "준비 신호 지연 · 재시도")
-            onRecognitionError(SpeechRecognizer.ERROR_CLIENT)
-        }
-    }
-
-    private fun releaseCue() {
-        main.removeCallbacks(readyCheck)
-        gate?.close()
-        gate = null
-        // v3.5.6-chime: 호출 응답음 재생기 정리 (재생 중이면 멈추고 AudioTrack/ToneGenerator 해제)
-        runCatching { WakeChimePlayer.cancel() }
-    }
-
-    private fun signalReady(active: ReadyGate) {
-        if (!listeningActive || gate !== active || !active.ready()) return
-        main.removeCallbacks(readyCheck)
-        // v3.5.6-chime: 하드코딩된 ToneGenerator(45 · TONE_PROP_BEEP 75ms) 대신 설정에서 고른 호출 응답음·볼륨으로 재생
+    /** v3.6.2-online-stt: 시작음·TTS 가 끝난 뒤 마이크를 열어야 그 소리가 온라인 STT 결과에 섞이지 않는다 */
+    private fun startCueThenSpeechListen(gen: Int) {
+        if (!isTurnActive(gen)) return
         val cfg = config
         val chime = WakeChime.normalizeOption(cfg.wakeChime)
         val chimeVolume = WakeChime.normalizeVolume(cfg.wakeChimeVolume)
-        val cueFromBargeIn = cueChimePlayedByBargeIn
-        cueChimePlayedByBargeIn = false
-        // v3.5.9-bargein-end: 바지인 때 이미 호출 응답음을 울렸으면 여기서 또 울리지 않는다
-        val played = if (cueFromBargeIn) true else runCatching { WakeChimePlayer.play(chime, chimeVolume) }.getOrDefault(false)
-        setPhase(VoicePhase.RECOGNIZING, "지금 말씀해 주세요")
-        LiveTranscriptBus.updatePartial("지금 말씀해 주세요", lastRmsLevel, lastDbLevel)
+        val played = runCatching { WakeChimePlayer.play(chime, chimeVolume) }.getOrDefault(false)
+        val waitMs = OnlineSttPolicy.micOpenDelayMs(chime, played)
+        setPhase(VoicePhase.PREPARING, "듣기 준비 중…")
+        LiveTranscriptBus.updatePartial("듣기 준비 중…", lastRmsLevel, lastDbLevel)
         LogBus.add(
             "인식",
-            "준비 완료 · 시작음 요청=$played · 응답음=" + WakeChime.label(chime) + " · 볼륨=" + chimeVolume +
-                (if (cueFromBargeIn) " · 바지인 재생분" else "") +
-                " · 준비시간=${SystemClock.elapsedRealtime()-listenStart}ms · PCM=${quietAudio != null}"
+            "온라인 음성인식 준비 — 응답음=" + WakeChime.label(chime) + " · 볼륨=" + chimeVolume +
+                " · 재생=" + played + " · 시작음 " + (waitMs - ONLINE_MIC_GUARD_MS) + "ms + 여유 " + ONLINE_MIC_GUARD_MS +
+                "ms 뒤 마이크를 엽니다 (TTS·시작음 누출 방지)"
         )
+        main.postDelayed({
+            if (isTurnActive(gen) && !listeningActive) startListening(gen)
+        }, waitMs)
     }
 
-    private var quietAudio: QuietCommandAudio? = null
-    private var quietFallback = false
+    private var listenStart = 0L
     private var commandAmbient = -1.0
-    private var speechBegan = false
-    private var pcmFailures = 0
 
-    private fun closeQuietAudio() { quietAudio?.close(); quietAudio = null }
+    private fun releaseCue() {
+        // v3.5.6-chime: 호출 응답음 재생기 정리 (재생 중이면 멈추고 AudioTrack/ToneGenerator 해제)
+        runCatching { WakeChimePlayer.cancel() }
+    }
 
     private fun startListening(gen: Int) {
         if (!isTurnActive(gen)) return
@@ -710,7 +693,6 @@ class VoiceService : Service() {
             val eng = wakeEngine as? SherpaKwsWakeEngine
             if (eng != null && eng.captureNext()) {
                 listeningActive = true
-                cueChimePlayedByBargeIn = false
                 setPhase(VoicePhase.RECOGNIZING, "문장을 듣고 있어요")
                 showOverlayIfNeeded()
                 LogBus.add("인식", "다음 문장 캡처 요청 (1.14 QuietCommand)")
@@ -720,6 +702,15 @@ class VoiceService : Service() {
             }
             return
         }
+        startSpeechRecognizer(gen)
+    }
+
+    /**
+     * v3.6.2-online-stt: 온라인 음성인식(Android SpeechRecognizer · 구글 한국어 STT).
+     * 시작음·TTS 는 마이크를 열기 전에 이미 끝난 상태다(시작음 누출 방지). QuietCommandAudio PCM 주입은 쓰지 않는다.
+     * 결과는 Google STT 가 말이 끝나면 바로 돌려준다 — 1.14 CommandEnd 20초 상한 멈춤이 없다.
+     */
+    private fun startSpeechRecognizer(gen: Int) {
         destroyRecognizer()
         listenStart = SystemClock.elapsedRealtime()
         setPhase(VoicePhase.PREPARING, "마이크 준비 중…")
@@ -727,11 +718,11 @@ class VoiceService : Service() {
         val r = ensureRecognizer()
         if (r == null) {
             LogBus.add("인식", "이 폰에서 음성 인식(SpeechRecognizer)을 쓸 수 없어요. Google 앱과 마이크 권한을 확인해 주세요.")
+            if (tryOfflineFallback(gen, "인식기를 쓸 수 없음")) return
             finishConversation("음성 인식을 쓸 수 없어요", gen)
             return
         }
         listeningActive = true
-        speechBegan = false
         showOverlayIfNeeded()
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
@@ -739,56 +730,178 @@ class VoiceService : Service() {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, "ko-KR")
             putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, packageName)
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
-            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 2500L)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 2500L)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 1200L)
+            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 2000L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 2000L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 1000L)
         }
-        closeQuietAudio()
-        if (Build.VERSION.SDK_INT >= 33 && !quietFallback) {
-            try {
-                val audio = QuietCommandAudio(commandAmbient)
-                quietAudio = audio
-                intent.putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE, audio.input)
-                intent.putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_CHANNEL_COUNT, 1)
-                intent.putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_ENCODING, android.media.AudioFormat.ENCODING_PCM_16BIT)
-                intent.putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_SAMPLING_RATE, 16000)
-                LogBus.add("명령마이크", "SDK=${Build.VERSION.SDK_INT} · ambient=$commandAmbient · PCM 시도")
-                LogBus.add("인식", "Adaptive Command PCM 요청 · quiet x10 / noise x2")
-            } catch (e: Exception) { closeQuietAudio(); quietFallback = true; LogBus.add("명령마이크", "PCM 준비 실패: ${e.javaClass.simpleName}") }
-        }
-        if (quietAudio == null) LogBus.add("명령마이크", "기본 SpeechRecognizer · 외부 PCM 미사용 · SDK=${Build.VERSION.SDK_INT} · fallback=$quietFallback · ambient=$commandAmbient")
         try {
-            val active = ReadyGate(quietAudio != null)
-            gate = active
-            r.setRecognitionListener(listenerFor(active, gen))
-            main.postDelayed(readyCheck, 5000L)
+            r.setRecognitionListener(onlineListener(gen))
             r.startListening(intent)
-            quietAudio?.start {
-                main.post {
-                    if (gate === active && isTurnActive(gen) && listeningActive &&
-                        active.firstSamples(SystemClock.elapsedRealtime())) signalReady(active)
-                }
-            }
         } catch (t: Throwable) {
             listeningActive = false
-            if (quietAudio != null) quietFallback = true
             destroyRecognizer()
             LogBus.add("인식", "듣기 시작 실패: " + (t.message ?: t.javaClass.simpleName))
             main.postDelayed({ if (isTurnActive(gen)) handleSilence(gen) }, 400L)
             return
         }
+        LogBus.add("인식", "온라인 듣기 시작 · ko-KR · 마이크 열림 · 시작음 끝 + " + ONLINE_MIC_GUARD_MS + "ms")
+        armOnlineTimeout(gen)
+    }
+
+    /** v3.6.2-online-stt: 온라인 무응답 감시 — 말이 시작·부분 결과가 올 때마다 다시 15초를 센다 (긴 문장을 끊지 않는다) */
+    private fun armOnlineTimeout(gen: Int) {
+        cancelRecognitionTimeout()
         val timeout = Runnable {
             if (isTurnActive(gen) && listeningActive) {
                 listeningActive = false
-                LogBus.add("인식", "20초 동안 아무 반응이 없어 다시 들을게요")
-                if (quietAudio != null) quietFallback = true
+                LogBus.add("인식", (ONLINE_RECOG_TIMEOUT_MS / 1000L).toString() + "초 동안 아무 반응이 없어 다시 들을게요")
                 destroyRecognizer()
                 handleSilence(gen)
             }
         }
         recognitionTimeout = timeout
-        main.postDelayed(timeout, RECOG_TIMEOUT_MS)
+        main.postDelayed(timeout, ONLINE_RECOG_TIMEOUT_MS)
+    }
+
+    private fun onlineListener(gen: Int): RecognitionListener = object : RecognitionListener {
+        private fun valid() = isTurnActive(gen) && listeningActive
+        override fun onReadyForSpeech(params: Bundle?) {
+            if (valid()) LogBus.add("인식", "온라인 인식 준비 완료 · " + (SystemClock.elapsedRealtime() - listenStart) + "ms")
+        }
+        override fun onBeginningOfSpeech() {
+            if (!valid()) return
+            LogBus.add("인식", "온라인 말 시작 감지 · " + (SystemClock.elapsedRealtime() - listenStart) + "ms")
+            armOnlineTimeout(gen)
+        }
+        override fun onRmsChanged(rmsdB: Float) {
+            if (!valid()) return
+            // v3.1-kws: SpeechRecognizer 음량(-2~10 dB)을 RMS 로 바꿔 오버레이에 표시
+            val rms = (32767.0 * Math.pow(10.0, (rmsdB - 10.0) / 20.0)).toFloat()
+            lastRmsLevel = rms
+            lastDbLevel = rmsdB
+            LiveTranscriptBus.updateLevel(rms, rmsdB)
+        }
+        override fun onBufferReceived(buffer: ByteArray?) {}
+        override fun onEndOfSpeech() {
+            if (valid()) LogBus.add("인식", "온라인 말 끝 감지 · " + (SystemClock.elapsedRealtime() - listenStart) + "ms")
+        }
+        override fun onPartialResults(partialResults: Bundle?) {
+            if (!valid()) return
+            val p = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.trim().orEmpty()
+            if (p.isNotEmpty()) {
+                LiveTranscriptBus.updatePartial(p, lastRmsLevel, lastDbLevel)
+                armOnlineTimeout(gen)
+            }
+        }
+        override fun onEvent(eventType: Int, params: Bundle?) {}
+        override fun onResults(results: Bundle?) {
+            if (valid()) onOnlineResults(gen, results)
+        }
+        override fun onError(error: Int) {
+            if (valid()) onOnlineError(gen, error)
+        }
+    }
+
+    /** v3.6.2-online-stt: 온라인 인식 결과 — 비었으면 무음 재시도, 있으면 그대로 handleHeard */
+    private fun onOnlineResults(gen: Int, results: Bundle?) {
+        listeningActive = false
+        cancelRecognitionTimeout()
+        val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.trim().orEmpty()
+        val confidence = results?.getFloatArray(SpeechRecognizer.CONFIDENCE_SCORES)?.firstOrNull() ?: -1f
+        destroyRecognizer()
+        if (!isTurnActive(gen)) return
+        if (text.isEmpty()) {
+            LogBus.add("인식", "온라인 결과 없음 (confidence=" + confidence + ") → 다시 듣기")
+            handleSilence(gen)
+            return
+        }
+        LogBus.add(
+            "인식",
+            "온라인 인식 결과 · " + text.length + "자 · confidence=" + confidence +
+                " · " + (SystemClock.elapsedRealtime() - listenStart) + "ms"
+        )
+        handleHeard(text, gen)
+    }
+
+    /** v3.6.2-online-stt: 온라인 인식 오류 — 네트워크 오류면 오프라인 1.14 대체(있으면) 또는 안내 후 종료 */
+    private fun onOnlineError(gen: Int, code: Int) {
+        listeningActive = false
+        cancelRecognitionTimeout()
+        destroyRecognizer()
+        if (!isTurnActive(gen)) return
+        LogBus.add("인식", "온라인 인식 오류 코드 " + code + " (" + errorName(code) + ")")
+        if (code == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) {
+            finishConversation("마이크 권한이 없어요 — 앱 설정에서 마이크 권한을 허용해 주세요", gen)
+            return
+        }
+        if (OnlineSttPolicy.isOnlineUnavailableError(code)) {
+            if (tryOfflineFallback(gen, errorName(code))) return
+            announceNoNetwork(gen)
+            return
+        }
+        handleSilence(gen)
+    }
+
+    /** v3.6.2-online-stt: 인터넷이 없어 온라인 인식이 안 될 때 한 번 안내하고 대화를 끝낸다 */
+    private fun announceNoNetwork(gen: Int) {
+        val msg = "인터넷 연결이 없어 음성 인식을 못 했어요."
+        LogBus.add("대화", msg)
+        AppState.lastReply = msg
+        setPhase(VoicePhase.SPEAKING, "안내 중…")
+        val sp = speaker
+        if (sp == null) {
+            finishConversation("인터넷 연결 없음", gen)
+            return
+        }
+        sp.speak(msg, config.ttsRate) {
+            main.post {
+                if (isTurnActive(gen)) finishConversation("인터넷 연결 없음 — 온라인 음성인식 불가", gen)
+            }
+        }
+    }
+
+    /**
+     * v3.6.2-online-stt: 온라인 인식이 네트워크·서버 오류로 안 되면, 오프라인 모델이 있을 때만 1.14 오프라인 캡처로
+     * 이번 대화를 이어 간다 (엔진이 호출어 없이 바로 캡처 시작 → 결과는 handleCaptureResult 로 돌아온다).
+     */
+    private fun tryOfflineFallback(gen: Int, why: String): Boolean {
+        val cfg = Settings.get(this)
+        config = cfg
+        val eng = wakeEngine as? SherpaKwsWakeEngine
+        val kwsEngine = cfg.wakeMode == Settings.WAKE_MODE_KWS && eng != null
+        val modelReady = SherpaModelManager.isReady(this)
+        if (!OnlineSttPolicy.canFallbackOffline(true, modelReady, kwsEngine)) {
+            LogBus.add(
+                "인식",
+                "온라인 인식 불가(" + why + ") · 오프라인 모델" + (if (modelReady) " 있음" else " 없음") +
+                    (if (kwsEngine) "" else " · KWS 호출어 엔진 아님") + " → 오프라인 전환 못 함"
+            )
+            return false
+        }
+        LogBus.add("인식", "온라인 인식 불가(" + why + ") → 오프라인 모델(1.14) 명령 캡처로 이번 대화를 이어갑니다")
+        stopBargeIn()
+        cancelRecognitionTimeout()
+        releaseCue()
+        destroyRecognizer()
+        try {
+            speaker?.stopSpeaking()
+        } catch (t: Throwable) {
+            // 무시
+        }
+        listeningActive = false
+        conversation = false
+        captureConversation = false
+        offlineFallbackArmed = true
+        setPhase(VoicePhase.WAKEWORD, "오프라인 음성 인식으로 듣는 중…")
+        try {
+            eng!!.startOfflineCapture(commandAmbient)
+        } catch (t: Throwable) {
+            offlineFallbackArmed = false
+            LogBus.add("인식", "오프라인 전환 실패 · " + t.javaClass.simpleName + " → 호출어 대기로 복귀")
+            if (running && !paused) startWakeOrIdle()
+        }
+        return true
     }
 
     private fun cancelRecognitionTimeout() {
@@ -863,7 +976,7 @@ class VoiceService : Service() {
             return
         }
         sp.speak(FRAGMENT_PROMPT, cfg.ttsRate) {
-            main.postDelayed({ if (isTurnActive(gen)) startListening(gen) }, 100L)
+            main.postDelayed({ if (isTurnActive(gen)) startListening(gen) }, ONLINE_MIC_GUARD_MS)
         }
     }
 
@@ -884,10 +997,10 @@ class VoiceService : Service() {
         val chime = WakeChime.normalizeOption(cfg.wakeChime)
         val chimeVolume = WakeChime.normalizeVolume(cfg.wakeChimeVolume)
         val played = runCatching { WakeChimePlayer.play(chime, chimeVolume) }.getOrDefault(false)
-        cueChimePlayedByBargeIn = played && chime != WakeChime.OPTION_OFF
         setPhase(VoicePhase.RECOGNIZING, "다시 말씀해 주세요")
         LiveTranscriptBus.updatePartial("다시 말씀해 주세요", lastRmsLevel, lastDbLevel)
-        val waitMs = if (played) WakeChime.durationMs(chime).toLong() + 60L else 120L
+        // v3.6.2-online-stt: 응답음이 끝난 뒤 +120ms 여유 뒤에 마이크를 연다 (응답음 누출 방지)
+        val waitMs = OnlineSttPolicy.micOpenDelayMs(chime, played)
         main.postDelayed({
             if (isTurnActive(gen)) startListening(gen)
         }, waitMs)
@@ -940,12 +1053,13 @@ class VoiceService : Service() {
         // v3.5.9-bargein-end: 답변을 읽는 동안 "지니야" 하면 바로 멈추고 다시 듣는다
         startBargeIn()
         speaker?.speak(text, cfg.ttsRate) {
+            // v3.6.2-online-stt: TTS 가 끝난 뒤 +120ms 여유 뒤에 마이크를 연다 (답변 꼬리가 다음 인식에 섞이지 않게)
             main.postDelayed({
                 if (isTurnActive(gen)) {
                     stopBargeIn()
                     startListening(gen)
                 }
-            }, 100L)
+            }, ONLINE_MIC_GUARD_MS)
         }
     }
 
@@ -1023,10 +1137,10 @@ class VoiceService : Service() {
         val chime = WakeChime.normalizeOption(cfg.wakeChime)
         val chimeVolume = WakeChime.normalizeVolume(cfg.wakeChimeVolume)
         val played = runCatching { WakeChimePlayer.play(chime, chimeVolume) }.getOrDefault(false)
-        cueChimePlayedByBargeIn = played && chime != WakeChime.OPTION_OFF
         setPhase(VoicePhase.RECOGNIZING, "다시 말씀해 주세요")
         LiveTranscriptBus.updatePartial("다시 말씀해 주세요", lastRmsLevel, lastDbLevel)
-        val waitMs = if (played) WakeChime.durationMs(chime).toLong() + 60L else 120L
+        // v3.6.2-online-stt: 응답음이 끝난 뒤 +120ms 여유 뒤에 마이크를 연다 (응답음 누출 방지)
+        val waitMs = OnlineSttPolicy.micOpenDelayMs(chime, played)
         main.postDelayed({
             if (isTurnActive(gen)) startListening(gen)
         }, waitMs)
@@ -1040,7 +1154,6 @@ class VoiceService : Service() {
         listeningActive = false
         wakeRetries = 0
         fragmentRetries = 0
-        cueChimePlayedByBargeIn = false
         stopBargeIn()
         cancelRecognitionTimeout()
         cancelWakeRetry()
@@ -1131,12 +1244,19 @@ class VoiceService : Service() {
     /** 1.14 호출 감지 수락 — 대화 상태를 만들지만 엔진은 멈추지 않는다 (엔진이 계속 안내·캡처) */
     private fun acceptCaptureWake(keyword: String, ambient: Double): Boolean {
         if (mediaOwner != null) return false
-        if (!running || paused || conversation || phase != VoicePhase.WAKEWORD) return false
+        // v3.6.2-online-stt: 온라인 인식 네트워크 오류로 오프라인 1.14 캡처에 넘어가는 강제 호출은 한 번만 받는다
+        val forced = offlineFallbackArmed
+        offlineFallbackArmed = false
+        if (!running || paused) return false
+        if (!forced && (conversation || phase != VoicePhase.WAKEWORD)) return false
+        if (forced && conversation) return false
         val cfg = Settings.get(this)
         config = cfg
         val now = SystemClock.elapsedRealtime()
-        if (now - lastWakeAt < (cfg.cooldownSec * 1000f).toLong()) return false
-        if (WakeMatcher.normalize(keyword).isEmpty()) return false
+        if (!forced) {
+            if (now - lastWakeAt < (cfg.cooldownSec * 1000f).toLong()) return false
+            if (WakeMatcher.normalize(keyword).isEmpty()) return false
+        }
         commandAmbient = ambient
         lastWakeAt = now
         cancelBootDelay()
@@ -1144,12 +1264,9 @@ class VoiceService : Service() {
         conversation = true
         captureConversation = true
         listeningActive = true
-        quietFallback = false
-        pcmFailures = 0
         silenceRetries = 0
         wakeRetries = 0
         fragmentRetries = 0
-        cueChimePlayedByBargeIn = false
         stopBargeIn()
         cancelRecognitionTimeout()
         cancelWakeRetry()
@@ -1172,7 +1289,11 @@ class VoiceService : Service() {
         } catch (t: Throwable) {
             // 무시
         }
-        LogBus.add("호출어", "감지! \"" + keyword + "\" → 1.14 호출부 명령 캡처 시작 (안내 + LeadIn 160ms · 배경 " + fmt(ambient.toFloat(), 1) + ")")
+        LogBus.add(
+            "호출어",
+            (if (forced) "온라인 오류 대체 → " else "감지! \"" + keyword + "\" → ") +
+                "1.14 호출부 명령 캡처 시작 (안내 + LeadIn 160ms · 배경 " + fmt(ambient.toFloat(), 1) + ")"
+        )
         return true
     }
 
@@ -1278,7 +1399,6 @@ class VoiceService : Service() {
 
     private fun destroyRecognizer() {
         releaseCue()
-        closeQuietAudio()
         val r = recognizer
         recognizer = null
         if (r != null) {
@@ -1295,77 +1415,6 @@ class VoiceService : Service() {
         }
     }
 
-    private fun onRecognitionResults(results: Bundle?) {
-        if (!listeningActive) return
-        val active = gate ?: return
-        val audio = quietAudio
-        val noisy = audio?.noisyMode ?: (commandAmbient >= 100.0)
-        val frames = audio?.acceptedFrames ?: 0
-        val sent = audio?.sentSamples ?: 0
-        closeQuietAudio()
-        listeningActive = false
-        cancelRecognitionTimeout()
-        val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.trim().orEmpty()
-        val gen = turnGen
-        if (text.isEmpty()) {
-            releaseCue()
-            handleSilence(gen)
-            return
-        }
-        val confidence = results?.getFloatArray(SpeechRecognizer.CONFIDENCE_SCORES)?.firstOrNull() ?: -1f
-        val retry = active.retry(confidence)
-        LogBus.add("인식", "발화 시작 간격=${active.onset()}ms · 준비 전 발화=${active.early()} · 재질문=$retry")
-        releaseCue()
-        if (retry) {
-            if (audio != null) quietFallback = true
-            val message = "시작음이 끝나면 처음부터 다시 말씀해 주세요."
-            AppState.lastReply = message
-            LogBus.add("인식", "시작 부분 불확실 · 서버 전송 생략")
-            silenceRetries++
-            if (silenceRetries <= MAX_SILENCE_RETRIES) speakReply(message, gen)
-            else finishConversation("인식 시작 시점 확인 실패", gen)
-            return
-        }
-        LogBus.add("인식", "결과 진단 · confidence=$confidence · noisy=$noisy · PCM samples=$sent · speechFrames=$frames · began=$speechBegan")
-        if (noisy && ((confidence >= 0f && confidence < .65f) || (audio != null && sent >= 3200 && frames < 8))) {
-            LogBus.add("인식", "소음 환경 불확실 발화 차단 · 서버 전송 안 함")
-            handleSilence(gen)
-            return
-        }
-        handleHeard(text, gen)
-    }
-
-    private fun onRecognitionError(code: Int) {
-        if (!listeningActive) return
-        listeningActive = false
-        cancelRecognitionTimeout()
-        LogBus.add("인식", "오류 코드 " + code + " (" + errorName(code) + ")")
-        val gen = turnGen
-        releaseCue()
-        val usedQuiet = quietAudio != null
-        closeQuietAudio()
-        if (usedQuiet && (code == SpeechRecognizer.ERROR_NO_MATCH || code == SpeechRecognizer.ERROR_SPEECH_TIMEOUT)) {
-            pcmFailures++
-            LogBus.add("인식", "PCM 무응답 · 실패=$pcmFailures · 일반 무음 처리")
-            if (pcmFailures < 2) { handleSilence(gen); return }
-        }
-        if (usedQuiet && code != SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) {
-            quietFallback = true
-            destroyRecognizer()
-            LogBus.add("인식", "Adaptive PCM 오류: 기본 인식으로 전환 (다음 호출 시 재시험)")
-            main.postDelayed({ if (isTurnActive(gen) && !listeningActive) startListening(gen) }, 500L)
-            return
-        }
-        if (code == SpeechRecognizer.ERROR_RECOGNIZER_BUSY || code == SpeechRecognizer.ERROR_CLIENT) {
-            destroyRecognizer()
-        }
-        if (code == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) {
-            finishConversation("마이크 권한이 없어요 — 앱 설정에서 마이크 권한을 허용해 주세요", gen)
-            return
-        }
-        handleSilence(gen)
-    }
-
     private fun errorName(code: Int): String = when (code) {
         SpeechRecognizer.ERROR_AUDIO -> "마이크 오류"
         SpeechRecognizer.ERROR_CLIENT -> "클라이언트 오류"
@@ -1377,43 +1426,6 @@ class VoiceService : Service() {
         SpeechRecognizer.ERROR_SERVER -> "인식 서버 오류"
         SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "말이 없음"
         else -> "알 수 없음"
-    }
-
-    private fun listenerFor(active: ReadyGate, gen: Int): RecognitionListener = object : RecognitionListener {
-        private fun valid() = gate === active && isTurnActive(gen) && listeningActive
-        override fun onReadyForSpeech(params: Bundle?) {
-            if (valid() && active.recognizerReady(SystemClock.elapsedRealtime())) signalReady(active)
-        }
-        override fun onBeginningOfSpeech() {
-            if (!valid()) return
-            active.speech(SystemClock.elapsedRealtime())
-            speechBegan = true
-        }
-
-        override fun onRmsChanged(rmsdB: Float) {
-            if (!valid()) return
-            // v3.1-kws: SpeechRecognizer 음량(-2~10 dB)을 RMS 로 바꿔 오버레이에 표시
-            val rms = (32767.0 * Math.pow(10.0, (rmsdB - 10.0) / 20.0)).toFloat()
-            lastRmsLevel = rms
-            lastDbLevel = rmsdB
-            LiveTranscriptBus.updateLevel(rms, rmsdB)
-        }
-
-        override fun onBufferReceived(buffer: ByteArray?) {}
-
-        override fun onEndOfSpeech() {}
-
-        override fun onPartialResults(partialResults: Bundle?) {}
-
-        override fun onEvent(eventType: Int, params: Bundle?) {}
-
-        override fun onResults(results: Bundle?) {
-            if (valid()) onRecognitionResults(results)
-        }
-
-        override fun onError(error: Int) {
-            if (valid()) onRecognitionError(error)
-        }
     }
 
     // ───────────────────────────── 점검(헬스체크) ─────────────────────────────

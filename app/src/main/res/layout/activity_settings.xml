@@ -193,6 +193,33 @@
             android:textSize="12sp" />
 
         </LinearLayout>
+        <!-- v3.6.2-online-stt: 온라인 음성인식 스위치 (기본 켜짐 · 끄면 오프라인 모델 1.14 명령 캡처) -->
+<LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="14dp"  android:orientation="vertical" android:gravity="center_vertical" android:padding="16dp" android:background="@drawable/surface_jini">
+<TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:text="음성 인식"
+            android:textColor="@color/section_title"
+            android:textSize="16sp"
+            android:textStyle="bold" />
+
+        <androidx.appcompat.widget.SwitchCompat
+            android:id="@+id/swOnlineStt"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="10dp"
+            android:text="온라인 음성인식 (권장)"
+            android:textSize="16sp" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="고유명사·명령어 인식이 더 정확해요 (인터넷 필요)"
+            android:textColor="@color/text_muted"
+            android:textSize="12sp" />
+
+        </LinearLayout>
         <!-- v3.5.7-simple-gpt: GPT 사용 ON/OFF 한 개 스위치 (복잡한 스위치·상한·확인 창 제거) -->
 <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="14dp"  android:orientation="vertical" android:gravity="center_vertical" android:padding="16dp" android:background="@drawable/surface_jini">
 <TextView
