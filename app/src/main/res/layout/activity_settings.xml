@@ -193,7 +193,7 @@
             android:textSize="12sp" />
 
         </LinearLayout>
-        <!-- v3.6.2-online-stt: 온라인 음성인식 스위치 (기본 켜짐 · 끄면 오프라인 모델 1.14 명령 캡처) -->
+        <!-- v3.6.2-online-stt + v3.6.3-whisper: 음성 인식 카드 — 고정밀 Whisper(기본 켜짐) · 구글 온라인(대체·Whisper 끌 때) -->
 <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="14dp"  android:orientation="vertical" android:gravity="center_vertical" android:padding="16dp" android:background="@drawable/surface_jini">
 <TextView
             android:layout_width="match_parent"
@@ -203,6 +203,22 @@
             android:textColor="@color/section_title"
             android:textSize="16sp"
             android:textStyle="bold" />
+
+        <!-- v3.6.3-whisper: 고정밀 Whisper 스위치 (기본 켜짐 · 무료 · 실패 시 구글 STT 로 대체) -->
+        <androidx.appcompat.widget.SwitchCompat
+            android:id="@+id/swWhisperStt"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="10dp"
+            android:text="고정밀 음성인식 (Whisper, 권장)"
+            android:textSize="16sp" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="고유명사·외래어 인식 최고 (무료 · 0.5~1초 더 걸림)"
+            android:textColor="@color/text_muted"
+            android:textSize="12sp" />
 
         <androidx.appcompat.widget.SwitchCompat
             android:id="@+id/swOnlineStt"

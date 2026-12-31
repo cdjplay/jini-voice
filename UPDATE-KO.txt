@@ -1,3 +1,19 @@
+Jini 3.6.3 whisper (versionCode 56) — 3.6.2-online-stt 전체 포함 + 고정밀 음성인식(무료 서버 Whisper · Groq whisper-large-v3-turbo) 기본 · 실패 시 구글 SpeechRecognizer → 오프라인 1.14 대체
+기존 3.6.2(63d397a) 위 추가 변경. 1.14 호출어 KWS·절전(StandbyGate)·호출 감도 2단, QuietCommand(v3.6.1 게인·리미터), CommandEnd 무음 2초, 바지인 0.120/2.0, WakeWordGuard(호출어 단독·1글자 조각), 종료어 판정, 통합 '서버 주소', GPT 사용 스위치 하나, 호출 응답음 4종·볼륨·미리 듣기, AnswerGuide 1~2문장, 쉼표 보존은 100% 그대로입니다.
+1) 고정밀 음성인식 Whisper 기본 (신규 WhisperSttClient.kt · Settings.whisperStt · VoiceService.kt · SherpaKwsWakeEngine.kt)
+   - 호출어("지니야")는 1.14 오프라인 KWS 그대로. 깨어난 뒤 시작음/응답음 +120ms 여유 뒤 16kHz 모노 PCM16 원음 녹음(1.14 셔파 오프라인 디코드 생략) → CommandEnd 무음 판정(말 끝 2.0초 · 조용한 방 발화 문턱)으로 종료.
+   - 앞뒤 무음은 250ms 여백을 남기고 정리(trimSilencePcm16) → 표준 44바이트 RIFF/WAVE(16kHz 모노 PCM16 · 최대 20초) → POST {서버 주소}/voice/stt?hint=... (Authorization: Bearer 토큰 · Content-Type: audio/wav).
+   - 직전 대화(지니 답변 + 사용자 질문)에서 ≤160자 문맥 힌트(buildHint) → 고유명사("산티탐 무카타" · "다낭") 후속 발화 보정.
+   - 로그: [인식] Whisper 전송 · X.X초 (XX KB) · [인식] Whisper 결과 (groq · XXXms): "텍스트" · [인식] Whisper 실패(사유) → 구글 STT로 대체.
+   - 실패(HTTP 404 구서버 · 429 · 401 · 시간 초과 12초 · 연결 실패 · 빈 응답 · ok=false) → 이번 대화는 구글 SpeechRecognizer(ko-KR) 로 바로 대체, 그마저 네트워크 오류(1/2/4)면 기존 오프라인 1.14 로 계속.
+   - 결과는 기존 종료어(EndCommandMatcher) → 호출어 단독·1글자 조각(WakeWordGuard) → askJini 파이프라인 그대로.
+2) 설정 — '음성 인식' 카드: 스위치 '고정밀 음성인식 (Whisper, 권장)'(swWhisperStt · 기본 켜짐) + 한 줄 "고유명사·외래어 인식 최고 (무료 · 0.5~1초 더 걸림)". 기존 '온라인 음성인식 (권장)'(swOnlineStt)은 Whisper 를 끌 때·실패 시 대체 경로로 유지.
+3) 버전 3.6.3-whisper / versionCode 56 — app/build.gradle.kts · VoiceDiagnostic.kt(APP_VERSION).
+수정 파일: WhisperSttClient.kt(신규) · Settings.kt · SettingsActivity.kt · activity_settings.xml · VoiceService.kt · SherpaKwsWakeEngine.kt · VoiceDiagnostic.kt · app/build.gradle.kts · README.md · UPDATE-KO.txt.
+검증: checks/WhisperSttTest.kt(신규 167 — WAV 헤더 · 무음 다듬기 여백 · 힌트 160자 · 응답 파싱 · 로컬 HTTP 왕복 · 대체 라우팅) · checks/OnlineSttTest.kt(87) · Wake114Test(1,602,827) · EndCommandTest(298) · SimpleGptTest(123) · ChimeTest(141) · VoiceDiagnosticTest(269) · WakeWordGuardTest(478) · QuietWakePolicyTest(125,078) ALL PASS · GitHub Actions assembleDebug · apksigner verify(고정 서명 3cb82c26…8ae0e8) · zipalign.
+미검증(실기기·실서버): 보조폰(S10+)·S23+ 실설치·덮어쓰기, 실제 마이크 Whisper 녹음→업로드→Groq 인식 체감("산티탐 무카타" · "사무실 주등 꺼"), 8095/8096 HOTFIX8.1 서버의 /voice/stt 실응답, 실패 시 구글 STT 대체 전환, 힌트가 후속 발화 고유명사에 주는 효과. 기존 APK 삭제 금지(같은 고정 서명 키라 덮어쓰기 설치 가능).
+
+---
 Jini 3.6.2 online-stt (versionCode 55) — 3.6.1-capture-fix 전체 포함 + 온라인 음성인식(구글) 기본 · 바지인 민감도 · 20초 멈춤 수정 · 보정 질문 1줄
 기존 3.6.1(90cc8e8) 위 추가 변경. 1.14 호출어 KWS·절전(StandbyGate)·호출 감도 2단, QuietCommand(v3.6.1 게인·리미터), WakeWordGuard(호출어 단독·1글자 조각), 종료어 판정, 바지인 구조, 통합 '서버 주소', GPT 사용 스위치 하나, 호출 응답음 선택·볼륨·미리 듣기, 상세 진단·멀티모달·8095 연동은 100% 그대로입니다.
 실사고(2026-12-31 v3.6.1 라이브 로그): 게인/오디오는 정상이었지만 126MB 오프라인 STT 가 고유명사·명령어를 망쳤고("산티탐 무카타"→"산티 탐"·"못 갔더만 집"·"모카 타", "사무실 주등 꺼"→"사무실 주등권"), 바지인은 threshold 0.200·boost 1.4 로 "지니야"를 못 잡았고, 09:39:32·09:39:59·09:40:37 세 번 모두 20초 상한까지 멈췄습니다(발화 17~27/201프레임).

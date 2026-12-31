@@ -10,6 +10,9 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.Network
+import android.media.AudioFormat
+import android.media.AudioRecord
+import android.media.MediaRecorder
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.os.Build
@@ -82,6 +85,10 @@ class VoiceService : Service() {
         private const val ONLINE_MIC_GUARD_MS = 120L
         /** v3.6.2-online-stt: 온라인 SpeechRecognizer 무응답 감시 (ms) — 이 안에 아무 콜백이 없으면 다시 듣는다 (OnlineSttPolicy.RECOG_TIMEOUT_MS 와 같다) */
         private const val ONLINE_RECOG_TIMEOUT_MS = 15000L
+        /** v3.6.3-whisper: Whisper 업로드 응답 제한 (ms) — WhisperSttClient.DEFAULT_TIMEOUT_MS 와 같다 */
+        private const val WHISPER_TIMEOUT_MS = 12000
+        /** v3.6.3-whisper: 녹음 읽기 프레임 (0.1초 = 1,600샘플) */
+        private const val WHISPER_FRAME_SAMPLES = 1600
         private const val WATCHDOG_MS = 30000L
         private const val THINKING_TIMEOUT_MS = 70000L
         private const val END_SOUND_TIMEOUT_MS = 12000L
@@ -149,6 +156,20 @@ class VoiceService : Service() {
     private var bargeInUnavailableLogged = false
     /** v3.6.2-online-stt: 온라인 인식 네트워크 오류 → 오프라인 1.14 캡처로 넘기는 중 (엔진의 강제 호출을 한 번만 받는다) */
     private var offlineFallbackArmed = false
+
+    // ── v3.6.3-whisper: 고정밀 Whisper 명령 녹음 ──
+    /** Whisper 힌트용 직전 대화 — 마지막 사용자 발화 / 마지막 지니 답변 (음성으로 읽은 문장) */
+    @Volatile
+    private var lastUserText: String? = null
+    @Volatile
+    private var lastAssistantText: String? = null
+    /** 이번 대화에서 Whisper 가 실패해 구글 SpeechRecognizer 로 대체했는지 (같은 대화의 다음 듣기도 구글) */
+    private var whisperFallbackInTurn = false
+    /** Whisper 녹음 세대 — stop/재시작할 때마다 올라가서 이전 녹음 스레드를 취소한다 */
+    private var whisperGen = 0
+    private var whisperThread: Thread? = null
+    @Volatile
+    private var whisperRecord: AudioRecord? = null
 
     private var turnGen = 0
     private var requestSeq = 0
@@ -638,6 +659,8 @@ class VoiceService : Service() {
         silenceRetries = 0
         wakeRetries = 0
         fragmentRetries = 0
+        // v3.6.3-whisper: 새 대화에서는 다시 Whisper 부터 시도한다
+        whisperFallbackInTurn = false
         stopBargeIn()
         cancelRecognitionTimeout()
         cancelWakeRetry()
@@ -702,6 +725,218 @@ class VoiceService : Service() {
             }
             return
         }
+        // v3.6.3-whisper: 고정밀 Whisper(서버 /voice/stt) — 설정 켜짐 + 이번 대화에서 실패해 대체되지 않았을 때
+        if (Settings.whisperStt(this) && !whisperFallbackInTurn) {
+            startWhisperCapture(gen)
+            return
+        }
+        startSpeechRecognizer(gen)
+    }
+
+    // ───────────────────────────── v3.6.3-whisper: 16kHz 원음 녹음 → POST /voice/stt ─────────────────────────────
+
+    /**
+     * v3.6.3-whisper: 고정밀 Whisper 용 명령 녹음 시작 (시작음·응답음 + 120ms 여유 뒤 startListening 에서 들어온다).
+     *  - 1.14 셔파 오프라인 디코드는 건너뛰고 원음 PCM16 만 모은다.
+     *  - 이미 고쳐 둔 CommandEnd 무음 판정(조용한 방 발화 문턱 · 말 끝 2.0초)을 그대로 빌려 쓴다.
+     */
+    private fun startWhisperCapture(gen: Int) {
+        if (!isTurnActive(gen)) return
+        destroyRecognizer()
+        listenStart = SystemClock.elapsedRealtime()
+        val myWhisper = whisperGen
+        listeningActive = true
+        showOverlayIfNeeded()
+        setPhase(VoicePhase.RECOGNIZING, "문장을 듣고 있어요")
+        LiveTranscriptBus.updatePartial("듣는 중…", lastRmsLevel, lastDbLevel)
+        val ambient = if (commandAmbient > 0.0) commandAmbient else 0.0
+        val t = Thread { runWhisperCapture(gen, myWhisper, ambient) }
+        t.name = "jini-whisper-record"
+        whisperThread = t
+        t.start()
+    }
+
+    /** 이 녹음 세대가 아직 이 대화의 현재 듣기인가 (메인·녹음 스레드 모두에서 읽는다) */
+    private fun isWhisperActive(gen: Int, myWhisper: Int): Boolean =
+        running && !paused && conversation && gen == turnGen && myWhisper == whisperGen
+
+    /** Whisper 녹음 취소 — read 를 깨우고 녹음 스레드가 스스로 AudioRecord 를 놓을 때까지 잠깐 기다린다 (메인 스레드) */
+    private fun stopWhisperCapture() {
+        whisperGen++
+        val ar = whisperRecord
+        if (ar != null) {
+            try {
+                if (ar.recordingState == AudioRecord.RECORDSTATE_RECORDING) ar.stop()
+            } catch (t: Throwable) {
+                // 무시
+            }
+        }
+        val t = whisperThread
+        whisperThread = null
+        if (t != null && t != Thread.currentThread()) {
+            try {
+                t.join(400)
+            } catch (e: InterruptedException) {
+                Thread.currentThread().interrupt()
+            }
+        }
+    }
+
+    /** 녹음 스레드 — AudioRecord 16kHz 모노 PCM16 → CommandEnd 종료 판정 → 무음 다듬기 → WAV → Whisper 업로드 */
+    private fun runWhisperCapture(gen: Int, myWhisper: Int, ambient: Double) {
+        val pcm = ShortArray(WhisperSttClient.MAX_SAMPLES)
+        var total = 0
+        var ar: AudioRecord? = null
+        try {
+            val source = if (Settings.micSource(this) == Settings.MIC_SOURCE_VOICE) {
+                MediaRecorder.AudioSource.VOICE_RECOGNITION
+            } else {
+                MediaRecorder.AudioSource.MIC
+            }
+            val minBuf = AudioRecord.getMinBufferSize(
+                WhisperSttClient.SAMPLE_RATE,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT
+            )
+            val bufBytes = Math.max(minBuf, WHISPER_FRAME_SAMPLES * 2 * 4)
+            val rec = AudioRecord(
+                source,
+                WhisperSttClient.SAMPLE_RATE,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT,
+                bufBytes
+            )
+            ar = rec
+            if (rec.state != AudioRecord.STATE_INITIALIZED) {
+                LogBus.add("인식", "Whisper 마이크를 열 수 없어요 → 구글 STT로 대체")
+                main.post { if (isWhisperActive(gen, myWhisper)) onWhisperFailed(gen) }
+                return
+            }
+            whisperRecord = rec
+            if (!isWhisperActive(gen, myWhisper)) return
+            rec.startRecording()
+            if (rec.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
+                LogBus.add("인식", "Whisper 마이크 녹음을 시작하지 못했어요 → 구글 STT로 대체")
+                main.post { if (isWhisperActive(gen, myWhisper)) onWhisperFailed(gen) }
+                return
+            }
+            val level = QuietCommand(ambient)   // 바닥(floorRms)·발화 판정만 빌린다 — 녹음은 원음 그대로
+            val end = CommandEnd()
+            val frame = ShortArray(WHISPER_FRAME_SAMPLES)
+            var lastUiAt = 0L
+            while (isWhisperActive(gen, myWhisper) && total < WhisperSttClient.MAX_SAMPLES) {
+                val want = Math.min(frame.size, WhisperSttClient.MAX_SAMPLES - total)
+                val n = rec.read(frame, 0, want)
+                if (n <= 0) throw IllegalStateException("Whisper 마이크 " + n)
+                System.arraycopy(frame, 0, pcm, total, n)
+                total += n
+                level.apply(frame, n)   // 게인 적용 결과는 버린다 — Whisper 에는 원음을 보낸다
+                // 글자(부분 결과)가 없으니 발화가 감지된 뒤에는 임시 글자 1을 넘겨 '무음 2초' 규칙을 쓰게 한다
+                val pseudoChars = if (end.voicedFrames > 0) 1 else 0
+                val finish = end.feed(n, level.lastRms, level.ambient, pseudoChars, false, level.floorRms)
+                val now = SystemClock.elapsedRealtime()
+                if (now - lastUiAt >= 200L) {
+                    lastUiAt = now
+                    val rms = level.lastRms.toFloat()
+                    val db = Math.max(0.0, 20.0 * Math.log10(Math.max(level.lastRms, 1.0) / Math.max(level.ambient, 50.0))).toFloat()
+                    lastRmsLevel = rms
+                    lastDbLevel = db
+                    LiveTranscriptBus.updatePartial("듣는 중…", rms, db)
+                }
+                if (finish) break
+            }
+            if (!isWhisperActive(gen, myWhisper)) return
+            val reason = end.reason
+            val activeMs = end.active / 16
+            val voicedFrames = end.voicedFrames
+            val frames = end.totalFrames
+            try {
+                if (rec.recordingState == AudioRecord.RECORDSTATE_RECORDING) rec.stop()
+            } catch (t: Throwable) {
+                // 무시
+            }
+            LogBus.add(
+                "인식",
+                "Whisper 녹음 종료 · " + reason + " · " + total / 16 + "ms · 신호 " + activeMs +
+                    "ms · 발화 " + voicedFrames + "/" + frames + "프레임"
+            )
+            val trimmed = WhisperSttClient.trimSilencePcm16(pcm.copyOf(total), WhisperSttClient.TRIM_PADDING_MS, ambient)
+            if (trimmed.isEmpty()) {
+                LogBus.add("인식", "Whisper 녹음에 말소리가 없어요 → 다시 듣기")
+                main.post {
+                    if (isWhisperActive(gen, myWhisper)) {
+                        listeningActive = false
+                        handleSilence(gen)
+                    }
+                }
+                return
+            }
+            val wav = try {
+                WhisperSttClient.buildWav16kMono(trimmed)
+            } catch (t: Throwable) {
+                LogBus.add("인식", "Whisper WAV 만들기 실패 · " + (t.message ?: t.javaClass.simpleName) + " → 구글 STT로 대체")
+                main.post { if (isWhisperActive(gen, myWhisper)) onWhisperFailed(gen) }
+                return
+            }
+            LogBus.add(
+                "인식",
+                String.format(Locale.US, "Whisper 전송 · %.1f초 (%.0f KB)", trimmed.size / (WhisperSttClient.SAMPLE_RATE * 1.0), wav.size / 1024.0)
+            )
+            main.post { if (isWhisperActive(gen, myWhisper)) setPhase(VoicePhase.RECOGNIZING, "Whisper 인식 중…") }
+            val hint = WhisperSttClient.buildHint(lastUserText, lastAssistantText)
+            val cfg = Settings.get(this)
+            val result = WhisperSttClient.uploadWav(cfg.baseUrl, cfg.token, wav, hint, WHISPER_TIMEOUT_MS)
+            main.post {
+                if (!isWhisperActive(gen, myWhisper)) return@post
+                listeningActive = false
+                if (result.ok && result.text.isNotBlank()) {
+                    val prov = result.provider.ifEmpty { "whisper" }
+                    LogBus.add("인식", "Whisper 결과 (" + prov + " · " + result.latencyMs + "ms): \"" + result.text + "\"")
+                    handleHeard(result.text, gen)
+                } else if (result.ok) {
+                    LogBus.add(
+                        "인식",
+                        "Whisper 결과 없음 (" + result.provider.ifEmpty { "whisper" } + " · " + result.latencyMs + "ms) → 다시 듣기"
+                    )
+                    handleSilence(gen)
+                } else {
+                    LogBus.add("인식", "Whisper 실패(" + result.error + ") → 구글 STT로 대체")
+                    onWhisperFailed(gen)
+                }
+            }
+        } catch (t: Throwable) {
+            if (isWhisperActive(gen, myWhisper)) {
+                LogBus.add(
+                    "인식",
+                    "Whisper 녹음 오류 · " + t.javaClass.simpleName + (t.message?.let { " " + it } ?: "") + " → 구글 STT로 대체"
+                )
+                main.post { if (isWhisperActive(gen, myWhisper)) onWhisperFailed(gen) }
+            }
+        } finally {
+            if (whisperRecord === ar) whisperRecord = null
+            try {
+                ar?.stop()
+            } catch (t: Throwable) {
+                // 무시
+            }
+            try {
+                ar?.release()
+            } catch (t: Throwable) {
+                // 무시
+            }
+        }
+    }
+
+    /**
+     * v3.6.3-whisper: Whisper 실패 → 이번 대화는 구글 SpeechRecognizer(ko-KR) 로 대체한다 (메인 스레드).
+     * 그마저 네트워크 오류면 기존 onOnlineError → tryOfflineFallback 이 오프라인 1.14 로 이어 간다.
+     */
+    private fun onWhisperFailed(gen: Int) {
+        if (!isTurnActive(gen)) return
+        listeningActive = false
+        whisperFallbackInTurn = true
+        stopWhisperCapture()
+        LiveTranscriptBus.updatePartial("다시 말씀해 주세요", lastRmsLevel, lastDbLevel)
         startSpeechRecognizer(gen)
     }
 
@@ -711,7 +946,7 @@ class VoiceService : Service() {
      * 결과는 Google STT 가 말이 끝나면 바로 돌려준다 — 1.14 CommandEnd 20초 상한 멈춤이 없다.
      */
     private fun startSpeechRecognizer(gen: Int) {
-        destroyRecognizer()
+        destroyRecognizer()   // v3.6.3-whisper: Whisper 녹음이 남아 있으면 정리하고 마이크를 넘겨받는다
         listenStart = SystemClock.elapsedRealtime()
         setPhase(VoicePhase.PREPARING, "마이크 준비 중…")
         LiveTranscriptBus.updatePartial("마이크 준비 중…", lastRmsLevel, lastDbLevel)
@@ -1019,6 +1254,8 @@ class VoiceService : Service() {
         silenceRetries = 0
         wakeRetries = 0
         fragmentRetries = 0
+        // v3.6.3-whisper: 다음 발화의 Whisper 힌트로 쓸 직전 사용자 질문
+        lastUserText = text
         val seq = ++requestSeq
         thinkingStartedAt = SystemClock.elapsedRealtime()
         setPhase(VoicePhase.THINKING, "지니가 생각 중…")
@@ -1049,6 +1286,8 @@ class VoiceService : Service() {
     private fun speakReply(text: String, gen: Int) {
         if (!isTurnActive(gen)) return
         val cfg = config
+        // v3.6.3-whisper: 다음 발화의 Whisper 힌트로 쓸 직전 답변
+        lastAssistantText = text
         setPhase(VoicePhase.SPEAKING, "답변 중…")
         // v3.5.9-bargein-end: 답변을 읽는 동안 "지니야" 하면 바로 멈추고 다시 듣는다
         startBargeIn()
@@ -1399,6 +1638,8 @@ class VoiceService : Service() {
 
     private fun destroyRecognizer() {
         releaseCue()
+        // v3.6.3-whisper: Whisper 녹음 스레드·AudioRecord 도 함께 정리 (메인 스레드에서만 불린다)
+        stopWhisperCapture()
         val r = recognizer
         recognizer = null
         if (r != null) {

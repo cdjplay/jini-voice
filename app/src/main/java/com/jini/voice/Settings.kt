@@ -31,7 +31,9 @@ data class AppConfig(
     val wakeChime: String,
     val wakeChimeVolume: Int,
     // v3.6.2-online-stt
-    val onlineStt: Boolean
+    val onlineStt: Boolean,
+    // v3.6.3-whisper
+    val whisperStt: Boolean
 )
 
 /** SharedPreferences 저장소 — 비밀값(토큰)은 이 폰 앱 내부에만 저장된다. */
@@ -100,6 +102,9 @@ object Settings {
 
     // ── v3.6.2-online-stt: 온라인 음성인식(구글 SpeechRecognizer) — 기본 ON · OFF 면 1.14 오프라인 모델로 명령 캡처 ──
     const val DEFAULT_ONLINE_STT = OnlineSttPolicy.DEFAULT_ONLINE_STT
+
+    // ── v3.6.3-whisper: 고정밀 음성인식(서버 Whisper · 무료 Groq) — 기본 ON · 실패 시 구글 SpeechRecognizer → 오프라인 1.14 ──
+    const val DEFAULT_WHISPER_STT = WhisperSttClient.DEFAULT_WHISPER_STT
 
     private fun sp(context: Context): SharedPreferences =
         context.applicationContext.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
@@ -399,6 +404,18 @@ object Settings {
         sp(context).edit().putBoolean("online_stt", value).apply()
     }
 
+    /**
+     * v3.6.3-whisper: 본문·명령 인식을 고정밀 Whisper(서버 /voice/stt · 무료 Groq)로 받을지 — 기본 켜짐(true).
+     *  - true  : 깨어난 뒤 본문을 16kHz 원음으로 녹음 → Whisper 업로드. 실패하면 구글 SpeechRecognizer 로 대체.
+     *  - false : v3.6.2 그대로 — onlineStt 가 켜져 있으면 구글 SpeechRecognizer, 끄면 1.14 오프라인 캡처.
+     */
+    fun whisperStt(context: Context): Boolean =
+        sp(context).getBoolean("whisper_stt", DEFAULT_WHISPER_STT)
+
+    fun setWhisperStt(context: Context, value: Boolean) {
+        sp(context).edit().putBoolean("whisper_stt", value).apply()
+    }
+
     fun get(context: Context): AppConfig = AppConfig(
         baseUrl = AutoUrl.effectiveBaseUrl(context),
         token = token(context),
@@ -422,6 +439,7 @@ object Settings {
         autoUrlEnabled = autoUrlEnabled(context),
         wakeChime = wakeChime(context),
         wakeChimeVolume = wakeChimeVolume(context),
-        onlineStt = onlineStt(context)
+        onlineStt = onlineStt(context),
+        whisperStt = whisperStt(context)
     )
 }

@@ -100,8 +100,10 @@ class SettingsActivity : AppCompatActivity() {
     private lateinit var sbWakeChimeVolume: SeekBar
     private lateinit var btnPreviewWakeChime: Button
 
-    // v3.6.2-online-stt: 온라인 음성인식(구글 SpeechRecognizer) 스위치 — 기본 켜짐, 끄면 오프라인 모델(1.14) 명령 캡처
+    // v3.6.2-online-stt: 온라인 음성인식(구글 SpeechRecognizer) 스위치 — Whisper 끌 때·Whisper 실패 시 대체
     private lateinit var swOnlineStt: SwitchCompat
+    // v3.6.3-whisper: 고정밀 음성인식(서버 Whisper · 무료 Groq) 스위치 — 기본 켜짐
+    private lateinit var swWhisperStt: SwitchCompat
     private var gptBusy = false
     private var gptBypassSupported = false
     private var gptCfg: JSONObject? = null
@@ -195,6 +197,7 @@ class SettingsActivity : AppCompatActivity() {
         sbWakeChimeVolume = findViewById(R.id.sbWakeChimeVolume)
         btnPreviewWakeChime = findViewById(R.id.btnPreviewWakeChime)
         swOnlineStt = findViewById(R.id.swOnlineStt)
+        swWhisperStt = findViewById(R.id.swWhisperStt)
 
         loadValues()
         bindListeners()
@@ -256,6 +259,8 @@ class SettingsActivity : AppCompatActivity() {
             .coerceIn(0, sbWakeChimeVolume.max)
         // v3.6.2-online-stt: 온라인 음성인식 스위치 (기본 켜짐)
         swOnlineStt.isChecked = Settings.onlineStt(this)
+        // v3.6.3-whisper: 고정밀 Whisper 스위치 (기본 켜짐)
+        swWhisperStt.isChecked = Settings.whisperStt(this)
         updateSliderLabels()
     }
 
@@ -479,6 +484,14 @@ class SettingsActivity : AppCompatActivity() {
         swOnlineStt.setOnCheckedChangeListener { _, checked ->
             if (!loading) {
                 Settings.setOnlineStt(this, checked)
+                configDirty = true
+            }
+        }
+
+        // v3.6.3-whisper: 고정밀 Whisper 스위치 — 닫을 때 VoiceService.reload → 다음 호출부터 적용
+        swWhisperStt.setOnCheckedChangeListener { _, checked ->
+            if (!loading) {
+                Settings.setWhisperStt(this, checked)
                 configDirty = true
             }
         }

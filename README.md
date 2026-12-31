@@ -22,6 +22,24 @@
 
 ---
 
+## v3.6.3-whisper 변경 (2026-12-31 · `versionCode 56`) — 고정밀 음성인식(무료 Whisper) 기본 · 실패 시 구글 STT → 오프라인 1.14 대체
+
+> v3.6.2-online-stt(`63d397a`) 전체가 그대로 들어 있습니다. 1.14 호출어 KWS(`ko-kws-zipformer-tiny` 8.9MB · `StandbyGate` 절전), 바지인(0.120/2.0), `CommandEnd` 무음 2초 종료, `WakeWordGuard`(호출어 단독 · 1글자 조각), `EndCommandMatcher`, 통합 `서버 주소`, `GPT 사용` 스위치 하나, 호출 응답음 4종·볼륨·미리 듣기, `AnswerGuide` 1~2문장, 쉼표 보존은 **무변경**입니다.
+> 주인님 승인: “오인식과 명확한 답변이면 조금 늦어도 됨” → 본문·명령 인식을 **무료 서버 Whisper(Groq `whisper-large-v3-turbo`, 8095 `POST /voice/stt`)** 로 받습니다.
+
+- **① 고정밀 음성인식(Whisper) 기본 (`WhisperSttClient.kt` 신규 · `Settings.whisperStt` · `VoiceService.kt` · `SherpaKwsWakeEngine.kt`)**
+  - 호출어(“지니야”)는 **1.14 오프라인 KWS 그대로** — 깨어난 뒤에만 Whisper 를 씁니다.
+  - 시작음·응답음(또는 안내 TTS)이 끝나고 **+120ms 여유**(v3.6.2 와 같은 누출 방지) 뒤 16kHz 모노 PCM16 원음으로 녹음합니다. 1.14 셔파 오프라인 디코드는 건너뛰고, 이미 고쳐 둔 `CommandEnd` 무음 판정(조용한 방 발화 문턱 · 말 끝 2.0초)으로 멈춥니다.
+  - 앞뒤 무음은 **250ms 여백**을 남기고 다듬어(`WhisperSttClient.trimSilencePcm16`) 첫·마지막 음절을 자르지 않습니다. 표준 44바이트 RIFF/WAVE(16kHz 모노 PCM16 · 최대 20초)로 만들어 `POST {서버 주소}/voice/stt?hint=...` 에 `Authorization: Bearer {토큰}` · `Content-Type: audio/wav` 로 보냅니다.
+  - 직전 대화(마지막 지니 답변 + 사용자 질문)에서 **≤160자 힌트**(`buildHint`)를 만들어 보내 “산티탐 무카타” · “다낭” 같은 후속 발화의 고유명사를 바로잡습니다.
+  - 로그: `[인식] Whisper 전송 · 2.4초 (75 KB)` · `[인식] Whisper 결과 (groq · 812ms): "산티탐 무카타"`.
+  - **실패 시 대체**: HTTP 404(구서버) · 429 · 401 · 시간 초과(12초) · 연결 실패 · 빈 응답 · `ok=false` 이면 `[인식] Whisper 실패(사유) → 구글 STT로 대체` 를 남기고 **Android `SpeechRecognizer`(구글 ko-KR)** 로 바로 다시 듣습니다(이번 대화의 남은 차례도 구글). 그마저 네트워크 오류면 기존처럼 오프라인 1.14 로 이어 갑니다(v3.6.2 `tryOfflineFallback` 그대로).
+  - 인식 결과는 기존 `EndCommandMatcher` → `WakeWordGuard.isWakeOnly` → `WakeWordGuard.isIncompleteFragment` → `askJini` 파이프라인을 그대로 탑니다.
+- **② 설정 — `음성 인식` 카드 (`Settings.kt` · `SettingsActivity.kt` · `activity_settings.xml`)**
+  - 스위치 **`고정밀 음성인식 (Whisper, 권장)`**(`swWhisperStt`, 기본 켜짐) · 한 줄 `고유명사·외래어 인식 최고 (무료 · 0.5~1초 더 걸림)`.
+  - 기존 **`온라인 음성인식 (권장)`**(`swOnlineStt`)은 Whisper 를 끌 때와 Whisper 실패 시 대체 경로로 그대로 남습니다.
+- **③ 버전 3.6.3-whisper / versionCode 56** — `app/build.gradle.kts` · `VoiceDiagnostic.APP_VERSION`.
+
 ## v3.6.2-online-stt 변경 (2026-12-31 · `versionCode 55`) — 온라인 음성인식(구글) 기본 · 바지인 민감도 · 20초 멈춤 수정 · 보정 질문 1줄
 
 > v3.6.1-capture-fix(`90cc8e8`) 전체가 그대로 들어 있습니다. 1.14 호출어 KWS(`ko-kws-zipformer-tiny` 8.9MB · `StandbyGate` 절전), `QuietCommand`(v3.6.1 게인·리미터), `CommandEnd`, `WakeWordGuard`(호출어 단독 · 1글자 조각), `EndCommandMatcher`, 통합 `서버 주소`, `GPT 사용` 스위치 하나, 호출 응답음 4종·볼륨·미리 듣기, 상세 진단은 **무변경**입니다.

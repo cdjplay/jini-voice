@@ -753,6 +753,11 @@ class SherpaKwsWakeEngine(
                 LogBus.add(
                     "KWS",
                     when {
+                        // v3.6.3-whisper: 고정밀 Whisper(서버 /voice/stt · 무료 Groq) → 실패 시 구글 SpeechRecognizer → 오프라인 1.14
+                        WhisperSttClient.commandSttMode(Settings.whisperStt(context), Settings.onlineStt(context)) == WhisperSttClient.MODE_WHISPER ->
+                            "명령 인식 — 고정밀 Whisper(서버 /voice/stt · 무료 Groq) · 실패 시 구글 SpeechRecognizer 로 대체" +
+                                (if (SherpaModelManager.isReady(context)) " · 그마저 네트워크 오류면 오프라인 1.14" else "") +
+                                " · 호출어만 1.14 KWS 사용"
                         Settings.onlineStt(context) ->
                             "명령 인식 — 온라인 음성인식(구글 SpeechRecognizer) · 호출어만 1.14 KWS 사용" +
                                 (if (SherpaModelManager.isReady(context)) " · 오프라인 모델은 설정 OFF 때 사용" else " · 오프라인 모델 없음")
@@ -1029,12 +1034,13 @@ class SherpaKwsWakeEngine(
                                 // v3.6.1-capture-fix: 캡처 배경은 25% 분위(amb)와 10% 분위 중 낮은 쪽 — 호출어·시작음에 덜 오염된 값
                                 val capAmb = Math.min(amb, captureAmbientPercentile(rmsWindow, rmsWindowCount))
                                 lastCommandAmbient = capAmb
-                                // v3.6.2-online-stt: 본문 인식은 온라인 SpeechRecognizer(기본) — 호출어만 1.14 KWS 로 잡는다.
-                                // 설정 OFF + 오프라인 모델이 있을 때만 1.14 QuietCommand 캡처.
-                                val onlineStt = Settings.onlineStt(context)
-                                val useCapture = host != null && !captureDisabled && !onlineStt && SherpaModelManager.isReady(context)
+                                // v3.6.3-whisper: 본문 인식은 고정밀 Whisper(기본) 또는 구글 SpeechRecognizer — 호출어만 1.14 KWS 로 잡는다.
+                                // 설정에서 Whisper·구글을 둘 다 끄고 오프라인 모델이 있을 때만 1.14 QuietCommand 캡처.
+                                val sttMode = WhisperSttClient.commandSttMode(Settings.whisperStt(context), Settings.onlineStt(context))
+                                val useCapture = host != null && !captureDisabled &&
+                                    sttMode == WhisperSttClient.MODE_OFFLINE114 && SherpaModelManager.isReady(context)
                                 if (!useCapture) {
-                                    // 온라인 STT(또는 모델 없는 폴백): VoiceService.beginConversation (SpeechRecognizer)
+                                    // Whisper · 구글(또는 모델 없는 폴백): VoiceService.beginConversation (Whisper 녹음 또는 SpeechRecognizer)
                                     onText(kw, true, 100)
                                     kws.reset(st)
                                     resetUtter()
