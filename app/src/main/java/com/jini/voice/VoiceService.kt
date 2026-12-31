@@ -11,7 +11,9 @@ import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.Network
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioRecord
+import android.media.AudioRecordingConfiguration
 import android.media.MediaRecorder
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
@@ -177,6 +179,13 @@ class VoiceService : Service() {
     @Volatile
     private var whisperRecord: AudioRecord? = null
 
+    /** v3.6.11: 서비스 전체(호출어 대기 · Whisper · 바지인 · 구글 인식)가 공유하는 마이크 소유권 게이트 — 동시 점유 0 · 세대 분리 */
+    private val micOwnership = MicOwnership()
+    /** v3.6.11: 대화 종료 직후 호출 대기로 돌아가는 중인가 — KWS 입력 0 첫 재연결 간격 1/2/4초 단축용 */
+    private var returnFromConversation = false
+    /** v3.6.11: API 29+ 시스템 녹음 상태 콜백 (다른 앱 점유 · 내 무음 여부 진단) */
+    private var micCallback: Any? = null
+
     private var turnGen = 0
     private var requestSeq = 0
     private var silenceRetries = 0
@@ -235,6 +244,7 @@ class VoiceService : Service() {
         running = false
         foregroundStarted = false
         captureConversation = false
+        unregisterMicCallback()
         stopBargeIn()
         unregisterAutoUrlNetworkCallback()
         main.removeCallbacksAndMessages(null)
@@ -290,6 +300,8 @@ class VoiceService : Service() {
             main.removeCallbacks(watchdog)
             main.postDelayed(watchdog, WATCHDOG_MS)
             LogBus.add("서비스", "AI음성비서 시작" + (if (talkNow) " (지금 바로 말하기)" else ""))
+            // v3.6.11: API 29+ 시스템 녹음 상태 콜백 — 다른 앱 점유 · 내 무음(isClientSilenced)을 진단 로그로 남긴다
+            registerMicCallback()
             // v3.5.5-wake114-eco: 자동 주소 전환(켜져 있을 때만) — 서비스 시작 때 한 번 확인 + 네트워크 변경 감시
             AutoUrl.refreshAsync(applicationContext, "서비스 시작")
             syncAutoUrlNetworkCallback()
@@ -453,9 +465,9 @@ class VoiceService : Service() {
             main.post { handleWakeError(message) }
         }
         val created: WakeEngine = if (mode == Settings.WAKE_MODE_KWS) {
-            SherpaKwsWakeEngine(applicationContext, onText, onError).also { it.captureHost = captureHost }
+            SherpaKwsWakeEngine(applicationContext, onText, onError, micOwnership).also { it.captureHost = captureHost }
         } else {
-            SherpaWakeEngine(applicationContext, onText, onError)
+            SherpaWakeEngine(applicationContext, onText, onError, micOwnership)
         }
         wakeEngine = created
         wakeEngineMode = mode
@@ -542,6 +554,9 @@ class VoiceService : Service() {
             // 무시
         }
         val engine = ensureWakeEngine(cfg.wakeMode)
+        // v3.6.11: 대화 종료 직후 복귀이면 KWS 입력 0 첫 재연결 대기를 1/2/4초로 단축한다
+        if (engine is SherpaKwsWakeEngine) engine.setAfterConversation(returnFromConversation)
+        returnFromConversation = false
         val kwsMode = cfg.wakeMode == Settings.WAKE_MODE_KWS
         setPhase(
             VoicePhase.WAKEWORD,
@@ -761,10 +776,14 @@ class VoiceService : Service() {
 
     // ───────────────────────────── v3.6.3-whisper: 16kHz 원음 녹음 → POST /voice/stt ─────────────────────────────
 
+    /** v3.6.11: Whisper 녹음 스레드가 마이크 소유권을 기다리는 최대 시간 (작업 스레드만 대기 · 메인 스레드 차단 금지) */
+    private val WHISPER_ACQUIRE_WAIT_MS = 2500L
+
     /**
      * v3.6.3-whisper: 고정밀 Whisper 용 명령 녹음 시작 (시작음·응답음 + 120ms 여유 뒤 startListening 에서 들어온다).
      *  - 1.14 셔파 오프라인 디코드는 건너뛰고 원음 PCM16 만 모은다.
      *  - 이미 고쳐 둔 CommandEnd 무음 판정(조용한 방 발화 문턱 · 말 끝 2.0초)을 그대로 빌려 쓴다.
+     *  - v3.6.11: AudioRecord 소유권은 이 녹음 스레드가 [micOwnership] 게이트로만 얻는다 (동시 점유 0 · 세대 분리).
      */
     private fun startWhisperCapture(gen: Int) {
         if (!isTurnActive(gen)) return
@@ -786,7 +805,10 @@ class VoiceService : Service() {
     private fun isWhisperActive(gen: Int, myWhisper: Int): Boolean =
         running && !paused && conversation && gen == turnGen && myWhisper == whisperGen
 
-    /** Whisper 녹음 취소 — read 를 깨우고 녹음 스레드가 스스로 AudioRecord 를 놓을 때까지 잠깐 기다린다 (메인 스레드) */
+    /**
+     * Whisper 녹음 취소 — read 를 깨우고 녹음 스레드는 스스로 AudioRecord.stop/release + 소유권 해제를 한다 (메인 스레드).
+     * v3.6.11: 메인 스레드에서 join 으로 기다리지 않는다 — 다음 경로(구글 인식 등)는 소유권 게이트로 순서를 지킨다.
+     */
     private fun stopWhisperCapture() {
         whisperGen++
         val ar = whisperRecord
@@ -797,90 +819,144 @@ class VoiceService : Service() {
                 // 무시
             }
         }
-        val t = whisperThread
         whisperThread = null
-        if (t != null && t != Thread.currentThread()) {
-            try {
-                t.join(400)
-            } catch (e: InterruptedException) {
-                Thread.currentThread().interrupt()
-            }
-        }
     }
 
-    /** 녹음 스레드 — AudioRecord 16kHz 모노 PCM16 → CommandEnd 종료 판정 → 무음 다듬기 → WAV → Whisper 업로드 */
+    /**
+     * 녹음 스레드 — AudioRecord 16kHz 모노 PCM16 → CommandEnd 종료 판정 → (즉시 마이크 해제) → 무음 다듬기 → WAV → Whisper 업로드.
+     * v3.6.11: 원음이 메모리(pcm)에 확보되면 네트워크 업로드(최대 12초) 전에 AudioRecord 를 release 하고 소유권을 놓는다.
+     */
     private fun runWhisperCapture(gen: Int, myWhisper: Int, ambient: Double) {
         val pcm = ShortArray(WhisperSttClient.MAX_SAMPLES)
         var total = 0
-        var ar: AudioRecord? = null
+        var reason = ""
+        var activeMs = 0
+        var voicedFrames = 0
+        var frames = 0
+        var deadObject = false
         try {
-            val source = if (Settings.micSource(this) == Settings.MIC_SOURCE_VOICE) {
-                MediaRecorder.AudioSource.VOICE_RECOGNITION
-            } else {
-                MediaRecorder.AudioSource.MIC
-            }
-            val minBuf = AudioRecord.getMinBufferSize(
-                WhisperSttClient.SAMPLE_RATE,
-                AudioFormat.CHANNEL_IN_MONO,
-                AudioFormat.ENCODING_PCM_16BIT
-            )
-            val bufBytes = Math.max(minBuf, WHISPER_FRAME_SAMPLES * 2 * 4)
-            val rec = AudioRecord(
-                source,
-                WhisperSttClient.SAMPLE_RATE,
-                AudioFormat.CHANNEL_IN_MONO,
-                AudioFormat.ENCODING_PCM_16BIT,
-                bufBytes
-            )
-            ar = rec
-            if (rec.state != AudioRecord.STATE_INITIALIZED) {
-                LogBus.add("인식", "Whisper 마이크를 열 수 없어요 → 구글 STT로 대체")
-                main.post { if (isWhisperActive(gen, myWhisper)) onWhisperFailed(gen) }
-                return
-            }
-            whisperRecord = rec
-            if (!isWhisperActive(gen, myWhisper)) return
-            rec.startRecording()
-            if (rec.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
-                LogBus.add("인식", "Whisper 마이크 녹음을 시작하지 못했어요 → 구글 STT로 대체")
-                main.post { if (isWhisperActive(gen, myWhisper)) onWhisperFailed(gen) }
-                return
-            }
-            val level = QuietCommand(ambient)   // 바닥(floorRms)·발화 판정만 빌린다 — 녹음은 원음 그대로
-            val end = CommandEnd()
-            val frame = ShortArray(WHISPER_FRAME_SAMPLES)
-            var lastUiAt = 0L
-            while (isWhisperActive(gen, myWhisper) && total < WhisperSttClient.MAX_SAMPLES) {
-                val want = Math.min(frame.size, WhisperSttClient.MAX_SAMPLES - total)
-                val n = rec.read(frame, 0, want)
-                if (n <= 0) throw IllegalStateException("Whisper 마이크 " + n)
-                System.arraycopy(frame, 0, pcm, total, n)
-                total += n
-                level.apply(frame, n)   // 게인 적용 결과는 버린다 — Whisper 에는 원음을 보낸다
-                // 글자(부분 결과)가 없으니 발화가 감지된 뒤에는 임시 글자 1을 넘겨 '무음 2초' 규칙을 쓰게 한다
-                val pseudoChars = if (end.voicedFrames > 0) 1 else 0
-                val finish = end.feed(n, level.lastRms, level.ambient, pseudoChars, false, level.floorRms)
-                val now = SystemClock.elapsedRealtime()
-                if (now - lastUiAt >= 200L) {
-                    lastUiAt = now
-                    val rms = level.lastRms.toFloat()
-                    val db = Math.max(0.0, 20.0 * Math.log10(Math.max(level.lastRms, 1.0) / Math.max(level.ambient, 50.0))).toFloat()
-                    lastRmsLevel = rms
-                    lastDbLevel = db
-                    LiveTranscriptBus.updatePartial("듣는 중…", rms, db)
+            // ── 1단계: 녹음 — 이 구간에만 AudioRecord(소유자=WHISPER) 를 쥔다 ──
+            val lease = micOwnership.acquire(MicOwner.WHISPER, SystemClock.elapsedRealtime(), WHISPER_ACQUIRE_WAIT_MS)
+            if (lease == null) {
+                LogBus.add("마이크", "Whisper 마이크 소유권 대기 실패 — " + micOwnership.snapshot() + " → 다시 듣기")
+                main.post {
+                    if (isWhisperActive(gen, myWhisper)) {
+                        listeningActive = false
+                        handleSilence(gen)
+                    }
                 }
-                if (finish) break
+                return
+            }
+            var rec: AudioRecord? = null
+            try {
+                val source = if (Settings.micSource(this) == Settings.MIC_SOURCE_VOICE) {
+                    MediaRecorder.AudioSource.VOICE_RECOGNITION
+                } else {
+                    MediaRecorder.AudioSource.MIC
+                }
+                val minBuf = AudioRecord.getMinBufferSize(
+                    WhisperSttClient.SAMPLE_RATE,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT
+                )
+                val bufBytes = Math.max(minBuf, WHISPER_FRAME_SAMPLES * 2 * 4)
+                val r = AudioRecord(
+                    source,
+                    WhisperSttClient.SAMPLE_RATE,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    bufBytes
+                )
+                rec = r
+                if (r.state != AudioRecord.STATE_INITIALIZED) {
+                    LogBus.add("인식", "Whisper 마이크를 열 수 없어요 → 구글 STT로 대체")
+                    main.post { if (isWhisperActive(gen, myWhisper)) onWhisperFailed(gen) }
+                    return
+                }
+                whisperRecord = r
+                if (!isWhisperActive(gen, myWhisper)) return
+                r.startRecording()
+                if (r.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
+                    LogBus.add("인식", "Whisper 마이크 녹음을 시작하지 못했어요 → 구글 STT로 대체")
+                    main.post { if (isWhisperActive(gen, myWhisper)) onWhisperFailed(gen) }
+                    return
+                }
+                LogBus.add(
+                    "마이크",
+                    "입력 시작 — Whisper 녹음 · 소유자=" + lease.owner.label + " · 세대=" + lease.generation + " · " + micOwnership.snapshot()
+                )
+                val level = QuietCommand(ambient)   // 바닥(floorRms)·발화 판정만 빌린다 — 녹음은 원음 그대로
+                val end = CommandEnd()
+                val frame = ShortArray(WHISPER_FRAME_SAMPLES)
+                var lastUiAt = 0L
+                while (isWhisperActive(gen, myWhisper) && total < WhisperSttClient.MAX_SAMPLES) {
+                    val want = Math.min(frame.size, WhisperSttClient.MAX_SAMPLES - total)
+                    val n = r.read(frame, 0, want)
+                    if (n <= 0) {
+                        // v3.6.11: ERROR_DEAD_OBJECT — 이 세대의 AudioRecord 를 버리고 다음 시도에서 새 객체로 연다
+                        if (MicRecoveryPolicy.isDeadObject(n)) {
+                            deadObject = true
+                            LogBus.add("마이크", "Whisper 입력 ERROR_DEAD_OBJECT(" + n + ") — 세대=" + lease.generation + " · 객체를 버리고 다시 듣기(재생성)")
+                            break
+                        }
+                        throw IllegalStateException("Whisper 마이크 " + n)
+                    }
+                    System.arraycopy(frame, 0, pcm, total, n)
+                    total += n
+                    level.apply(frame, n)   // 게인 적용 결과는 버린다 — Whisper 에는 원음을 보낸다
+                    // 글자(부분 결과)가 없으니 발화가 감지된 뒤에는 임시 글자 1을 넘겨 '무음 2초' 규칙을 쓰게 한다
+                    val pseudoChars = if (end.voicedFrames > 0) 1 else 0
+                    val finish = end.feed(n, level.lastRms, level.ambient, pseudoChars, false, level.floorRms)
+                    val now = SystemClock.elapsedRealtime()
+                    if (now - lastUiAt >= 200L) {
+                        lastUiAt = now
+                        val rms = level.lastRms.toFloat()
+                        val db = Math.max(0.0, 20.0 * Math.log10(Math.max(level.lastRms, 1.0) / Math.max(level.ambient, 50.0))).toFloat()
+                        lastRmsLevel = rms
+                        lastDbLevel = db
+                        LiveTranscriptBus.updatePartial("듣는 중…", rms, db)
+                    }
+                    if (finish) break
+                }
+                if (!deadObject && isWhisperActive(gen, myWhisper)) {
+                    reason = end.reason
+                    activeMs = end.active / 16
+                    voicedFrames = end.voicedFrames
+                    frames = end.totalFrames
+                }
+            } finally {
+                // v3.6.11: 원음이 이미 메모리(pcm)에 확보됐다 — 네트워크 업로드(최대 12초) 전에 AudioRecord 를 즉시 stop/release 하고
+                // 소유권을 놓는다 (예전에는 업로드가 끝나야 finally 에서 release 해서 업로드 동안 마이크를 쥐고 있었다).
+                val r = rec
+                if (r != null) {
+                    try {
+                        if (r.recordingState == AudioRecord.RECORDSTATE_RECORDING) r.stop()
+                    } catch (t: Throwable) {
+                        // 무시
+                    }
+                    micOwnership.markStopped(lease.owner, lease.generation)
+                    try {
+                        r.release()
+                    } catch (t: Throwable) {
+                        // 무시
+                    }
+                    if (whisperRecord === r) whisperRecord = null
+                } else {
+                    micOwnership.markStopped(lease.owner, lease.generation)
+                }
+                micOwnership.release(lease.owner, lease.generation)
+                LogBus.add("마이크", "입력 해제 — Whisper 녹음 종료 · 세대=" + lease.generation + " · " + micOwnership.snapshot())
+            }
+            if (deadObject) {
+                main.post {
+                    if (isWhisperActive(gen, myWhisper)) {
+                        listeningActive = false
+                        handleSilence(gen)
+                    }
+                }
+                return
             }
             if (!isWhisperActive(gen, myWhisper)) return
-            val reason = end.reason
-            val activeMs = end.active / 16
-            val voicedFrames = end.voicedFrames
-            val frames = end.totalFrames
-            try {
-                if (rec.recordingState == AudioRecord.RECORDSTATE_RECORDING) rec.stop()
-            } catch (t: Throwable) {
-                // 무시
-            }
             val totalMs = total / 16
             val original = pcm.copyOf(total)
             // v3.6.8-context-vad: 여백을 뺀 실제 음성 근거 (20ms 프레임 · 연속 구간 · 에너지 · 배경 대비 · 꼬리 모양)
@@ -975,18 +1051,6 @@ class VoiceService : Service() {
                 )
                 main.post { if (isWhisperActive(gen, myWhisper)) onWhisperFailed(gen) }
             }
-        } finally {
-            if (whisperRecord === ar) whisperRecord = null
-            try {
-                ar?.stop()
-            } catch (t: Throwable) {
-                // 무시
-            }
-            try {
-                ar?.release()
-            } catch (t: Throwable) {
-                // 무시
-            }
         }
     }
 
@@ -1008,20 +1072,46 @@ class VoiceService : Service() {
      * 시작음·TTS 는 마이크를 열기 전에 이미 끝난 상태다(시작음 누출 방지). QuietCommandAudio PCM 주입은 쓰지 않는다.
      * 결과는 Google STT 가 말이 끝나면 바로 돌려준다 — 1.14 CommandEnd 20초 상한 멈춤이 없다.
      */
-    private fun startSpeechRecognizer(gen: Int) {
-        destroyRecognizer()   // v3.6.3-whisper: Whisper 녹음이 남아 있으면 정리하고 마이크를 넘겨받는다
+    private fun startSpeechRecognizer(gen: Int, attempt: Int = 0) {
+        if (!isTurnActive(gen)) return
+        if (attempt == 0) destroyRecognizer()   // v3.6.3-whisper: Whisper 녹음이 남아 있으면 정리하고 마이크를 넘겨받는다
+        // v3.6.11: 마이크 소유권 게이트 — 이전 경로(Whisper · 호출어 대기)의 AudioRecord.release 가 끝난 뒤에만 구글 인식을 시작한다.
+        //          메인 스레드는 대기하지 않고 50ms 간격으로 다시 확인한다 (최대 1초).
+        val lease = micOwnership.tryAcquire(MicOwner.SPEECH_RECOGNIZER, SystemClock.elapsedRealtime())
+        if (lease == null) {
+            val holder = micOwnership.current()?.let { it.owner.label + "·세대=" + it.generation } ?: "없음"
+            if (attempt < 20) {
+                if (attempt == 0) {
+                    LogBus.add("마이크", "마이크 소유권 대기 — 소유자=" + holder + " · 해제 뒤 구글 인식 시작 · " + micOwnership.snapshot())
+                }
+                listeningActive = true
+                main.postDelayed({
+                    if (isTurnActive(gen)) {
+                        listeningActive = false
+                        startSpeechRecognizer(gen, attempt + 1)
+                    }
+                }, 50L)
+                return
+            }
+            LogBus.add("마이크", "마이크 소유권 확보 실패 — 소유자=" + holder + " · " + micOwnership.snapshot() + " → 다시 듣기")
+            listeningActive = false
+            handleSilence(gen)
+            return
+        }
         listenStart = SystemClock.elapsedRealtime()
         setPhase(VoicePhase.PREPARING, "마이크 준비 중…")
         LiveTranscriptBus.updatePartial("마이크 준비 중…", lastRmsLevel, lastDbLevel)
         val r = ensureRecognizer()
         if (r == null) {
             LogBus.add("인식", "이 폰에서 음성 인식(SpeechRecognizer)을 쓸 수 없어요. Google 앱과 마이크 권한을 확인해 주세요.")
+            micOwnership.forceRelease(MicOwner.SPEECH_RECOGNIZER)
             if (tryOfflineFallback(gen, "인식기를 쓸 수 없음")) return
             finishConversation("음성 인식을 쓸 수 없어요", gen)
             return
         }
         listeningActive = true
         showOverlayIfNeeded()
+        LogBus.add("마이크", "입력 시작 — 구글 음성인식 · 세대=" + lease.generation + " · " + micOwnership.snapshot())
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ko-KR")
@@ -1412,9 +1502,9 @@ class VoiceService : Service() {
                 // 무시
             }
         }
-        val listener = BargeInListener(applicationContext) { keyword, detail ->
+        val listener = BargeInListener(applicationContext, { keyword, detail ->
             handleBargeIn(turnGen, keyword, detail)
-        }
+        }, micOwnership)
         bargeIn = listener
         val started = try {
             listener.start()
@@ -1515,6 +1605,8 @@ class VoiceService : Service() {
         }
         val cfg = Settings.get(this)
         config = cfg
+        // v3.6.11: 대화 종료 직후 호출 대기 복귀 — 입력 0 초기 재연결 간격을 단축 대상으로 표시
+        returnFromConversation = true
         if (cfg.playEndSound) {
             endSoundStartedAt = SystemClock.elapsedRealtime()
             setPhase(VoicePhase.END_SOUND, "종료음 재생 후 호출어 대기로 돌아가요")
@@ -1728,6 +1820,71 @@ class VoiceService : Service() {
         }
     }
 
+    // ───────────────────────────── v3.6.11: 시스템 녹음 상태 진단 (API 29+) ─────────────────────────────
+
+    /**
+     * AudioManager.registerAudioRecordingCallback — 다른 앱이 마이크를 열거나 시스템이 이 앱을 무음 처리하면
+     * [마이크] 로그로 남긴다 (원인 분류: 다른 앱 점유 vs 시스템 무음 vs 장치 문제). 토큰·원음 없음.
+     */
+    private fun registerMicCallback() {
+        if (Build.VERSION.SDK_INT < 29 || micCallback != null) return
+        try {
+            val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+            val cb = object : AudioManager.AudioRecordingCallback() {
+                override fun onRecordingConfigChanged(configs: MutableList<AudioRecordingConfiguration>?) {
+                    val list = configs ?: emptyList()
+                    // isClientSilenced() 는 자기 클라이언트의 설정에만 호출할 수 있다 (다른 앱 설정은 예외/접근 불가)
+                    var mySilenced: Boolean? = null
+                    var mySource = -1
+                    for (c in list) {
+                        try {
+                            val s = if (Build.VERSION.SDK_INT >= 29) c.isClientSilenced else false
+                            mySilenced = s
+                            mySource = if (Build.VERSION.SDK_INT >= 29) c.clientAudioSource else -1
+                            break
+                        } catch (t: Throwable) {
+                            // 다른 앱의 녹음 설정 — 이 앱의 설정이 아니다
+                        }
+                    }
+                    val silenced = mySilenced?.toString() ?: "해당없음"
+                    val src = if (mySource >= 0) audioSourceValueLabel(mySource) else "-"
+                    LogBus.add(
+                        "마이크",
+                        "시스템 녹음 상태 변경 — 녹음 앱 " + list.size + "개 · 내 무음=" + silenced + " · 내 입력=" + src +
+                            " · " + micOwnership.snapshot()
+                    )
+                }
+            }
+            // 콜백은 메인 Handler 로 받는다 (API 29+ 공개 오버로드: AudioRecordingCallback, Handler)
+            am.registerAudioRecordingCallback(cb, main)
+            micCallback = cb
+        } catch (t: Throwable) {
+            LogBus.add("마이크", "녹음 상태 콜백 등록 실패 · " + t.javaClass.simpleName)
+        }
+    }
+
+    private fun unregisterMicCallback() {
+        val cb = micCallback
+        micCallback = null
+        if (cb != null && Build.VERSION.SDK_INT >= 29) {
+            try {
+                val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+                if (am != null && cb is AudioManager.AudioRecordingCallback) am.unregisterAudioRecordingCallback(cb)
+            } catch (t: Throwable) {
+                // 무시
+            }
+        }
+    }
+
+    private fun audioSourceValueLabel(source: Int): String = when (source) {
+        MediaRecorder.AudioSource.MIC -> "MIC(" + source + ")"
+        MediaRecorder.AudioSource.VOICE_RECOGNITION -> "VOICE_RECOGNITION(" + source + ")"
+        MediaRecorder.AudioSource.VOICE_COMMUNICATION -> "VOICE_COMMUNICATION(" + source + ")"
+        MediaRecorder.AudioSource.CAMCORDER -> "CAMCORDER(" + source + ")"
+        MediaRecorder.AudioSource.UNPROCESSED -> "UNPROCESSED(" + source + ")"
+        else -> "SOURCE(" + source + ")"
+    }
+
     // ───────────────────────────── SpeechRecognizer ─────────────────────────────
 
     private fun ensureRecognizer(): SpeechRecognizer? {
@@ -1746,6 +1903,8 @@ class VoiceService : Service() {
         releaseCue()
         // v3.6.3-whisper: Whisper 녹음 스레드·AudioRecord 도 함께 정리 (메인 스레드에서만 불린다)
         stopWhisperCapture()
+        // v3.6.11: 구글 인식 소유권 해제 (다른 소유자면 그대로 둔다)
+        micOwnership.forceRelease(MicOwner.SPEECH_RECOGNIZER)
         val r = recognizer
         recognizer = null
         if (r != null) {

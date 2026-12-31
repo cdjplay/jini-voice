@@ -41,7 +41,13 @@ import java.util.Locale
  *      · 서버 stt_hint 등 문자열은 짧은 키워드(≤32자 · 문장부호/서술형 어미 없음)일 때만 쓴다.
  *  - [isHintEcho]: Whisper 결과가 보낸 힌트의 메아리(부분 문자열/높은 정규화 일치율)이고 동시에
  *    대비 < 26dB(또는 신호 ≤300ms)면 환각으로 보고 드롭한다 — 높은 대비(≥26dB) 정상 발화는 절대 드롭하지 않는다.
+ *
+ * v3.6.11: 힌트 중복·불필요 키워드 정리 (위 v3.6.10 정책 그대로 보존).
+ *  - [dedupeKeywords]: 같은 낱말·부분 포함 반복 제거(순서 유지). 사용자 키워드·서버 키워드·place_hint 모두에 적용.
+ *  - [pickPlaceHintFromJson]: query 와 필드(도시·지역·음식·목적) 중복 결합 방지.
+ *  - [onReply]: place_hint 와 서버 키워드를 합치지 않는다 · 실패 문구/실패 낱말은 힌트로 쓰지 않는다.
  */
+
 enum class HintAction { NONE, KEPT, REPLACED, RESET }
 
 /** onReply/reset 결과 — 어떤 이유로 힌트가 유지·교체·초기화됐는지 (진단 로그용 · 힌트 원문은 로그에 남기지 않는다) */
@@ -131,12 +137,18 @@ class WhisperHintState {
         // 4) v3.6.10-anti-echo: 서버 place_hint(확정 검색 조건) → 그대로 ≤40자
         if (place.isNotEmpty()) return replace(place, "서버 place_hint")
         // 5) 서버 선택 필드(stt_hint 등)는 '짧은 키워드'일 때만 사용 — 문장형·긴 문장은 버린다(원문 복창 환각 차단)
+        //    v3.6.11: 같은 낱말 반복 제거 후 ≤32자. place_hint 와 합치지 않는다(위 4에서 place_hint 로 이미 교체).
         if (server.isNotEmpty() && WhisperHintPolicy.isKeywordLikeHint(server)) {
-            return replace(server.take(WhisperHintPolicy.KEYWORD_HINT_MAX_CHARS).trim(), "서버 힌트")
+            val deduped = WhisperHintPolicy.dedupeKeywords(server)
+            if (deduped.isNotEmpty() && !WhisperHintPolicy.isFailureReply(deduped)) {
+                return replace(deduped.take(WhisperHintPolicy.KEYWORD_HINT_MAX_CHARS).trim(), "서버 힌트")
+            }
         }
         // 6) 잘린 인식·군말 등 의미 불명확 발화 → 정상 힌트 유지
         val u = WhisperHintPolicy.sanitizeHint(userText)
         if (!WhisperHintPolicy.isMeaningfulUtterance(u)) return hold("잘린/의미 불명확 발화")
+        // v3.6.11: 실패·오인식 표현은 정상 힌트로 저장하지 않는다
+        if (WhisperHintPolicy.isFailureReply(u)) return hold("실패·오인식 발화")
         // 7) 정상 대화 → 사용자 발화의 짧은 키워드만(≤32자 · 기본 "")으로 교체.
         //    v3.6.10-anti-echo: AI 답변 문장은 절대 힌트에 넣지 않는다 (지니 답변에서는 지역·주제 낱말만).
         //    뽑을 것이 없으면 빈 힌트로 교체해 이전 힌트도 지운다.
@@ -236,6 +248,13 @@ object WhisperHintPolicy {
 
     /** place_hint 객체에서 힌트로 삼을 필드 순서 */
     private val PLACE_HINT_FIELDS = arrayOf("country", "city", "district", "cuisine", "purpose")
+
+    /** v3.6.11: 힌트 키워드로 쓰지 않는 실패·오인식 표현 (정규화 비교용 · 실패 응답 문구가 힌트로 새지 않게) */
+    private val NOISE_HINT_WORDS = setOf(
+        "없어", "없음", "없다", "없어요", "실패", "오류", "에러", "무음", "검색결과", "결과가",
+        "못찾았어", "찾지못했어", "다시말해", "다시말씀", "들리지않아", "확인할수없어", "모르겠어",
+        "검색", "결과"
+    )
 
     // ───────────────────── v3.6.10-anti-echo: 짧은 키워드 힌트 · 힌트 메아리 판정 ─────────────────────
 
@@ -355,11 +374,54 @@ object WhisperHintPolicy {
 
     // ───────────────────── v3.6.10-anti-echo: 짧은 키워드 힌트 ─────────────────────
 
-    /** v3.6.10-anti-echo: 서버 place_hint → 힌트 문자열 (정리 후 ≤40자) */
+    /**
+     * v3.6.11: 힌트 낱말의 같은 말 반복을 제거한다 (순서 유지 · 공백·문장부호·대소문자 무시).
+     *  - 앞에 이미 나온 낱말과 같거나, 앞 낱말에 포함되거나, 앞 낱말을 포함하면 버린다.
+     *    예: "치앙마이 치앙마이 맛집 맛집" → "치앙마이 맛집" · "싼티탐 싼티탐집" → "싼티탐"
+     *  - 문장이 아니라 낱말 목록의 중복만 다룬다 (AI 답변 문장 규칙은 [buildKeywordHint] 그대로).
+     */
+    fun dedupeKeywords(text: String?): String {
+        val raw = (text ?: "").trim()
+        if (raw.isEmpty()) return ""
+        val out = ArrayList<String>()
+        val norms = ArrayList<String>()
+        for (tok in raw.split(Regex("[\\s,]+"))) {
+            val t = tok.trim()
+            if (t.isEmpty()) continue
+            val n = compactOf(t)
+            if (n.isEmpty()) continue
+            var dup = false
+            for (k in norms) {
+                if (k == n || k.contains(n) || n.contains(k)) {
+                    dup = true
+                    break
+                }
+            }
+            if (dup) continue
+            out += t
+            norms += n
+        }
+        return out.joinToString(" ")
+    }
+
+    /** v3.6.11: 힌트 낱말로 쓰면 안 되는 실패·오인식 표현인가 */
+    fun isNoiseHintWord(token: String?): Boolean {
+        val c = compactOf(token)
+        if (c.isEmpty()) return false
+        if (c in NOISE_HINT_WORDS) return true
+        for (w in NOISE_HINT_WORDS) if (w.length >= 2 && c.contains(w)) return true
+        return isFailureReply(token)
+    }
+
+    /** v3.6.10-anti-echo + v3.6.11: 서버 place_hint → 힌트 문자열 (실패 문구 제외 · 같은 낱말 제거 · 정리 후 ≤40자) */
     fun placeHintOf(raw: String?): String {
         val s = sanitizeHint(raw)
         if (s.isEmpty()) return ""
-        return s.take(PLACE_HINT_MAX_CHARS).trim()
+        // v3.6.11: 실패 응답 문구는 확정 검색 조건이 아니다
+        if (isFailureReply(s)) return ""
+        val d = dedupeKeywords(s)
+        if (d.isEmpty() || isFailureReply(d)) return ""
+        return d.take(PLACE_HINT_MAX_CHARS).trim()
     }
 
     /**
@@ -400,6 +462,8 @@ object WhisperHintPolicy {
             if (w.isEmpty() || picked.size >= KEYWORD_HINT_MAX_TOKENS) return
             val c = compactOf(w)
             if (c.isEmpty()) return
+            // v3.6.11: 실패·오인식 표현은 힌트 키워드로 넣지 않는다
+            if (isNoiseHintWord(w)) return
             for (p in picked) {
                 val cp = compactOf(p)
                 if (cp == c || cp.contains(c) || c.contains(cp)) return
@@ -447,7 +511,8 @@ object WhisperHintPolicy {
                 sb.append(' ').append(w)
             }
         }
-        return sb.toString().trim()
+        // v3.6.11: 마지막으로 같은 낱말 반복을 한 번 더 정리한다
+        return dedupeKeywords(sb.toString())
     }
 
     private fun isAsciiWord(s: String): Boolean {
@@ -634,17 +699,18 @@ object WhisperHintPolicy {
                 var s = query
                 val cq = compactOf(s)
                 for (p in parts) {
+                    // v3.6.11: query 안에 이미 있는 낱말(부분 포함까지)은 앞에 다시 붙이지 않는다
                     if (!cq.contains(compactOf(p))) s = p + " " + s
                 }
-                val out = sanitizeHint(s)
+                val out = dedupeKeywords(sanitizeHint(s))
                 if (out.length >= 2) return out
             }
-            val joined = sanitizeHint(parts.joinToString(" "))
+            val joined = dedupeKeywords(sanitizeHint(parts.joinToString(" ")))
             if (joined.length >= 2) return joined
         }
         if (phString.isNotEmpty()) {
-            val s = sanitizeHint(phString)
-            if (s.length >= 2) return s
+            val s = dedupeKeywords(sanitizeHint(phString))
+            if (s.length >= 2 && !isFailureReply(s)) return s
         }
         return ""
     }

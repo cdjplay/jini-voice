@@ -22,6 +22,34 @@
 
 ---
 
+## v3.6.11 변경 (2026-12-31 · `versionCode 64`) — 마이크 수명주기·복구 안정화 & Whisper 힌트 정리
+
+> v3.6.10-anti-echo(`f8cefc7`) 전체가 그대로 들어 있습니다. anti-echo 환각 루프 차단(13.4dB/220ms · 14.1dB/160ms · 15.1dB/100ms · 반복 잡음 자동 종료/힌트 초기화) · `MediaPlayer` + `.wav` 호출음(`ToneGenerator`/`AudioTrack` 0건) · Whisper VAD · 220ms 여유 · 호출/본문 감도 · 배터리 절약 · 잠금/화면 꺼짐 호출 · 바지인 · 종료 명령 · 자동 URL 전환 · `WhisperHintPolicy` 실패 차단 · `VoiceDiagnostic` 카카오/채택 AI 진단 은 **무변경**입니다.
+> 실사고(2026-12-31 14:20:28 ~ 14:21:05): 대화 종료 직후 KWS 호출 대기로 돌아가는데 약 35초 동안 PCM 피크 0 이었습니다(자동 재연결 3회: 기존 3초 → 10초 → 15초 + 300ms). 원인: SherpaKwsWakeEngine 워커 `finally` 가 공유 필드 `record` 를 다시 읽어 **이전 세대 워커가 새 세대의 AudioRecord 를 대신 stop/release** 할 수 있었고, stop 후 join 뒤 곧바로 새 AudioRecord 를 열어 release 완료 전에 겹쳤으며, Whisper 녹음은 업로드가 끝날 때까지 AudioRecord 를 쥐고 있었습니다.
+
+- **① P1 마이크 소유권 상태 기계 (`MicLifecycle.kt` 신규 · Android 의존 0)**
+  - `MicOwnership`: 한 시점에 마이크 소유자는 **최대 1명**(동시 점유 0). 소유자·세대(generation)가 맞는 `release` 만 유효해 이전 세대의 늦은 해제가 새 세대를 풀지 못합니다. `markStopped`(AudioRecord.stop 완료)와 `release`(release 완료)를 분리해 next 경로는 **stop+release 완료 뒤**에만 들어옵니다. 작업 스레드는 `acquire`(대기), 메인 스레드는 `tryAcquire`(절대 대기 안 함)만 씁니다.
+  - 적용 경로: **호출어 대기(KWS)** · **Whisper 녹음** · **바지인 감시** · **구글 SpeechRecognizer** · 1.14 오프라인 캡처(KWS 엔진 내부). `VoiceService` 가 게이트 하나(`micOwnership`)를 공유해 모든 엔진에 넘깁니다.
+  - 각 엔진 워커는 이 세대만의 `myAr`/`myLease` 로 `stop → release → 소유권 해제` 를 합니다(공유 `record` 를 finally 에서 다시 읽지 않음). 1.14 캡처 복귀 때의 `stop → 400ms → startRecording → 곧바로 종료` 중복 재시작을 제거했습니다.
+  - **Whisper 원음이 메모리에 확보되면 네트워크 업로드(최대 12초) 전에 AudioRecord 를 즉시 stop/release + 소유권 해제**합니다.
+  - `stop()` 의 join 을 800ms → 150ms 로 줄이고(메인 스레드 차단 금지), 모델 해제(`release()`) 때만 스레드를 더 기다립니다. 새 세대는 소유권 게이트에서 이전 세대 release 를 기다립니다(작업 스레드 · 최대 3초).
+- **② P1 입력 0 원인 분류·복구 (`MicRecoveryPolicy` · `MicInputHealth` · `SherpaKwsWakeEngine.kt` · `VoiceService.kt`)**
+  - **완전 PCM 0(피크 0)** 과 **조용한 환경(피크>0)** 을 구분합니다 — 조용한 방의 바닥 잡음은 재연결하지 않습니다.
+  - `AudioRecord.read()` **ERROR_DEAD_OBJECT(-6)** → 객체를 즉시 재생성(세대 갱신 · 재시도 예산 안에서).
+  - API 29+ `AudioRecordingConfiguration.isClientSilenced()` — 시스템이 명시적으로 무음을 처리하면 **재생성하지 않고 회복만 감시**(무한 재생성 금지 · 5초 간격 로그).
+  - **대화 종료 직후 KWS 복귀 실패에 한해** 초기 재연결 대기를 **1차 1초 → 2차 2초 → 3차 4초**로 단축하고, 이후에는 기존 장기 정책(3초 → 10초 → 15초 … · 최대 5회)을 그대로 씁니다(평소에는 기존 3/10/15초 그대로).
+  - 진단 로그(토큰·원음 없음): 소유자·세대·활성 녹음 수·최대 동시·`PCM피크`·연속 0 시간·`getRecordingState()`·`isClientSilenced()`·`getRoutedDevice()`(id·type)·재연결 사유/성공 여부·`AudioRecordingCallback`(다른 앱 녹음 수·내 무음·내 입력 소스).
+- **③ P1 Whisper 힌트 중복·불필요 키워드 정리 (`WhisperHintPolicy.kt`)**
+  - v3.6.10 정책 보존: 일반 키워드 **≤32자** · `place_hint` **≤40자** · 힌트 메아리 26dB.
+  - `dedupeKeywords`: 같은 낱말·부분 포함 반복 제거(순서 유지 · 공백/문장부호/대소문자 무시). 사용자 키워드·서버 키워드·`place_hint`(객체·문자열) 모두에 적용합니다.
+  - `pickPlaceHintFromJson`: `query` 안에 이미 있는 도시·지역·음식·목적은 앞에 다시 붙이지 않고, 합친 뒤 반복을 제거합니다.
+  - `onReply`: `place_hint` 와 서버 키워드를 합치지 않습니다(하나만). 실패 문구·실패 낱말(`검색`·`결과`·`없어요`·`실패` 등)은 서버 힌트·place_hint·키워드 어디에도 들어가지 않고, 실패 응답·실패 문구 사용자 발화는 기존 정상 힌트를 덮어쓰지 않습니다.
+- **④ 버전 `3.6.11` / `versionCode 64`** — `app/build.gradle.kts` · `VoiceDiagnostic.kt`(APP_VERSION). 고정 서명 키(`3cb82c26…8ae0e8`) 그대로라 덮어쓰기 설치됩니다.
+- **검증**: `checks/MicLifecycleTest.kt`(146 checks 신규 — 소유권 상태 기계 · 동시 점유 0 · 세대 분리 · stop/release 선행 · 멀티스레드 경쟁 · ERROR_DEAD_OBJECT 재생성 · isClientSilenced 무한 재생성 금지 · 대화 직후 1/2/4초 · 14:20:28 사고 재현) · `checks/WhisperSttTest.kt`(675 checks = 626 + 13부 49 — 힌트 중복 제거 · 실패/오인식 미유입) · `VoiceDiagnosticTest`(380) · OnlineSttTest(99) · WakeWordGuardTest(478) · EndCommandTest(298) · SimpleGptTest(123) · ChimeTest(601) · Wake114Test(1,602,827) · QuietWakePolicyTest(125,078) ALL PASS · GitHub Actions assembleDebug · apksigner verify · zipalign · dex `ToneGenerator`/`AudioTrack`/`TONE_PROP_BEEP`/`MODE_STATIC` 0건.
+- **미검증(실기기)**: 보조폰(S10+)·S23+ 실설치·덮어쓰기, 실제 마이크에서의 14:20:28 형 복귀 실측(합성·정책 시험 기준), 실제 다른 앱의 마이크 점유·시스템 무음 처리 시 동작, 제조사 무음 정책 차이.
+
+---
+
 ## v3.6.10-anti-echo 변경 (2026-12-31 · `versionCode 63`) — Whisper 힌트 메아리·환각 루프 차단 (긴 AI 문장 힌트 → 짧은 키워드 · 저대비 잡음 전송 차단 · 힌트 복창 드롭)
 
 > v3.6.9-final(`5790fa1`) 전체가 그대로 들어 있습니다. MediaPlayer + 캐시 WAV 호출음(240/420/620ms · 20ms 무음 간격 · `ToneGenerator`/`AudioTrack` 0건) · `AnswerGuide` 무지시문 · Whisper(Groq `whisper-large-v3-turbo`) · Whisper 여유 +220ms · Whisper VAD 무음 꼬리 차단(`analyzeSpeech` · `evaluateSpeech`) · 힌트 문맥 오염 방지(`WhisperHintState`) · 실패 응답 힌트 차단(`ReplyStatus` · `place_hint`) · 진단 표시 정확성 · `no_speech` 무음 판정 · 구글 STT → 오프라인 1.14 대체 · 1.14 호출어 KWS · `StandbyGate` 절전 · 바지인(0.120/2.0) · `CommandEnd` 무음 2초 · `WakeWordGuard` · `EndCommandMatcher` · GPT 사용 스위치 · 설정 '고정밀 음성인식 (Whisper, 권장)' 은 **무변경**입니다.

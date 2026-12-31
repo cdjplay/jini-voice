@@ -30,7 +30,9 @@ import kotlin.math.sqrt
  */
 class BargeInListener(
     private val context: Context,
-    private val onBargeIn: (keyword: String, detail: String) -> Unit
+    private val onBargeIn: (keyword: String, detail: String) -> Unit,
+    /** v3.6.11: 서비스 전체가 공유하는 마이크 소유권 게이트 (동시 점유 0 · 세대 분리) */
+    private val mic: MicOwnership = MicOwnership()
 ) {
     companion object {
         const val SAMPLE_RATE = 16000
@@ -58,6 +60,9 @@ class BargeInListener(
 
     @Volatile
     private var record: AudioRecord? = null
+    /** v3.6.11: 이 바지인 세대의 마이크 소유권 */
+    @Volatile
+    private var lease: MicOwnership.Lease? = null
     private var spotter: KeywordSpotter? = null
     private var thread: Thread? = null
     private var startedAtMs = 0L
@@ -172,6 +177,17 @@ class BargeInListener(
                 // 무시
             }
         }
+        // v3.6.11: AudioRecord.stop/release 가 끝난 뒤에만 이 세대의 마이크 소유권을 놓는다
+        val ls = synchronized(lock) {
+            val l = lease
+            lease = null
+            l
+        }
+        if (ls != null) {
+            mic.markStopped(ls.owner, ls.generation)
+            mic.release(ls.owner, ls.generation)
+            LogBus.add("호출어", "바지인 마이크 해제 · 세대=" + ls.generation + " · " + mic.snapshot())
+        }
         if (sp != null) {
             try {
                 sp.release()
@@ -184,6 +200,16 @@ class BargeInListener(
     private fun runLoop(my: Int, threshold: Float, boost: Float, source: Int) {
         var stream: OnlineStream? = null
         try {
+            // v3.6.11: 마이크 소유권을 먼저 얻는다 (다른 경로가 release 하기 전에는 AudioRecord 를 열지 않는다 · 작업 스레드)
+            val myLease = mic.acquire(MicOwner.BARGE_IN, SystemClock.elapsedRealtime(), 800L)
+            if (myLease == null) {
+                LogBus.add(
+                    "호출어",
+                    "답변 중 중단 대기 마이크 소유권 대기 시간 초과 — 소유자=" + (mic.current()?.owner?.label ?: "없음") + " · 낭독은 그대로 계속"
+                )
+                return
+            }
+            lease = myLease
             val minBuf = AudioRecord.getMinBufferSize(
                 SAMPLE_RATE,
                 AudioFormat.CHANNEL_IN_MONO,

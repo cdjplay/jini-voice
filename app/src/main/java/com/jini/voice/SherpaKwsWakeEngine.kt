@@ -56,7 +56,9 @@ import kotlin.math.sqrt
 class SherpaKwsWakeEngine(
     private val context: Context,
     private val onText: (text: String, isFinal: Boolean, score: Int) -> Unit,
-    private val onError: (message: String) -> Unit
+    private val onError: (message: String) -> Unit,
+    /** v3.6.11: 서비스 전체가 공유하는 마이크 소유권 게이트 (동시 점유 0 · 세대 분리) */
+    private val mic: MicOwnership = MicOwnership()
 ) : WakeEngine {
     companion object {
         const val SAMPLE_RATE = 16000
@@ -69,12 +71,14 @@ class SherpaKwsWakeEngine(
         private const val MIC_HEALTH_FIRST_DELAY_MS = 5000L
         private const val MIC_HEALTH_INTERVAL_MS = 5000L
 
-        // ── v1.5: 소리 입력 0 자동 재연결 (SherpaWakeEngine v3.0 과 동일) ──
-        private const val ZERO_MIC_WAIT_FIRST_MS = 3000L
-        private const val ZERO_MIC_WAIT_SECOND_MS = 10000L
-        private const val ZERO_MIC_WAIT_MAX_MS = 15000L
-        private const val ZERO_MIC_MAX_ATTEMPTS = 5
-        private const val MIC_REOPEN_PAUSE_MS = 300L
+        // ── v1.5: 소리 입력 0 자동 재연결 (SherpaWakeEngine v3.0 과 동일) — v3.6.11: 정책 상수는 MicRecoveryPolicy ──
+        private const val ZERO_MIC_WAIT_FIRST_MS = MicRecoveryPolicy.ZERO_MIC_WAIT_FIRST_MS
+        private const val ZERO_MIC_WAIT_SECOND_MS = MicRecoveryPolicy.ZERO_MIC_WAIT_SECOND_MS
+        private const val ZERO_MIC_WAIT_MAX_MS = MicRecoveryPolicy.ZERO_MIC_WAIT_MAX_MS
+        private const val ZERO_MIC_MAX_ATTEMPTS = MicRecoveryPolicy.ZERO_MIC_MAX_ATTEMPTS
+        private const val MIC_REOPEN_PAUSE_MS = MicRecoveryPolicy.MIC_REOPEN_PAUSE_MS
+        /** v3.6.11: 이전 소유자 release 를 작업 스레드에서 기다리는 최대 시간 (메인 스레드는 절대 대기하지 않는다) */
+        private const val MIC_ACQUIRE_WAIT_MS = 3000L
 
         /** 최근 5초 배경 추적 창 (0.1초 프레임 50개) */
         const val AMBIENT_WINDOW_FRAMES = QuietWakePolicy.AMBIENT_WINDOW_FRAMES
@@ -157,6 +161,15 @@ class SherpaKwsWakeEngine(
 
     @Volatile
     private var record: AudioRecord? = null
+
+    /** v3.6.11: 대화 종료 직후 호출 대기로 돌아왔는가 — 입력 0 첫 재연결 대기를 1/2/4초로 단축한다 */
+    @Volatile
+    private var afterConversationReturn: Boolean = false
+
+    /** v3.6.11: VoiceService 가 대화 종료 직후 호출 대기를 시작할 때 부른다 (다음 호출 인식 뒤 자동 해제) */
+    fun setAfterConversation(on: Boolean) {
+        afterConversationReturn = on
+    }
 
     /** v3.5.5-wake114-eco: 전원 연결 여부 (ACTION_POWER_CONNECTED/DISCONNECTED + ACTION_BATTERY_CHANGED) */
     @Volatile
@@ -658,6 +671,15 @@ class SherpaKwsWakeEngine(
         val worker = Thread {
             var reported = false
             var stream: OnlineStream? = null
+            // v3.6.11: 이 세대만의 녹음 객체·소유권(captured local). finally 에서 공유 필드 record 를 다시 읽지 않는다
+            var myAr: AudioRecord? = null
+            var myLease: MicOwnership.Lease? = null
+            val health = MicInputHealth()
+            var zeroGaveUpLogged = false
+            var lastZeroDiagAt = 0L
+            var lastSilencedLogAt = 0L
+            // v3.6.11: finally 에서도 이 세대의 AudioRecord 만 해제할 수 있게 함수를 바깥에 선언한다
+            var releaseOwned: (String) -> Unit = { _ -> }
             try {
                 val cfg = Settings.get(context)
                 val wakeWords = cfg.wakeWords
@@ -719,16 +741,90 @@ class SherpaKwsWakeEngine(
                     return a
                 }
 
-                val firstAr = openMic()
+                // v3.6.11: 이 세대의 AudioRecord 만 stop → release → 소유권 해제 (공유 필드 record 는 같은 객체일 때만 비운다)
+                fun releaseLocal(why: String) {
+                    val a = myAr
+                    val l = myLease
+                    myAr = null
+                    myLease = null
+                    if (a != null) {
+                        if (record === a) record = null
+                        try {
+                            if (a.recordingState == AudioRecord.RECORDSTATE_RECORDING) a.stop()
+                        } catch (t: Throwable) {
+                            // 무시
+                        }
+                        if (l != null) mic.markStopped(l.owner, l.generation)
+                        try {
+                            a.release()
+                        } catch (t: Throwable) {
+                            // 무시
+                        }
+                    } else if (l != null) {
+                        mic.markStopped(l.owner, l.generation)
+                    }
+                    if (l != null) {
+                        mic.release(l.owner, l.generation)
+                        LogBus.add("마이크", "입력 해제 — " + why + " · 세대=" + l.generation + " · " + mic.snapshot())
+                    }
+                }
+                releaseOwned = { why -> releaseLocal(why) }
+
+                /**
+                 * v3.6.11: 소유권을 얻은 뒤에만 AudioRecord 를 만든다 — 이전 세대의 stop/release 완료를 작업 스레드에서
+                 * 기다린다(최대 [MIC_ACQUIRE_WAIT_MS] · 메인 스레드는 대기하지 않는다). 시작 실패·세션 종료면 소유권을 놓고 null.
+                 */
+                fun openOwned(purpose: String): AudioRecord? {
+                    val lease = mic.acquire(MicOwner.KWS, SystemClock.elapsedRealtime(), MIC_ACQUIRE_WAIT_MS)
+                    if (lease == null) {
+                        LogBus.add("마이크", "소유권 대기 시간 초과 — 호출어 대기 마이크를 열지 못했습니다 · " + mic.snapshot())
+                        return null
+                    }
+                    val a = openMic()
+                    if (a == null) {
+                        mic.release(lease.owner, lease.generation)
+                        return null
+                    }
+                    if (!running || session != mySession) {
+                        try {
+                            a.release()
+                        } catch (t: Throwable) {
+                            // 무시
+                        }
+                        mic.release(lease.owner, lease.generation)
+                        return null
+                    }
+                    myLease = lease
+                    myAr = a
+                    record = a
+                    a.startRecording()
+                    if (a.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
+                        LogBus.add(
+                            "마이크",
+                            "입력 시작 실패 — 상태=" + a.recordingState + " · 소유자=" + lease.owner.label +
+                                " · 세대=" + lease.generation + " · 시스템무음=" + isClientSilenced(a)
+                        )
+                        releaseOwned("시작 실패")
+                        return null
+                    }
+                    LogBus.add(
+                        "마이크",
+                        "입력 시작 — " + audioSourceLabel() + " 16kHz 모노 · 소유자=" + lease.owner.label +
+                            " · 세대=" + lease.generation + (if (purpose.isNotEmpty()) " · " + purpose else "") +
+                            " · 입력장치=" + routedDeviceLabel(a) + " · " + mic.snapshot()
+                    )
+                    return a
+                }
+
+                val firstAr = openOwned(if (afterConversationReturn) "대화 종료 직후 호출 대기 복귀" else "")
                 if (firstAr == null) {
+                    if (!running || session != mySession) return@Thread
                     reported = true
                     running = false
                     onError("마이크를 열 수 없어요 (다른 앱이 마이크를 쓰고 있거나 권한이 없어요)")
                     return@Thread
                 }
                 var ar: AudioRecord = firstAr
-                record = ar
-                LogBus.add("마이크", "입력 시작 — " + audioSourceLabel() + " 16kHz 모노")
                 LogBus.add(
                     "KWS",
                     "전용 호출어 대기 시작 — 호출어 " + wakeWords.size + "개(" + wakeWords.joinToString(", ") + ") → keywords.txt " +
@@ -767,8 +863,6 @@ class SherpaKwsWakeEngine(
                             "1.14 명령 캡처 불가(한국어 모델 없음) — 기존 SpeechRecognizer 대화 경로 사용"
                     }
                 )
-                ar.startRecording()
-
                 val frame = ShortArray(FRAME_SAMPLES)
                 val floats = FloatArray(FRAME_SAMPLES)
                 // v3.5.5-wake114-eco: 절전 잠든 동안 0.2초 묶음 읽기 버퍼
@@ -837,10 +931,30 @@ class SherpaKwsWakeEngine(
                 var nextMicCheckAt = startedAt + MIC_HEALTH_FIRST_DELAY_MS
                 var windowPeak = 0
 
-                // ── v1.5: 소리 입력 0 자동 재연결 상태 ──
-                var zeroSinceAt = 0L
-                var zeroRetryAttempts = 0
-                var zeroGaveUp = false
+                // ── v3.6.11: 입력 0 복구 상태는 MicInputHealth(health) 가 들고 있다 ──
+                // ERROR_DEAD_OBJECT(-6): 기다리지 않고 이 세대의 AudioRecord 를 stop/release + 소유권 해제 뒤 새 객체를 만든다
+                fun recreateOnDeadObject(got: Int): AudioRecord? {
+                    val act = health.onReadError(got)
+                    LogBus.add(
+                        "마이크",
+                        "입력 읽기 ERROR_DEAD_OBJECT(" + got + ") → " +
+                            (if (act == MicRecoveryAction.RECREATE_NOW) "객체 재생성" else "재생성 한도 초과") +
+                            " · 세대=" + (myLease?.generation ?: -1L) + " · " + mic.snapshot()
+                    )
+                    if (act != MicRecoveryAction.RECREATE_NOW) return null
+                    releaseOwned("ERROR_DEAD_OBJECT")
+                    if (!running || session != mySession) return null
+                    val fresh = openOwned(
+                        "ERROR_DEAD_OBJECT 재생성 " + health.attempts + "/" + MicRecoveryPolicy.ZERO_MIC_MAX_ATTEMPTS
+                    ) ?: return null
+                    health.onRecreated(SystemClock.elapsedRealtime())
+                    quietGain = 1.0
+                    resetUtter()
+                    windowPeak = 0
+                    remaining = 0
+                    gate.reset()
+                    return fresh
+                }
 
                 wakeLoop@ while (running && session == mySession) {
                     // ── v3.6.2-online-stt: 온라인 인식 불가(네트워크) → 호출어 없이 1.14 오프라인 캡처를 바로 시작 ──
@@ -864,6 +978,8 @@ class SherpaKwsWakeEngine(
                                 remaining = 0
                                 gate.reset()
                                 resetUtter()
+                                afterConversationReturn = false
+                                health.reset()
                                 var fault = false
                                 try {
                                     runCaptureConversation(forcedHost, ar, forcedAsr, frame, capAmb, mySession)
@@ -918,6 +1034,17 @@ class SherpaKwsWakeEngine(
                     } else if (eco && gate.asleep) {
                         val got = ar.read(batch, 0, batch.size)
                         if (got <= 0) {
+                            if (!running || session != mySession) break@wakeLoop
+                            if (MicRecoveryPolicy.isDeadObject(got)) {
+                                val fresh = recreateOnDeadObject(got)
+                                if (fresh == null) {
+                                    reported = true
+                                    onError("마이크를 다시 열 수 없어요 — ERROR_DEAD_OBJECT 재생성 실패")
+                                    break@wakeLoop
+                                }
+                                ar = fresh
+                                continue@wakeLoop
+                            }
                             reported = true
                             onError("마이크 읽기 오류 (" + got + ")")
                             break@wakeLoop
@@ -928,6 +1055,17 @@ class SherpaKwsWakeEngine(
                     } else {
                         val got = ar.read(frame, 0, frame.size)
                         if (got <= 0) {
+                            if (!running || session != mySession) break@wakeLoop
+                            if (MicRecoveryPolicy.isDeadObject(got)) {
+                                val fresh = recreateOnDeadObject(got)
+                                if (fresh == null) {
+                                    reported = true
+                                    onError("마이크를 다시 열 수 없어요 — ERROR_DEAD_OBJECT 재생성 실패")
+                                    break@wakeLoop
+                                }
+                                ar = fresh
+                                continue@wakeLoop
+                            }
                             reported = true
                             onError("마이크 읽기 오류 (" + got + ")")
                             break@wakeLoop
@@ -1015,6 +1153,8 @@ class SherpaKwsWakeEngine(
 
                             if (decision.pass) {
                                 lastWakeAt = now
+                                afterConversationReturn = false
+                                health.reset()
                                 LiveTranscriptBus.onWakeDetected(kw, frameRms.toFloat(), dbNow.toFloat())
                                 LogBus.add(
                                     "호출어",
@@ -1085,37 +1225,17 @@ class SherpaKwsWakeEngine(
                                                     // 무시
                                                 }
                                             }
-                                            // 1.14: 응답 뒤 0.4초 쉬고 마이크·스트림을 새로 시작해 호출 대기 복귀
-                                            try {
-                                                if (ar.recordingState == AudioRecord.RECORDSTATE_RECORDING) ar.stop()
-                                            } catch (t: Throwable) {
-                                                // 무시
-                                            }
+                                            // v3.6.11: 예전에는 여기서 stop → 400ms → startRecording 으로 같은 AudioRecord 를 다시 열었지만
+                                            // 곧바로 break@wakeLoop 로 스레드를 닫아 중복 startRecording 만 남겼다.
+                                            // 이 세대는 여기서 닫고(finally 가 이 세대의 AudioRecord 만 stop/release + 소유권 해제),
+                                            // VoiceService 가 대화 종료 뒤 새 호출 대기 엔진을 시작한다.
                                             try {
                                                 Thread.sleep(AFTER_TURN_PAUSE_MS)
                                             } catch (e: InterruptedException) {
                                                 Thread.currentThread().interrupt()
                                             }
                                             if (!running || session != mySession) break@wakeLoop
-                                            if (ar.recordingState != AudioRecord.RECORDSTATE_RECORDING) ar.startRecording()
-                                            try {
-                                                st.release()
-                                            } catch (t: Throwable) {
-                                                // 무시
-                                            }
-                                            st = kws.createStream()
-                                            stream = st
-                                            gate.reset()
-                                            remaining = 0
-                                            resetAmbient()
-                                            resetUtter()
-                                            quietGain = 1.0
-                                            zeroSinceAt = 0L
-                                            zeroRetryAttempts = 0
-                                            zeroGaveUp = false
-                                            windowPeak = 0
-                                            nextMicCheckAt = SystemClock.elapsedRealtime() + MIC_HEALTH_FIRST_DELAY_MS
-                                            LogBus.add("KWS", "호출 대기 복귀 · " + gate.report(eco))
+                                            LogBus.add("KWS", "명령 캡처 대화 종료 — 이 세대 마이크를 해제하고 호출 대기로 복귀 · " + gate.report(eco))
                                             break@wakeLoop
                                         }
                                     }
@@ -1150,78 +1270,93 @@ class SherpaKwsWakeEngine(
                         }
                     }
 
-                    // ── v1.5: 소리 입력 0 자동 재연결 ──
+                    // ── v3.6.11: 완전 무음(PCM 피크 0) vs 조용한 환경(피크>0) · 시스템 무음(isClientSilenced)은 재생성 금지 ──
                     val now2 = SystemClock.elapsedRealtime()
                     if (framePeak > 0) {
-                        zeroSinceAt = 0L
-                        if (zeroRetryAttempts > 0) {
-                            LogBus.add("마이크", "소리 입력 회복 (피크=" + framePeak + ") — 자동 재연결 카운터 초기화")
-                            zeroRetryAttempts = 0
+                        val wasZero = health.zeroSinceMs >= 0L
+                        val prevAttempts = health.attempts
+                        health.onFrame(now2, framePeak, false, ar.recordingState, afterConversationReturn)
+                        if (wasZero && prevAttempts > 0) {
+                            LogBus.add("마이크", "소리 입력 회복 (피크=" + framePeak + ") — 자동 재연결 카운터 초기화 · " + mic.snapshot())
                         }
-                        zeroGaveUp = false
+                        zeroGaveUpLogged = false
                     } else {
-                        if (zeroSinceAt == 0L) zeroSinceAt = now2
-                        if (!zeroGaveUp) {
-                            val zeroFor = now2 - zeroSinceAt
-                            val waitMs = when (zeroRetryAttempts) {
-                                0 -> ZERO_MIC_WAIT_FIRST_MS
-                                1 -> ZERO_MIC_WAIT_SECOND_MS
-                                else -> ZERO_MIC_WAIT_MAX_MS
-                            }
-                            if (zeroFor >= waitMs) {
-                                if (zeroRetryAttempts >= ZERO_MIC_MAX_ATTEMPTS) {
-                                    zeroGaveUp = true
+                        val silenced = isClientSilenced(ar)
+                        val recState = ar.recordingState
+                        val act = health.onFrame(now2, 0, silenced, recState, afterConversationReturn)
+                        when (act) {
+                            MicRecoveryAction.NONE -> {}
+                            MicRecoveryAction.WAIT -> {
+                                if (now2 - lastZeroDiagAt >= MicRecoveryPolicy.ZERO_DIAG_LOG_MS) {
+                                    lastZeroDiagAt = now2
                                     LogBus.add(
                                         "마이크",
-                                        "소리 입력 0 계속 — 자동 재연결 " + ZERO_MIC_MAX_ATTEMPTS +
-                                            "회 뒤 잠시 멈춥니다 (소리가 들어오면 다시 재시도)"
+                                        MicRecoveryPolicy.diagLine(
+                                            MicOwner.KWS, myLease?.generation ?: -1L, mic.activeCount(), health.lastZeroMs, 0,
+                                            recState, silenced, routedDeviceLabel(ar), health.attempts, afterConversationReturn
+                                        ) + " · 다음 재연결까지 " + Math.max(0L, health.lastWaitMs - health.lastZeroMs) + "ms"
                                     )
-                                } else {
-                                    zeroRetryAttempts++
-                                    LogBus.add(
-                                        "마이크",
-                                        "소리 입력 0 지속 → 자동 재연결 시도 (" + zeroRetryAttempts + "/" + ZERO_MIC_MAX_ATTEMPTS + ")"
-                                    )
-                                    record = null
-                                    try {
-                                        ar.stop()
-                                    } catch (t: Throwable) {
-                                        // 무시
-                                    }
-                                    try {
-                                        ar.release()
-                                    } catch (t: Throwable) {
-                                        // 무시
-                                    }
-                                    try {
-                                        Thread.sleep(MIC_REOPEN_PAUSE_MS)
-                                    } catch (e: InterruptedException) {
-                                        Thread.currentThread().interrupt()
-                                    }
-                                    if (!running || session != mySession) break@wakeLoop
-                                    val fresh = openMic()
-                                    if (fresh == null) {
-                                        reported = true
-                                        onError("마이크를 다시 열 수 없어요 (다른 앱이 마이크를 쓰고 있거나 권한이 없어요)")
-                                        break@wakeLoop
-                                    }
-                                    ar = fresh
-                                    record = fresh
-                                    fresh.startRecording()
-                                    quietGain = 1.0
-                                    resetUtter()
-                                    windowPeak = 0
-                                    remaining = 0
-                                    gate.reset()
-                                    zeroSinceAt = SystemClock.elapsedRealtime()
-                                    nextMicCheckAt = zeroSinceAt + MIC_HEALTH_FIRST_DELAY_MS
-                                    LogBus.add(
-                                        "마이크",
-                                        "입력 다시 시작 — " + audioSourceLabel() + " 16kHz 모노 (자동 재연결 " +
-                                            zeroRetryAttempts + "/" + ZERO_MIC_MAX_ATTEMPTS + ")"
-                                    )
-                                    continue@wakeLoop
                                 }
+                            }
+                            MicRecoveryAction.MONITOR_SILENCED -> {
+                                if (now2 - lastSilencedLogAt >= MicRecoveryPolicy.SILENCED_MONITOR_LOG_MS) {
+                                    lastSilencedLogAt = now2
+                                    LogBus.add(
+                                        "마이크",
+                                        "시스템이 마이크를 무음 처리 중 — 객체를 다시 만들지 않고 회복을 지켜봅니다 (재생성 금지) · " +
+                                            MicRecoveryPolicy.diagLine(
+                                                MicOwner.KWS, myLease?.generation ?: -1L, mic.activeCount(), health.lastZeroMs, 0,
+                                                recState, true, routedDeviceLabel(ar), health.attempts, afterConversationReturn
+                                            )
+                                    )
+                                }
+                            }
+                            MicRecoveryAction.GIVE_UP -> {
+                                if (!zeroGaveUpLogged) {
+                                    zeroGaveUpLogged = true
+                                    LogBus.add(
+                                        "마이크",
+                                        "소리 입력 0 계속 — 자동 재연결 " + MicRecoveryPolicy.ZERO_MIC_MAX_ATTEMPTS +
+                                            "회 뒤 잠시 멈춥니다 (소리가 들어오면 다시 시도) · " + mic.snapshot()
+                                    )
+                                }
+                            }
+                            MicRecoveryAction.RECREATE_NOW -> {
+                                LogBus.add(
+                                    "마이크",
+                                    "소리 입력 0 지속 → 자동 재연결 시도 (" + health.attempts + "/" + MicRecoveryPolicy.ZERO_MIC_MAX_ATTEMPTS +
+                                        (if (afterConversationReturn) " · 대화 종료 직후 단축 간격" else "") + ") · " +
+                                        MicRecoveryPolicy.diagLine(
+                                            MicOwner.KWS, myLease?.generation ?: -1L, mic.activeCount(), health.lastZeroMs, 0,
+                                            recState, silenced, routedDeviceLabel(ar), health.attempts, afterConversationReturn
+                                        )
+                                )
+                                // 이 세대의 AudioRecord 만 stop → release → 소유권 해제 (다음 객체는 release 완료 뒤에 만들어진다)
+                                releaseOwned("입력 0 자동 재연결")
+                                try {
+                                    Thread.sleep(MIC_REOPEN_PAUSE_MS)
+                                } catch (e: InterruptedException) {
+                                    Thread.currentThread().interrupt()
+                                }
+                                if (!running || session != mySession) break@wakeLoop
+                                val fresh = openOwned(
+                                    "자동 재연결 " + health.attempts + "/" + MicRecoveryPolicy.ZERO_MIC_MAX_ATTEMPTS +
+                                        (if (afterConversationReturn) " · 대화 종료 직후" else "")
+                                )
+                                if (fresh == null) {
+                                    reported = true
+                                    onError("마이크를 다시 열 수 없어요 (다른 앱이 마이크를 쓰고 있거나 권한이 없어요)")
+                                    break@wakeLoop
+                                }
+                                ar = fresh
+                                health.onRecreated(SystemClock.elapsedRealtime())
+                                quietGain = 1.0
+                                resetUtter()
+                                windowPeak = 0
+                                remaining = 0
+                                gate.reset()
+                                nextMicCheckAt = SystemClock.elapsedRealtime() + MIC_HEALTH_FIRST_DELAY_MS
+                                continue@wakeLoop
                             }
                         }
                     }
@@ -1238,7 +1373,11 @@ class SherpaKwsWakeEngine(
                         } else {
                             "마이크"
                         }
-                        LogBus.add(tag, "정상 (피크=" + windowPeak + ")")
+                        LogBus.add(
+                            tag,
+                            "정상 (피크=" + windowPeak + ") · 소유자=KWS · 세대=" + (myLease?.generation ?: -1L) +
+                                " · " + mic.snapshot() + " · 입력장치=" + routedDeviceLabel(ar)
+                        )
                         if (now2 - decodesLogged >= GATE_REPORT_INTERVAL_MS) {
                             decodesLogged = now2
                             plugged = isPlugged()
@@ -1259,18 +1398,9 @@ class SherpaKwsWakeEngine(
                 } catch (t: Throwable) {
                     // 무시
                 }
-                val ar = record
-                record = null
-                try {
-                    ar?.stop()
-                } catch (t: Throwable) {
-                    // 무시
-                }
-                try {
-                    ar?.release()
-                } catch (t: Throwable) {
-                    // 무시
-                }
+                // v3.6.11: 공유 필드 record 가 아니라 이 세대만의 myAr 만 stop/release + 소유권 해제
+                // (예전에는 늦게 끝난 이전 세대 finally 가 새 세대의 AudioRecord 를 대신 release 했다)
+                releaseOwned("호출어 대기 종료")
                 unregisterPowerReceiver()
                 if (running && session == mySession && !reported) {
                     onError("호출어 스레드가 예기치 않게 멈췄어요")
@@ -1317,8 +1447,9 @@ class SherpaKwsWakeEngine(
         val t = thread
         thread = null
         if (t != null && t != Thread.currentThread()) {
+            // v3.6.11: 메인 스레드를 오래 막지 않는다 — 이전 세대의 release 완료는 새 세대가 소유권 게이트에서 기다린다
             try {
-                t.join(800)
+                t.join(150)
             } catch (e: InterruptedException) {
                 Thread.currentThread().interrupt()
             }
@@ -1327,9 +1458,40 @@ class SherpaKwsWakeEngine(
         LiveTranscriptBus.clear()
     }
 
+    /** v3.6.11: API 29+ AudioRecordingConfiguration.isClientSilenced() — 시스템이 명시적으로 이 앱의 마이크를 무음 처리했는가 */
+    private fun isClientSilenced(ar: AudioRecord): Boolean {
+        if (Build.VERSION.SDK_INT < 29) return false
+        return try {
+            val cfg = ar.activeRecordingConfiguration
+            cfg != null && cfg.isClientSilenced
+        } catch (t: Throwable) {
+            false
+        }
+    }
+
+    /** v3.6.11: 진단용 입력 장치 (id·type) */
+    private fun routedDeviceLabel(ar: AudioRecord): String {
+        return try {
+            val d = ar.routedDevice
+            if (d == null) "없음" else "type=" + d.type + "·id=" + d.id
+        } catch (t: Throwable) {
+            "확인불가"
+        }
+    }
+
     /** 서비스 종료 시 모델까지 해제 */
     override fun release() {
+        val t = thread
         stop()
+        // v3.6.11: 네이티브 모델(KeywordSpotter/OnlineRecognizer)을 해제하기 전에 이전 호출어 스레드가 끝나기를 더 기다린다
+        // (stop() 의 join 은 메인 스레드를 막지 않으려고 짧다 — 모델 해제는 서비스 종료·모드 변경 때만이라 여기서는 기다린다)
+        if (t != null && t != Thread.currentThread()) {
+            try {
+                t.join(1500)
+            } catch (e: InterruptedException) {
+                Thread.currentThread().interrupt()
+            }
+        }
         synchronized(this) {
             try {
                 spotter?.release()

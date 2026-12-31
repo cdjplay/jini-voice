@@ -43,7 +43,9 @@ import kotlin.math.sqrt
 class SherpaWakeEngine(
     private val context: Context,
     private val onText: (text: String, isFinal: Boolean, score: Int) -> Unit,
-    private val onError: (message: String) -> Unit
+    private val onError: (message: String) -> Unit,
+    /** v3.6.11: 서비스 전체가 공유하는 마이크 소유권 게이트 (동시 점유 0 · 세대 분리) */
+    private val mic: MicOwnership = MicOwnership()
 ) : WakeEngine {
     companion object {
         const val SAMPLE_RATE = 16000
@@ -195,6 +197,11 @@ class SherpaWakeEngine(
         val worker = Thread {
             var reported = false
             var stream: OnlineStream? = null
+            // v3.6.11: 이 세대만의 녹음 객체·소유권 — finally 에서 공유 필드 record 를 다시 읽지 않는다
+            var myAr: AudioRecord? = null
+            var myLease: MicOwnership.Lease? = null
+            // v3.6.11: finally 에서도 이 세대의 AudioRecord 만 해제할 수 있게 함수를 바깥에 선언한다
+            var releaseOwned: (String) -> Unit = { _ -> }
             try {
                 if (Settings.wakeWords(context).isEmpty()) {
                     throw IllegalStateException("호출어가 비어 있어요 — 설정에서 호출어를 입력해 주세요")
@@ -240,16 +247,83 @@ class SherpaWakeEngine(
                     return a
                 }
 
-                val firstAr = openMic()
+                // v3.6.11: 이 세대의 AudioRecord 만 stop → release → 소유권 해제
+                fun releaseLocal(why: String) {
+                    val a = myAr
+                    val l = myLease
+                    myAr = null
+                    myLease = null
+                    if (a != null) {
+                        if (record === a) record = null
+                        try {
+                            if (a.recordingState == AudioRecord.RECORDSTATE_RECORDING) a.stop()
+                        } catch (t: Throwable) {
+                            // 무시
+                        }
+                        if (l != null) mic.markStopped(l.owner, l.generation)
+                        try {
+                            a.release()
+                        } catch (t: Throwable) {
+                            // 무시
+                        }
+                    } else if (l != null) {
+                        mic.markStopped(l.owner, l.generation)
+                    }
+                    if (l != null) {
+                        mic.release(l.owner, l.generation)
+                        LogBus.add("마이크", "입력 해제 — " + why + " · 세대=" + l.generation + " · " + mic.snapshot())
+                    }
+                }
+                releaseOwned = { why -> releaseLocal(why) }
+
+                /** v3.6.11: 소유권을 얻은 뒤에만 AudioRecord 를 연다 (이전 세대 release 완료를 작업 스레드에서 기다린다) */
+                fun openOwned(purpose: String): AudioRecord? {
+                    val lease = mic.acquire(MicOwner.KWS, SystemClock.elapsedRealtime(), 3000L)
+                    if (lease == null) {
+                        LogBus.add("마이크", "소유권 대기 시간 초과 — 호출어 대기 마이크를 열지 못했습니다 · " + mic.snapshot())
+                        return null
+                    }
+                    val a = openMic()
+                    if (a == null) {
+                        mic.release(lease.owner, lease.generation)
+                        return null
+                    }
+                    if (!running || session != mySession) {
+                        try {
+                            a.release()
+                        } catch (t: Throwable) {
+                            // 무시
+                        }
+                        mic.release(lease.owner, lease.generation)
+                        return null
+                    }
+                    myLease = lease
+                    myAr = a
+                    record = a
+                    a.startRecording()
+                    if (a.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
+                        LogBus.add("마이크", "입력 시작 실패 — 상태=" + a.recordingState + " · 세대=" + lease.generation)
+                        releaseOwned("시작 실패")
+                        return null
+                    }
+                    LogBus.add(
+                        "마이크",
+                        "입력 시작 — " + audioSourceLabel() + " 16kHz 모노 · 소유자=" + lease.owner.label +
+                            " · 세대=" + lease.generation + (if (purpose.isNotEmpty()) " · " + purpose else "") +
+                            " · " + mic.snapshot()
+                    )
+                    return a
+                }
+
+                val firstAr = openOwned("")
                 if (firstAr == null) {
+                    if (!running || session != mySession) return@Thread
                     reported = true
                     running = false
                     onError("마이크를 열 수 없어요 (다른 앱이 마이크를 쓰고 있거나 권한이 없어요)")
                     return@Thread
                 }
                 var ar: AudioRecord = firstAr
-                record = ar
-                LogBus.add("마이크", "입력 시작 — " + audioSourceLabel() + " 16kHz 모노")
                 LogBus.add(
                     "Sherpa",
                     "스트리밍 한국어 인식 엔진 시작 — " + SherpaModelManager.MODEL_NAME + " (int8) · 호출어 " +
@@ -264,7 +338,6 @@ class SherpaWakeEngine(
                         " · 기준 발화 ≥TV연동(꺼짐" + TV_OFF_MIN_RMS + "/켜짐" + TV_ON_MIN_RMS + "·현재 " + currentMinRms +
                         "·+" + fmt1(PARTIAL_INSTANT_MIN_DELTA_DB.toFloat()) + "dB) · 장문 최대 " + MAX_PARTIAL_WORDS + "단어"
                 )
-                ar.startRecording()
                 val frame = ShortArray(FRAME_SAMPLES)
 
                 // ── 전사(partial) 로그 상태 ──
@@ -570,32 +643,23 @@ class SherpaWakeEngine(
                                         "마이크",
                                         "소리 입력 0 지속 → 자동 재연결 시도 (" + zeroRetryAttempts + "/" + ZERO_MIC_MAX_ATTEMPTS + ")"
                                     )
-                                    record = null
-                                    try {
-                                        ar.stop()
-                                    } catch (t: Throwable) {
-                                        // 무시
-                                    }
-                                    try {
-                                        ar.release()
-                                    } catch (t: Throwable) {
-                                        // 무시
-                                    }
+                                    // v3.6.11: 이 세대만 stop → release → 소유권 해제 뒤 새 객체 (공유 record 미사용)
+                                    releaseOwned("입력 0 자동 재연결")
                                     try {
                                         Thread.sleep(MIC_REOPEN_PAUSE_MS)
                                     } catch (e: InterruptedException) {
                                         Thread.currentThread().interrupt()
                                     }
                                     if (!running || session != mySession) break
-                                    val fresh = openMic()
+                                    val fresh = openOwned(
+                                        "자동 재연결 " + zeroRetryAttempts + "/" + ZERO_MIC_MAX_ATTEMPTS
+                                    )
                                     if (fresh == null) {
                                         reported = true
                                         onError("마이크를 다시 열 수 없어요 (다른 앱이 마이크를 쓰고 있거나 권한이 없어요)")
                                         break
                                     }
                                     ar = fresh
-                                    record = fresh
-                                    fresh.startRecording()
                                     utterPeak = 0
                                     utterRmsMax = 0.0
                                     windowPeak = 0
@@ -639,18 +703,8 @@ class SherpaWakeEngine(
                 } catch (t: Throwable) {
                     // 무시
                 }
-                val ar = record
-                record = null
-                try {
-                    ar?.stop()
-                } catch (t: Throwable) {
-                    // 무시
-                }
-                try {
-                    ar?.release()
-                } catch (t: Throwable) {
-                    // 무시
-                }
+                // v3.6.11: 공유 필드 record 가 아니라 이 세대만의 myAr 만 stop/release + 소유권 해제
+                releaseOwned("호출어 대기 종료")
                 if (running && session == mySession && !reported) {
                     onError("호출어 스레드가 예기치 않게 멈췄어요")
                 }

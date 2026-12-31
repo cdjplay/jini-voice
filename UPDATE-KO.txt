@@ -1,3 +1,17 @@
+Jini 3.6.11 (versionCode 64) — 3.6.10-anti-echo 전체 포함 + 마이크 수명주기·복구 안정화 & Whisper 힌트 정리
+1) [P1 마이크 소유권] MicLifecycle.kt 신규(MicOwnership): 한 시점에 소유자 1명(동시 점유 0) · 세대(generation) 분리로 이전 세대의 늦은 release 무시 · stop(markStopped) 뒤 release 완료 후에만 다음 경로 진입. 호출어 대기(KWS)·Whisper 녹음·바지인 감시·구글 SpeechRecognizer·1.14 오프라인 캡처가 VoiceService 의 micOwnership 게이트 하나를 공유.
+   - SherpaKwsWakeEngine/SherpaWakeEngine 워커 finally 가 공유 필드 record 대신 이 세대의 myAr 만 stop/release(이전 세대가 새 세대 AudioRecord 를 해제하던 경쟁 제거). 1.14 캡처 복귀의 stop→400ms→startRecording 중복 재시작 제거. stop() join 800→150ms(메인 차단 최소화), 모델 해제(release) 때만 스레드 대기.
+   - Whisper 녹음: 원음이 메모리에 확보되면 업로드(최대 12초) 전에 AudioRecord 즉시 stop/release + 소유권 해제.
+   - 구글 SpeechRecognizer: 메인 스레드 대기 없이 50ms 간격 재확인(최대 1초) 뒤 소유권 획득.
+2) [P1 입력 0 복구] MicRecoveryPolicy·MicInputHealth: 완전 PCM 0(피크 0) vs 조용한 환경(피크>0) 구분 · read() ERROR_DEAD_OBJECT(-6) 즉시 객체 재생성 · API 29+ isClientSilenced() 시스템 무음이면 재생성 금지하고 회복만 감시 · 대화 종료 직후 KWS 복귀 실패에 한해 1차 1초 → 2차 2초 → 3차 4초 → 이후 기존 3/10/15초 … 최대 5회 유지 · 평소에는 기존 3/10/15초 그대로.
+   - 원인 분류 진단(토큰·원음 없음): 소유자/세대/활성 녹음 수/최대 동시/PCM피크/연속 0ms/getRecordingState()/isClientSilenced()/getRoutedDevice()/재연결 사유·성공/AudioRecordingCallback(녹음 앱 수·내 무음·내 입력 소스).
+3) [P1 Whisper 힌트 정리] WhisperHintPolicy: v3.6.10 정책(≤32자 키워드·≤40자 place_hint·메아리 26dB) 보존. dedupeKeywords(같은 낱말·부분 포함 반복 제거) · pickPlaceHintFromJson(query 와 필드 중복 결합 방지) · onReply(place_hint 와 서버 키워드 합치지 않음) · 실패 문구/실패 낱말(검색·결과·없어요·실패 등) 미유입.
+4) 버전 3.6.11 / versionCode 64 — app/build.gradle.kts · VoiceDiagnostic.kt(APP_VERSION).
+수정 파일: app/src/main/java/com/jini/voice/{MicLifecycle.kt(신규), SherpaKwsWakeEngine.kt, SherpaWakeEngine.kt, BargeInListener.kt, VoiceService.kt, WhisperHintPolicy.kt, VoiceDiagnostic.kt}, app/build.gradle.kts, README.md, UPDATE-KO.txt.
+검증: checks/MicLifecycleTest.kt(146 checks 신규) · checks/WhisperSttTest.kt(675 checks = 626 + 13부 49: 힌트 중복 제거·실패/오인식 미유입) · VoiceDiagnosticTest(380) · OnlineSttTest(99) · WakeWordGuardTest(478) · EndCommandTest(298) · SimpleGptTest(123) · ChimeTest(601) · Wake114Test(1,602,827) · QuietWakePolicyTest(125,078) ALL PASS · GitHub Actions assembleDebug · apksigner verify(고정 서명 3cb82c26…8ae0e8) · zipalign · dex ToneGenerator/AudioTrack/TONE_PROP_BEEP/MODE_STATIC 0건.
+미검증(실기기): 보조폰 실설치·덮어쓰기, 실제 마이크로 14:20:28 형 복귀 실측, 다른 앱 마이크 점유·시스템 무음 처리 시 동작. 기존 APK 삭제 금지(같은 고정 서명 키라 덮어쓰기 설치 가능).
+
+---
 Jini 3.6.10 anti-echo (versionCode 63) — 3.6.9-final 전체 포함 + Whisper 힌트 메아리·환각 루프 차단 (긴 AI 문장 힌트 → 짧은 키워드 · 저대비 잡음 차단 · 힌트 복창 드롭)
 기존 3.6.9-final(5790fa1) 위 1커밋. MediaPlayer + 캐시 WAV 호출음 · AnswerGuide 무지시문 · Whisper(Groq whisper-large-v3-turbo) · Whisper 여유 +220ms · Whisper VAD 무음 꼬리 차단(analyzeSpeech · evaluateSpeech) · Whisper 힌트 문맥 오염 방지(WhisperHintState) · 실패 응답 힌트 차단(ReplyStatus · place_hint) · 진단 표시 정확성 · no_speech 무음 판정 · 구글 STT → 오프라인 1.14 대체 · 1.14 호출어 KWS · StandbyGate 절전 · CommandEnd 무음 2초 · 바지인 0.120/2.0 · WakeWordGuard · EndCommandMatcher · GPT 사용 스위치 · 설정 '고정밀 음성인식 (Whisper, 권장)' 은 100% 그대로입니다.
 실사고(2026-12-31 13:53:06 ~ 13:54:39): "눈 예보" 답변(54자)이 힌트로 들어간 뒤 200ms 저대비 잡음(대비 18.6~20.0dB · 연속 140~160ms) 5턴이 Whisper 로 올라가 "눈을 감고" 로 환각됐고, 13:54:38 에는 AI 답변 100자 문장("눈을 감고 편안한 자세를 유지하며 방금 안내한 근육 이완법을 바로 시작해 보세요. …")을 Whisper 가 토씨 하나 안 틀리고 그대로 복창했습니다. 같은 시간 실제 발화 6턴은 대비 31.0~37.2dB 였습니다.

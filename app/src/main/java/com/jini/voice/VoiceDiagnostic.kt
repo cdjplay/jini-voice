@@ -22,7 +22,7 @@ data class DiagLine(val tag: String, val message: String)
  */
 object VoiceDiagnostic {
     /** 앱 버전 (app/build.gradle.kts versionName 과 같게 유지) */
-    const val APP_VERSION = "3.6.10-anti-echo"
+    const val APP_VERSION = "3.6.11"
 
     /** HOTFIX7+ 에서만 생기는 상세 진단 키 — 하나라도 있으면 상세 진단 지원 서버 */
     private val DETAILED_KEYS = arrayOf(
