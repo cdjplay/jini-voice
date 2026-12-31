@@ -22,6 +22,26 @@
 
 ---
 
+## v3.6.6-chime-2x 변경 (2026-12-31 · `versionCode 59`) — 호출 응답음 새 PCM 벨(1번 띵 · 2번 딩동 · 3번 딩동뎅 · 4번 끄기) · 소리 2배
+
+> v3.6.5-clean-prompt(`24c2d9b`) 전체가 그대로 들어 있습니다. `AnswerGuide` 무지시문(질문 원문만 전송) · Whisper(Groq `whisper-large-v3-turbo`) · `hasEnoughSpeech` · Whisper 여유 +220ms · `no_speech` 무음 판정 · 구글 STT → 오프라인 1.14 대체 · 1.14 호출어 KWS·`StandbyGate` 절전 · 바지인(0.120/2.0) · `CommandEnd` 무음 2초 · 쉼표 보존 · `WakeWordGuard` · `EndCommandMatcher` · 통합 `서버 주소` · `GPT 사용` 스위치 · 설정 '고정밀 음성인식 (Whisper, 권장)' 은 **무변경**입니다.
+> 주인님 요청: “호출 인식하면 신호음 이상함 / 소리는 지금보다 2배 키우고 / 1번 띵 2번 딩동 3번 딩동뎅 4번 끄기 / 이렇게 나오게 잘 수정해줘”
+
+- **① 새 PCM 벨 합성기 (`WakeChime.kt`)** — 삐 소리·낡은 2연타를 버리고 깨끗하고 따뜻한 벨 3종으로 교체. 설정 화면 순서·이름 그대로:
+  - **`1번 띵`** (`ding`) — E6 1318.5Hz 밝은 단음 벨, **220ms**
+  - **`2번 딩동`** (`dingdong` · 기본) — G5 784Hz → E5 659.25Hz 따뜻한 2음, **340ms**
+  - **`3번 딩동뎅`** (`dingdongdeng`) — C5 523.25Hz → E5 659.25Hz → G5 784Hz 경쾌한 3음, **460ms**
+  - **`4번 끄기`** (`off`) — 소리 없음, **0ms**
+  - 파형: 16-bit 모노 PCM 44100Hz · 사인 + 2배음(0.18) + 3배음(0.04) · 4ms 어택 · 지수 벨 감쇠 τ=120ms · 18ms 코사인 꼬리 페이드(마지막 샘플 정확히 0) → **클릭·팝 없음**.
+  - **2배 볼륨**: `FULL_VOLUME_PEAK = 0.92 FS` 위에 **tanh 소프트 리미터** — 볼륨 20~100(기본 **100**) → 구동 이득 20=0.45 … 80=1.08 … 100=1.16. **기존에 저장된 볼륨 80 도 구동 1.08 로 바로 큰 소리**. 실측(같은 볼륨 80): 최대 진폭 31,397(95.8% FS · v3.6.5 23,592=72% FS) · RMS 띵 13,684 / 딩동 12,837 / 딩동뎅 12,681 (v3.6.5 딩동 6,960 · 띵띵 5,327 대비 **1.82~2.57배**). 볼륨 100: 최대 진폭 32,499(99.2% FS · ±32767 하드 클리핑 0샘플) · RMS 13,453~14,468.
+  - **예전 저장값 이전**: `"beep"` → `"ding"`(1번 띵), `"tingting"` → `"dingdong"`(2번 딩동). `Settings.wakeChime()` 이 읽을 때 새 키로 1회 이전해 저장합니다.
+- **② 재생기 (`WakeChimePlayer.kt`)** — 모든 선택지가 같은 PCM 합성기 `AudioTrack`(USAGE_MEDIA · CONTENT_TYPE_SONIFICATION · MODE_STATIC · 44100Hz 모노)으로 재생. `USAGE_MEDIA` 는 TTS 와 같은 미디어 스트림이라 지니 목소리와 같은 스피커 볼륨으로 울립니다. `ToneGenerator(TONE_PROP_BEEP)` 는 **AudioTrack 초기화·재생이 실패했을 때만** 쓰는 최후의 대체(120ms)로만 남겼습니다. 설정의 **미리 듣기**도 같은 재생기를 써서 미리 듣기 = 호출 때 소리.
+- **③ 설정 화면 (`Settings.kt` · `SettingsActivity.kt` · `activity_settings.xml`)** — 라디오 버튼 `1번 띵` · `2번 딩동` · `3번 딩동뎅` · `4번 끄기` 순서, 기본 볼륨 100, 볼륨 슬라이더 20~100, 미리 듣기. `4번 끄기`에서 미리 듣기를 누르면 안내 토스트.
+- **④ 마이크 열기 지연 (`OnlineSttPolicy.kt`)** — 응답음이 마이크에 섞이지 않게 정확한 길이로 계산: 구글 STT = 응답음 길이 + 120ms (**띵 340 · 딩동 460 · 딩동뎅 580 · 끄기 120ms**), Whisper = 응답음 길이 + 220ms (**띵 440 · 딩동 560 · 딩동뎅 680 · 끄기 220ms**).
+- **⑤ 버전 3.6.6-chime-2x / versionCode 59** — `app/build.gradle.kts` · `VoiceDiagnostic.APP_VERSION`. 고정 서명 키(`3cb82c26…8ae0e8`) 그대로라 덮어쓰기 설치됩니다.
+
+검증: `checks/ChimeTest.kt` 전면 갱신(387 checks — 옵션 순서·문구·이전·길이·샘플 수·파형 품질·tanh 리미터·음 구조·마이크 지연·2배 볼륨) · `OnlineSttTest`(99) · `WhisperSttTest`(235) · `Wake114Test`(1,602,827) · `EndCommandTest`(298) · `SimpleGptTest`(123) · `VoiceDiagnosticTest`(269) · `WakeWordGuardTest`(478) · `QuietWakePolicyTest`(125,078) ALL PASS.
+
 ## v3.6.5-clean-prompt 변경 (2026-12-31 · `versionCode 58`) — 앱 지시문 완전 제거 (질문 원문만 전송)
 
 > v3.6.4-whisper-fix(`96ffe9d`) 전체가 그대로 들어 있습니다. Whisper(Groq `whisper-large-v3-turbo`) · `hasEnoughSpeech` 응답음 꼬리/무음 차단 · Whisper 여유 +220ms · `no_speech` 무음 판정 · 구글 STT → 오프라인 1.14 대체 · 1.14 호출어 KWS·`StandbyGate` 절전 · 바지인(0.120/2.0) · `CommandEnd` 무음 2초 · 쉼표 보존 · `WakeWordGuard` · `EndCommandMatcher` · 통합 `서버 주소` · `GPT 사용` 스위치 · 호출 응답음 4종·볼륨·미리 듣기는 **무변경**입니다.

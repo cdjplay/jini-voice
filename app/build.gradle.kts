@@ -49,8 +49,8 @@ android {
         applicationId = "com.jini.voice"
         minSdk = 26
         targetSdk = 34
-        versionCode = 58
-        versionName = "3.6.5-clean-prompt"
+        versionCode = 59
+        versionName = "3.6.6-chime-2x"
 
         // 갤럭시 S10+(arm64) + 구형 32비트 기기까지 커버하되 APK 용량은 줄입니다.
         ndk {

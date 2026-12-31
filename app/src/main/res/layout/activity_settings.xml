@@ -574,7 +574,7 @@
             android:layout_height="wrap_content"
             android:text="종료음 미리듣기" />
 
-        <!-- v3.5.6-chime: 호출 응답음(시작음) 선택 · 볼륨 · 미리 듣기 -->
+        <!-- v3.6.6-chime-2x: 호출 응답음(시작음) 선택 · 볼륨 · 미리 듣기 -->
         <TextView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
@@ -591,28 +591,28 @@
             android:orientation="vertical">
 
             <RadioButton
+                android:id="@+id/rbChimeDing"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="1번 띵" />
+
+            <RadioButton
                 android:id="@+id/rbChimeDingDong"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:text="딩동 (부드러운 2음)" />
+                android:text="2번 딩동" />
 
             <RadioButton
-                android:id="@+id/rbChimeTingTing"
+                android:id="@+id/rbChimeDingDongDeng"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:text="띵띵 (경쾌한 2음)" />
-
-            <RadioButton
-                android:id="@+id/rbChimeBeep"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:text="기존 단음 (삐)" />
+                android:text="3번 딩동뎅" />
 
             <RadioButton
                 android:id="@+id/rbChimeOff"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:text="끄기" />
+                android:text="4번 끄기" />
         </RadioGroup>
 
         <TextView
@@ -620,7 +620,7 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="8dp"
-            android:text="호출 응답음 볼륨: 80"
+            android:text="호출 응답음 볼륨: 100"
             android:textColor="@color/text_main"
             android:textSize="14sp" />
 
@@ -629,7 +629,7 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:max="80"
-            android:progress="60" />
+            android:progress="80" />
 
         <Button
             android:id="@+id/btnPreviewWakeChime"
@@ -640,7 +640,7 @@
         <TextView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:text="기본은 '딩동' · 볼륨 80이에요. 미리 듣기로 바로 확인해요."
+            android:text="기본은 '2번 딩동' · 볼륨 100이에요. 미리 듣기로 바로 확인해요."
             android:textColor="@color/text_muted"
             android:textSize="12sp" />
 

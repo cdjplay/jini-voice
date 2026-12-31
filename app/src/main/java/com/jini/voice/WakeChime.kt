@@ -3,123 +3,167 @@ package com.jini.voice
 import java.util.Locale
 import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.cos
 import kotlin.math.exp
 import kotlin.math.roundToInt
 import kotlin.math.sin
+import kotlin.math.tanh
 
 /**
- * v3.5.6-chime: 호출 응답음(시작음) 선택 · 볼륨 · 파형 합성 정책 (Android 의존 없음 · JVM 단위시험 가능).
+ * v3.6.6-chime-2x: 호출 응답음(시작음) 선택 · 볼륨 · PCM 파형 합성 정책 (Android 의존 없음 · JVM 단위시험 가능).
  *
- *  - dingdong (기본): "딩동 (부드러운 2음)" — G5 784Hz → E5 659Hz, 부드러운 사인 + 배음 엔벨로프, 260ms
- *  - tingting       : "띵띵 (경쾌한 2음)" — A5 880Hz 두 번(2연타), 짧고 또렷한 엔벨로프, 210ms
- *  - beep           : "기존 단음 (삐)" — ToneGenerator.TONE_PROP_BEEP 80ms (파형 합성 없음 · WakeChimePlayer 가 재생)
- *  - off            : "끄기" — 소리 없음
+ *  네 가지 선택지 — 설정 화면 순서·이름 그대로:
+ *   1. [OPTION_DING]         "1번 띵"       — E6 1318.5Hz 밝은 단음 벨, 220ms
+ *   2. [OPTION_DINGDONG]     "2번 딩동"     — G5 784Hz → E5 659.25Hz 따뜻한 2음, 340ms
+ *   3. [OPTION_DINGDONGDENG] "3번 딩동뎅"   — C5 523.25Hz → E5 659.25Hz → G5 784Hz 경쾌한 3음, 460ms
+ *   4. [OPTION_OFF]          "4번 끄기"     — 소리 없음, 0ms
  *
- *  파형은 16-bit PCM 모노(44100Hz)로 합성하며, 앞뒤를 0 에서 시작/종료하는 짧은 페이드로 감싸 클릭·팝이 없다.
- *  최대 진폭은 볼륨(20~100)에 정비례한다: peak = FULL_VOLUME_PEAK × volume / 100 (100 에서도 32767 미만 → 클리핑 없음).
+ *  - 파형: 16-bit 모노 PCM 44100Hz (AudioTrack). 사인 + 2배음(0.18) + 3배음(0.04), 4ms 어택,
+ *    지수 벨 감쇠(τ=120ms), 18ms 꼬리 페이드(코사인 · 마지막 샘플 정확히 0) → 클릭·팝 없음.
+ *  - 소리 크기(2배): FULL_VOLUME_PEAK(0.92 FS) 기준으로 tanh 소프트 리미터를 통과시켜
+ *    같은 볼륨 80 에서도 RMS 가 v3.6.5 응답음(띵띵 80: 5,327 · 딩동 80: 6,960)보다 약 1.8~2.6배로 커졌다.
+ *    볼륨(20~100 · 기본 100) → 구동 이득: 20=0.45 … 50=0.765 … 80=1.08 … 100=1.16 (최대 99.2% FS · 하드 클리핑 없음).
+ *    기존에 저장된 볼륨 80 도 그대로 큰 소리(구동 1.08)가 된다.
+ *  - 예전 저장값 이전: "beep"(기존 단음) → "ding"(1번 띵), "tingting"(띵띵) → "dingdong"(2번 딩동).
  */
 object WakeChime {
+    const val OPTION_DING = "ding"
     const val OPTION_DINGDONG = "dingdong"
-    const val OPTION_TINGTING = "tingting"
-    const val OPTION_BEEP = "beep"
+    const val OPTION_DINGDONGDENG = "dingdongdeng"
     const val OPTION_OFF = "off"
+
+    /** v3.5.6 예전 키 — v3.6.6 부터 normalizeOption 이 새 키로 자동 이전한다. */
+    const val LEGACY_OPTION_BEEP = "beep"
+    const val LEGACY_OPTION_TINGTING = "tingting"
+
     const val DEFAULT_OPTION = OPTION_DINGDONG
+
+    /** 설정 화면 라디오 버튼 순서 그대로 — 1번 띵 · 2번 딩동 · 3번 딩동뎅 · 4번 끄기 */
+    val OPTIONS: List<String> = listOf(OPTION_DING, OPTION_DINGDONG, OPTION_DINGDONGDENG, OPTION_OFF)
 
     const val VOLUME_MIN = 20
     const val VOLUME_MAX = 100
-    const val DEFAULT_VOLUME = 80
+    const val DEFAULT_VOLUME = 100
 
     const val SAMPLE_RATE = 44100
 
-    const val DINGDONG_DURATION_MS = 260
-    const val TINGTING_DURATION_MS = 210
-    const val BEEP_DURATION_MS = 80
+    const val DING_DURATION_MS = 220
+    const val DINGDONG_DURATION_MS = 340
+    const val DINGDONGDENG_DURATION_MS = 460
+    const val OFF_DURATION_MS = 0
 
-    /** 100% 볼륨에서의 최대 진폭 — Short.MAX_VALUE(32767)의 90% 라서 클리핑이 없다. */
-    const val FULL_VOLUME_PEAK: Double = 32767.0 * 0.90
+    /** 100% 볼륨(구동 1.0) 기준 최대 진폭 — Short.MAX_VALUE(32767)의 92% 라서 클리핑이 없다. */
+    const val FULL_VOLUME_PEAK: Double = 32767.0 * 0.92
 
-    // dingdong: G5 784Hz → E5 659Hz (부드러운 2음, 20ms 겹침)
-    private const val DING_FREQ_1 = 784.0
-    private const val DING_FREQ_2 = 659.25
-    private const val DING_NOTE_MS = 140.0
-    private const val DING_OVERLAP_START_MS = 120.0
-    private const val DING_ATTACK_MS = 6.0
-    private const val DING_RELEASE_MS = 12.0
-    private const val DING_TAU_MS = 46.0
-    private const val DING_H2 = 0.20
-    private const val DING_H3 = 0.06
+    // 음 높이 (Hz)
+    private const val NOTE_C5 = 523.25
+    private const val NOTE_E5 = 659.25
+    private const val NOTE_G5 = 783.99
+    private const val NOTE_E6 = 1318.51
 
-    // tingting: A5 880Hz 두 번 (경쾌한 2연타, 30ms 간격 · 90ms + 90ms = 210ms)
-    private const val TING_FREQ = 880.0
-    private const val TING_PULSE_MS = 90.0
-    private const val TING_PULSE2_START_MS = 120.0
-    private const val TING_ATTACK_MS = 2.0
-    private const val TING_RELEASE_MS = 8.0
-    private const val TING_TAU_MS = 26.0
-    private const val TING_H2 = 0.32
-    private const val TING_H3 = 0.14
-    private const val TING_PULSE2_GAIN = 0.92
+    // 음 하나의 모양 — 4ms 어택 · 지수 벨 감쇠 τ=120ms · 18ms 꼬리 페이드 · 2배음 0.18 · 3배음 0.04
+    private const val ATTACK_MS = 4.0
+    private const val DECAY_TAU_MS = 120.0
+    private const val TAIL_FADE_MS = 18.0
+    private const val HARMONIC_2 = 0.18
+    private const val HARMONIC_3 = 0.04
 
-    /** 잘못된 값이면 기본값(dingdong)으로 되돌린다. 앞뒤 공백·대문자는 정리한다. */
+    // 볼륨 → 구동 이득 (tanh 리미터 입력 배율). 구동 1.0 = FULL_VOLUME_PEAK, 80 = 1.08, 100 = 1.16.
+    private const val DRIVE_AT_MIN = 0.45
+    private const val DRIVE_AT_80 = 1.08
+    private const val DRIVE_AT_MAX = 1.16
+    private const val DRIVE_REF = 1.0
+
+    private const val NOTE_1_LENGTH_MS = 200.0
+    private const val DINGDONG_NOTE2_START_MS = 140.0
+    private const val DINGDONGDENG_NOTE2_START_MS = 130.0
+    private const val DINGDONGDENG_NOTE3_START_MS = 260.0
+
+    private class Note(val startMs: Double, val lengthMs: Double, val freq: Double)
+
+    /**
+     * 옵션 문자열을 정리한다. 앞뒤 공백·대문자는 정리하고, 예전 저장값은 새 키로 이전하며,
+     * 모르는 값·null·빈 문자열은 기본값(2번 딩동)으로 되돌린다.
+     *  - "beep"     → "ding"      (예전 "기존 단음 (삐)" → 1번 띵)
+     *  - "tingting" → "dingdong"  (예전 "띵띵 (경쾌한 2음)" → 2번 딩동)
+     */
     fun normalizeOption(value: String?): String {
         val v = value?.trim()?.lowercase(Locale.US) ?: return DEFAULT_OPTION
         return when (v) {
-            OPTION_DINGDONG, OPTION_TINGTING, OPTION_BEEP, OPTION_OFF -> v
+            OPTION_DING, OPTION_DINGDONG, OPTION_DINGDONGDENG, OPTION_OFF -> v
+            LEGACY_OPTION_BEEP -> OPTION_DING
+            LEGACY_OPTION_TINGTING -> OPTION_DINGDONG
             else -> DEFAULT_OPTION
         }
     }
 
-    /** 볼륨 20~100 범위로 맞춘다 (기본 80). */
+    /** 볼륨 20~100 범위로 맞춘다 (기본 100). */
     fun normalizeVolume(value: Int): Int = value.coerceIn(VOLUME_MIN, VOLUME_MAX)
 
-    /** 설정 화면·로그에 쓰는 이름 */
+    /** 설정 화면·로그에 쓰는 이름 — "1번 띵" · "2번 딩동" · "3번 딩동뎅" · "4번 끄기" */
     fun label(option: String): String = when (normalizeOption(option)) {
-        OPTION_TINGTING -> "띵띵 (경쾌한 2음)"
-        OPTION_BEEP -> "기존 단음 (삐)"
-        OPTION_OFF -> "끄기"
-        else -> "딩동 (부드러운 2음)"
+        OPTION_DING -> "1번 띵"
+        OPTION_DINGDONGDENG -> "3번 딩동뎅"
+        OPTION_OFF -> "4번 끄기"
+        else -> "2번 딩동"
     }
 
-    /** 소리 길이(ms) — off 는 0 */
+    /** 설정 화면 순서 그대로의 이름 목록 */
+    fun labels(): List<String> = OPTIONS.map { label(it) }
+
+    /** 소리 길이(ms) — 4번 끄기는 0 */
     fun durationMs(option: String): Int = when (normalizeOption(option)) {
+        OPTION_DING -> DING_DURATION_MS
         OPTION_DINGDONG -> DINGDONG_DURATION_MS
-        OPTION_TINGTING -> TINGTING_DURATION_MS
-        OPTION_BEEP -> BEEP_DURATION_MS
-        else -> 0
+        OPTION_DINGDONGDENG -> DINGDONGDENG_DURATION_MS
+        else -> OFF_DURATION_MS
     }
 
-    /** 44100Hz 기준 샘플 수 (off = 0) */
+    /** 44100Hz 기준 샘플 수 (4번 끄기 = 0) */
     fun samplesFor(option: String): Int = SAMPLE_RATE * durationMs(option) / 1000
 
     /**
-     * 합성 파형(double, 최대 진폭 = FULL_VOLUME_PEAK × volume/100).
-     * beep·off 는 파형 합성이 없으므로 빈 배열을 돌려준다.
+     * 볼륨(20~100) → 구동 이득(tanh 리미터 입력 배율).
+     *  - 20..80 : 0.45 → 1.08 선형 (기존 저장 80 도 곧바로 최대급 크기)
+     *  - 80..100: 1.08 → 1.16 (소프트 리미터로 조금 더 조여 RMS 를 더 올린다 · 최대 99.2% FS)
+     */
+    fun volumeDrive(volume: Int): Double {
+        val v = normalizeVolume(volume)
+        return if (v <= 80) {
+            DRIVE_AT_MIN + (v - VOLUME_MIN) * (DRIVE_AT_80 - DRIVE_AT_MIN) / (80 - VOLUME_MIN)
+        } else {
+            DRIVE_AT_80 + (v - 80) * (DRIVE_AT_MAX - DRIVE_AT_80) / (VOLUME_MAX - 80)
+        }
+    }
+
+    /**
+     * 합성 파형(double, Short 범위 ±32767 스케일).
+     *  - 원 파형을 최대 진폭 1.0 으로 맞춘 뒤 tanh 소프트 리미터로 FULL_VOLUME_PEAK 기준에 맞춰 키운다.
+     *    y = (FULL_VOLUME_PEAK / tanh(1.0)) × tanh(drive × x)
+     *  - 4번 끄기는 빈 배열.
      */
     fun render(option: String, volume: Int): DoubleArray {
         val opt = normalizeOption(option)
-        val vol = normalizeVolume(volume)
-        val raw = when (opt) {
-            OPTION_DINGDONG -> renderDingDong()
-            OPTION_TINGTING -> renderTingTing()
-            else -> return DoubleArray(0)
-        }
-        if (raw.isEmpty()) return raw
+        val raw = renderRaw(opt)
+        if (raw.isEmpty()) return DoubleArray(0)
         var peak = 0.0
         for (v in raw) {
             val a = abs(v)
             if (a.isFinite() && a > peak) peak = a
         }
         if (!(peak > 0.0) || !peak.isFinite()) return DoubleArray(raw.size)
-        val scale = FULL_VOLUME_PEAK * (vol / 100.0) / peak
-        val limit = FULL_VOLUME_PEAK
+        val drive = volumeDrive(volume)
+        val scale = FULL_VOLUME_PEAK / tanh(DRIVE_REF)
+        val limit = 32767.0
         for (i in raw.indices) {
-            val s = raw[i] * scale
+            val x = raw[i] / peak
+            val s = scale * tanh(drive * x)
             raw[i] = if (s.isFinite()) s.coerceIn(-limit, limit) else 0.0
         }
         return raw
     }
 
-    /** AudioTrack 에 쓰는 16-bit PCM 모노(44100Hz). beep·off 는 빈 배열. */
+    /** AudioTrack 에 쓰는 16-bit PCM 모노(44100Hz). 4번 끄기는 빈 배열. */
     fun synthesize(option: String, volume: Int): ShortArray {
         val rendered = render(option, volume)
         if (rendered.isEmpty()) return ShortArray(0)
@@ -132,29 +176,32 @@ object WakeChime {
         return out
     }
 
-    private fun renderDingDong(): DoubleArray {
-        val out = DoubleArray(samplesForMs(DINGDONG_DURATION_MS))
-        addNote(
-            out, startMs = 0.0, lengthMs = DING_NOTE_MS, freq = DING_FREQ_1, gain = 1.0,
-            attackMs = DING_ATTACK_MS, releaseMs = DING_RELEASE_MS, tauMs = DING_TAU_MS, h2 = DING_H2, h3 = DING_H3
+    private fun renderRaw(opt: String): DoubleArray = when (opt) {
+        OPTION_DING -> renderNotes(
+            samplesForMs(DING_DURATION_MS),
+            arrayOf(Note(0.0, DING_DURATION_MS.toDouble(), NOTE_E6))
         )
-        addNote(
-            out, startMs = DING_OVERLAP_START_MS, lengthMs = DING_NOTE_MS, freq = DING_FREQ_2, gain = 1.0,
-            attackMs = DING_ATTACK_MS, releaseMs = DING_RELEASE_MS + 2.0, tauMs = DING_TAU_MS + 4.0, h2 = DING_H2, h3 = DING_H3
+        OPTION_DINGDONG -> renderNotes(
+            samplesForMs(DINGDONG_DURATION_MS),
+            arrayOf(
+                Note(0.0, NOTE_1_LENGTH_MS, NOTE_G5),
+                Note(DINGDONG_NOTE2_START_MS, NOTE_1_LENGTH_MS, NOTE_E5)
+            )
         )
-        return out
+        OPTION_DINGDONGDENG -> renderNotes(
+            samplesForMs(DINGDONGDENG_DURATION_MS),
+            arrayOf(
+                Note(0.0, NOTE_1_LENGTH_MS, NOTE_C5),
+                Note(DINGDONGDENG_NOTE2_START_MS, NOTE_1_LENGTH_MS, NOTE_E5),
+                Note(DINGDONGDENG_NOTE3_START_MS, NOTE_1_LENGTH_MS, NOTE_G5)
+            )
+        )
+        else -> DoubleArray(0)
     }
 
-    private fun renderTingTing(): DoubleArray {
-        val out = DoubleArray(samplesForMs(TINGTING_DURATION_MS))
-        addNote(
-            out, startMs = 0.0, lengthMs = TING_PULSE_MS, freq = TING_FREQ, gain = 1.0,
-            attackMs = TING_ATTACK_MS, releaseMs = TING_RELEASE_MS, tauMs = TING_TAU_MS, h2 = TING_H2, h3 = TING_H3
-        )
-        addNote(
-            out, startMs = TING_PULSE2_START_MS, lengthMs = TING_PULSE_MS, freq = TING_FREQ, gain = TING_PULSE2_GAIN,
-            attackMs = TING_ATTACK_MS, releaseMs = TING_RELEASE_MS, tauMs = TING_TAU_MS, h2 = TING_H2, h3 = TING_H3
-        )
+    private fun renderNotes(totalSamples: Int, notes: Array<Note>): DoubleArray {
+        val out = DoubleArray(totalSamples)
+        for (n in notes) addNote(out, n.startMs, n.lengthMs, n.freq)
         return out
     }
 
@@ -162,31 +209,28 @@ object WakeChime {
 
     /**
      * 사인 + 2·3배음을 한 음으로 더한다.
-     *  - attack: 시작 0 → 1 선형 (첫 샘플 정확히 0)
-     *  - release: 끝 1 → 0 선형 (마지막 샘플 정확히 0)
-     *  - decay: exp(-t/tau) 로 자연스럽게 사그라듦
+     *  - attack: 첫 4ms 0 → 1 선형 (첫 샘플 정확히 0)
+     *  - decay : exp(-t/τ) 벨 감쇠 (τ=120ms · 따뜻하게 이어지는 여운)
+     *  - tail  : 마지막 18ms 를 코사인으로 0 에 부드럽게 닿게 (마지막 샘플 정확히 0 · 클릭·팝 없음)
      */
-    private fun addNote(
-        out: DoubleArray, startMs: Double, lengthMs: Double, freq: Double, gain: Double,
-        attackMs: Double, releaseMs: Double, tauMs: Double, h2: Double, h3: Double
-    ) {
+    private fun addNote(out: DoubleArray, startMs: Double, lengthMs: Double, freq: Double) {
         val start = (startMs * SAMPLE_RATE / 1000.0).roundToInt()
         val len = (lengthMs * SAMPLE_RATE / 1000.0).roundToInt()
         if (len <= 2) return
-        val attackSamples = Math.max(1, (attackMs * SAMPLE_RATE / 1000.0).roundToInt())
-        val releaseSamples = Math.max(1, (releaseMs * SAMPLE_RATE / 1000.0).roundToInt())
-        val norm = 1.0 / (1.0 + h2 + h3)
+        val attackSamples = Math.max(1, (ATTACK_MS * SAMPLE_RATE / 1000.0).roundToInt())
+        val tailSamples = Math.max(1, (TAIL_FADE_MS * SAMPLE_RATE / 1000.0).roundToInt())
+        val norm = 1.0 / (1.0 + HARMONIC_2 + HARMONIC_3)
         for (i in 0 until len) {
             val idx = start + i
             if (idx < 0 || idx >= out.size) continue
             val attack = if (i >= attackSamples) 1.0 else i.toDouble() / attackSamples
             val rem = len - 1 - i
-            val release = if (rem >= releaseSamples) 1.0 else rem.toDouble() / releaseSamples
-            val tMs = (i * 1000.0) / SAMPLE_RATE
-            val env = attack * release * exp(-tMs / tauMs)
+            val tail = if (rem >= tailSamples) 1.0 else 0.5 - 0.5 * cos(PI * rem / tailSamples)
+            val tMs = i * 1000.0 / SAMPLE_RATE
+            val env = attack * tail * exp(-tMs / DECAY_TAU_MS)
             val w = 2.0 * PI * freq * i / SAMPLE_RATE
-            val wave = (sin(w) + h2 * sin(2.0 * w) + h3 * sin(3.0 * w)) * norm
-            out[idx] += wave * env * gain
+            val wave = (sin(w) + HARMONIC_2 * sin(2.0 * w) + HARMONIC_3 * sin(3.0 * w)) * norm
+            out[idx] += wave * env
         }
     }
 }

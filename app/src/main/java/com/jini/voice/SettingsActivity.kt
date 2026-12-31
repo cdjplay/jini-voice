@@ -90,11 +90,11 @@ class SettingsActivity : AppCompatActivity() {
     private lateinit var etExternalUrl: EditText
     private lateinit var tvAutoUrlStatus: TextView
 
-    // v3.5.6-chime: 호출 응답음 (딩동/띵띵/기존 단음/끄기 · 볼륨 20~100 · 미리 듣기)
+    // v3.6.6-chime-2x: 호출 응답음 (1번 띵 / 2번 딩동 / 3번 딩동뎅 / 4번 끄기 · 볼륨 20~100 · 미리 듣기)
     private lateinit var rgWakeChime: RadioGroup
+    private lateinit var rbChimeDing: RadioButton
     private lateinit var rbChimeDingDong: RadioButton
-    private lateinit var rbChimeTingTing: RadioButton
-    private lateinit var rbChimeBeep: RadioButton
+    private lateinit var rbChimeDingDongDeng: RadioButton
     private lateinit var rbChimeOff: RadioButton
     private lateinit var tvWakeChimeVolume: TextView
     private lateinit var sbWakeChimeVolume: SeekBar
@@ -189,9 +189,9 @@ class SettingsActivity : AppCompatActivity() {
         tvAutoUrlStatus = findViewById(R.id.tvAutoUrlStatus)
 
         rgWakeChime = findViewById(R.id.rgWakeChime)
+        rbChimeDing = findViewById(R.id.rbChimeDing)
         rbChimeDingDong = findViewById(R.id.rbChimeDingDong)
-        rbChimeTingTing = findViewById(R.id.rbChimeTingTing)
-        rbChimeBeep = findViewById(R.id.rbChimeBeep)
+        rbChimeDingDongDeng = findViewById(R.id.rbChimeDingDongDeng)
         rbChimeOff = findViewById(R.id.rbChimeOff)
         tvWakeChimeVolume = findViewById(R.id.tvWakeChimeVolume)
         sbWakeChimeVolume = findViewById(R.id.sbWakeChimeVolume)
@@ -247,10 +247,10 @@ class SettingsActivity : AppCompatActivity() {
         etInternalUrl.setText(Settings.internalUrl(this))
         etExternalUrl.setText(Settings.externalUrl(this))
         updateAutoUrlStatus()
-        // v3.5.6-chime: 호출 응답음 · 볼륨 (20~100 → SeekBar 0~80)
+        // v3.6.6-chime-2x: 호출 응답음 · 볼륨 (20~100 → SeekBar 0~80)
         when (Settings.wakeChime(this)) {
-            Settings.WAKE_CHIME_TINGTING -> rbChimeTingTing.isChecked = true
-            Settings.WAKE_CHIME_BEEP -> rbChimeBeep.isChecked = true
+            Settings.WAKE_CHIME_DING -> rbChimeDing.isChecked = true
+            Settings.WAKE_CHIME_DINGDONGDENG -> rbChimeDingDongDeng.isChecked = true
             Settings.WAKE_CHIME_OFF -> rbChimeOff.isChecked = true
             else -> rbChimeDingDong.isChecked = true
         }
@@ -452,12 +452,12 @@ class SettingsActivity : AppCompatActivity() {
             }
         }
 
-        // ── v3.5.6-chime: 호출 응답음 선택 · 볼륨 · 미리 듣기 ──
+        // ── v3.6.6-chime-2x: 호출 응답음 선택 · 볼륨 · 미리 듣기 ──
         rgWakeChime.setOnCheckedChangeListener { _, checkedId ->
             if (!loading) {
                 val value = when (checkedId) {
-                    R.id.rbChimeTingTing -> Settings.WAKE_CHIME_TINGTING
-                    R.id.rbChimeBeep -> Settings.WAKE_CHIME_BEEP
+                    R.id.rbChimeDing -> Settings.WAKE_CHIME_DING
+                    R.id.rbChimeDingDongDeng -> Settings.WAKE_CHIME_DINGDONGDENG
                     R.id.rbChimeOff -> Settings.WAKE_CHIME_OFF
                     else -> Settings.WAKE_CHIME_DINGDONG
                 }
@@ -497,11 +497,11 @@ class SettingsActivity : AppCompatActivity() {
         }
     }
 
-    /** v3.5.6-chime: 설정 화면에서 호출 응답음을 바로 들어 본다 (지니야 하지 않아도 됨) */
+    /** v3.6.6-chime-2x: 설정 화면에서 호출 응답음을 바로 들어 본다 (지니야 하지 않아도 됨) — 호출 때와 같은 PCM 합성기 */
     private fun previewWakeChime() {
         val option = Settings.wakeChime(this)
         if (option == Settings.WAKE_CHIME_OFF) {
-            Toast.makeText(this, "호출 응답음이 '끄기'로 되어 있어요", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "호출 응답음이 '4번 끄기'로 되어 있어요", Toast.LENGTH_SHORT).show()
             return
         }
         val played = runCatching { WakeChimePlayer.play(option, Settings.wakeChimeVolume(this)) }.getOrDefault(false)
@@ -527,7 +527,7 @@ class SettingsActivity : AppCompatActivity() {
         tvTtsRate.text = "TTS 속도: " + String.format(Locale.US, "%.1f", 0.5f + sbTtsRate.progress * 0.1f) + "배"
         // v1.8: 실시간 라벨 — TV 대비 데시벨 기준: +6.5dB
         tvDbGateDelta.text = "TV 대비 데시벨 기준: +" + String.format(Locale.US, "%.1f", 2.0f + sbDbGateDelta.progress * 0.5f) + "dB"
-        // v3.5.6-chime: 호출 응답음 볼륨 라벨 (20~100)
+        // v3.6.6-chime-2x: 호출 응답음 볼륨 라벨 (20~100)
         tvWakeChimeVolume.text = "호출 응답음 볼륨: " + (Settings.WAKE_CHIME_VOLUME_MIN + sbWakeChimeVolume.progress)
     }
 

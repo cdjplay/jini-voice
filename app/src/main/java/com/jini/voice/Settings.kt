@@ -84,15 +84,15 @@ object Settings {
     /** 자동 주소 전환(내부 LAN ↔ 외부 DuckDNS) — v3.5.8부터 항상 켜짐 (설정 스위치 없음 · 예전에 꺼 둔 값이 있어도 항상 자동) */
     const val DEFAULT_AUTO_URL_ENABLED = AutoUrlPolicy.DEFAULT_AUTO_URL_ENABLED
 
-    // ── v3.5.6-chime: 호출 응답음(시작음) 선택 · 볼륨 ──
-    /** 호출 응답음 종류 — dingdong(기본) / tingting / beep(기존 단음) / off(끄기) */
+    // ── v3.6.6-chime-2x: 호출 응답음(시작음) 선택 · 볼륨 ──
+    /** 호출 응답음 종류 — ding(1번 띵) / dingdong(2번 딩동 · 기본) / dingdongdeng(3번 딩동뎅) / off(4번 끄기) */
+    const val WAKE_CHIME_DING = WakeChime.OPTION_DING
     const val WAKE_CHIME_DINGDONG = WakeChime.OPTION_DINGDONG
-    const val WAKE_CHIME_TINGTING = WakeChime.OPTION_TINGTING
-    const val WAKE_CHIME_BEEP = WakeChime.OPTION_BEEP
+    const val WAKE_CHIME_DINGDONGDENG = WakeChime.OPTION_DINGDONGDENG
     const val WAKE_CHIME_OFF = WakeChime.OPTION_OFF
     const val DEFAULT_WAKE_CHIME = WakeChime.DEFAULT_OPTION
 
-    /** 호출 응답음 볼륨 — 20~100, 기본 80 (기존 ToneGenerator 45 보다 크게) */
+    /** 호출 응답음 볼륨 — 20~100, 기본 100 (저장된 80 도 구동 1.08 로 바로 크게 울린다) */
     const val WAKE_CHIME_VOLUME_MIN = WakeChime.VOLUME_MIN
     const val WAKE_CHIME_VOLUME_MAX = WakeChime.VOLUME_MAX
     const val DEFAULT_WAKE_CHIME_VOLUME = WakeChime.DEFAULT_VOLUME
@@ -373,15 +373,23 @@ object Settings {
         sp(context).edit().putBoolean("barge_in_enabled", value).apply()
     }
 
-    /** v3.5.6-chime: 호출 응답음 종류 (dingdong 기본 · tingting · beep · off) — 잘못된 값은 dingdong 으로 정리 */
-    fun wakeChime(context: Context): String =
-        WakeChime.normalizeOption(sp(context).getString("wake_chime", DEFAULT_WAKE_CHIME))
+    /**
+     * v3.6.6-chime-2x: 호출 응답음 종류 (dingdong 기본 · ding · dingdongdeng · off) — 잘못된 값은 dingdong 으로 정리.
+     * 예전 저장값("beep" → "ding" · "tingting" → "dingdong")은 읽을 때 새 키로 1회 이전해 저장한다.
+     */
+    fun wakeChime(context: Context): String {
+        val prefs = sp(context)
+        val raw = prefs.getString("wake_chime", DEFAULT_WAKE_CHIME)
+        val normalized = WakeChime.normalizeOption(raw)
+        if (normalized != raw) prefs.edit().putString("wake_chime", normalized).apply()
+        return normalized
+    }
 
     fun setWakeChime(context: Context, value: String) {
         sp(context).edit().putString("wake_chime", WakeChime.normalizeOption(value)).apply()
     }
 
-    /** v3.5.6-chime: 호출 응답음 볼륨 (20~100 · 기본 80) */
+    /** v3.6.6-chime-2x: 호출 응답음 볼륨 (20~100 · 기본 100) */
     fun wakeChimeVolume(context: Context): Int =
         WakeChime.normalizeVolume(sp(context).getInt("wake_chime_volume", DEFAULT_WAKE_CHIME_VOLUME))
 
@@ -389,7 +397,7 @@ object Settings {
         sp(context).edit().putInt("wake_chime_volume", WakeChime.normalizeVolume(value)).apply()
     }
 
-    /** v3.5.6-chime: 호출 응답음 이름 (설정 화면 · 로그) */
+    /** 호출 응답음 이름 (설정 화면 · 로그) — "1번 띵" · "2번 딩동" · "3번 딩동뎅" · "4번 끄기" */
     fun wakeChimeLabel(value: String): String = WakeChime.label(value)
 
     /**

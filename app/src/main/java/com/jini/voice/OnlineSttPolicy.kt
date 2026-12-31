@@ -36,15 +36,19 @@ object OnlineSttPolicy {
     fun useOffline114Capture(onlineStt: Boolean, offlineModelReady: Boolean): Boolean =
         !onlineStt && offlineModelReady
 
-    /** 호출 응답음이 끝난 뒤 마이크를 열 때까지 기다릴 시간 (ms) — 응답음 길이 + 120ms 여유 (꺼짐·재생 실패면 120ms) */
+    /**
+     * v3.6.6-chime-2x: 호출 응답음이 끝난 뒤 마이크를 열 때까지 기다릴 시간 (ms) — 응답음 길이 + 120ms 여유 (꺼짐·재생 실패면 120ms).
+     * 1번 띵 220+120=340 · 2번 딩동 340+120=460 · 3번 딩동뎅 460+120=580 · 4번 끄기 120
+     */
     fun micOpenDelayMs(chimeOption: String, chimePlayed: Boolean): Long {
         val chimeMs = if (chimePlayed) WakeChime.durationMs(chimeOption).toLong() else 0L
         return chimeMs + MIC_GUARD_MS
     }
 
     /**
-     * v3.6.4-whisper-fix: Whisper 경로에서 호출 응답음이 끝난 뒤 마이크를 열 때까지 (ms) — 응답음 길이 + 220ms 여유
+     * v3.6.4-whisper-fix · v3.6.6-chime-2x: Whisper 경로에서 호출 응답음이 끝난 뒤 마이크를 열 때까지 (ms) — 응답음 길이 + 220ms 여유
      * (꺼짐·재생 실패면 220ms). 응답음 꼬리가 Whisper 입력에 섮이는 것을 막는다.
+     * 1번 띵 220+220=440 · 2번 딩동 340+220=560 · 3번 딩동뎅 460+220=680 · 4번 끄기 220
      */
     fun whisperMicOpenDelayMs(chimeOption: String, chimePlayed: Boolean): Long {
         val chimeMs = if (chimePlayed) WakeChime.durationMs(chimeOption).toLong() else 0L

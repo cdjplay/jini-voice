@@ -11,12 +11,14 @@ import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * v3.5.6-chime: 호출 응답음 실제 재생기.
+ * v3.6.6-chime-2x: 호출 응답음 실제 재생기.
  *
- *  - dingdong / tingting : [WakeChime.synthesize] 로 만든 PCM 을 AudioTrack(USAGE_MEDIA · CONTENT_TYPE_SONIFICATION ·
- *                          MODE_STATIC · 44100Hz 모노)으로 재생. 재생은 짧은 길이(260/210ms) 그대로 끝까지 나온다.
- *  - beep                : 기존과 같은 ToneGenerator(STREAM_MUSIC, 볼륨) 의 TONE_PROP_BEEP (80ms).
- *  - off                 : 아무 소리도 내지 않는다.
+ *  - 1번 띵 / 2번 딩동 / 3번 딩동뎅 : [WakeChime.synthesize] 로 만든 PCM(16-bit 모노 · 44100Hz)을
+ *    AudioTrack(USAGE_MEDIA · CONTENT_TYPE_SONIFICATION · MODE_STATIC)으로 끝까지 재생한다.
+ *    USAGE_MEDIA 는 지니 TTS 와 같은 스트림이라, 지니 목소리가 들리는 스피커 볼륨 그대로 응답음이 난다.
+ *  - 4번 끄기 : 아무 소리도 내지 않는다.
+ *  - ToneGenerator 는 AudioTrack 초기화·재생이 실패했을 때만 쓰는 최후의 대체(짧은 TONE_PROP_BEEP)로만 남긴다.
+ *    (v3.6.5 처럼 beep 선택지를 ToneGenerator 로 재생하지 않는다 — 모든 선택지가 같은 PCM 합성기를 쓴다.)
  *
  *  메인 스레드를 막지 않는다 — AudioTrack/ToneGenerator 생성·쓰기·재생은 단일 작업 스레드에서 하고,
  *  재생이 끝나면(길이 + 여유 180ms) 메인 Handler 가 반드시 release 한다.
@@ -36,6 +38,9 @@ object WakeChimePlayer {
 
     private const val RELEASE_MARGIN_MS = 180L
 
+    /** AudioTrack 이 실패했을 때만 쓰는 최후의 ToneGenerator 대체음 길이(ms) */
+    private const val FALLBACK_TONE_MS = 120
+
     /**
      * 호출 응답음 재생 요청 (어느 스레드에서 불러도 된다 — 보통 메인).
      * @return 실제 재생을 요청했으면 true. 끄기(off)이거나 요청이 무시되면 false.
@@ -54,37 +59,40 @@ object WakeChimePlayer {
             if (generation.get() != myGen) return@execute
             var started = false
             try {
-                if (opt == WakeChime.OPTION_BEEP) {
-                    val t = ToneGenerator(AudioManager.STREAM_MUSIC, vol)
-                    val accepted = synchronized(lock) {
-                        if (generation.get() != myGen) false else { tone = t; true }
+                val pcm = WakeChime.synthesize(opt, vol)
+                if (pcm.isNotEmpty()) {
+                    val built = buildTrack(pcm)
+                    if (built != null) {
+                        val accepted = synchronized(lock) {
+                            if (generation.get() != myGen) false else {
+                                track = built
+                                true
+                            }
+                        }
+                        if (!accepted) {
+                            runCatching { built.release() }
+                            return@execute
+                        }
+                        started = runCatching { built.play() }.isSuccess
+                        if (!started) {
+                            // play() 실패 → 잡고 있던 AudioTrack 을 바로 정리하고 최후 대체로 넘어간다
+                            synchronized(lock) { if (track === built) track = null }
+                            runCatching { built.release() }
+                        }
                     }
-                    if (!accepted) {
-                        runCatching { t.release() }
-                        return@execute
-                    }
-                    started = runCatching {
-                        t.startTone(ToneGenerator.TONE_PROP_BEEP, WakeChime.BEEP_DURATION_MS)
-                    }.getOrDefault(false)
-                } else {
-                    val pcm = WakeChime.synthesize(opt, vol)
-                    if (pcm.isEmpty()) return@execute
-                    val built = buildTrack(pcm) ?: return@execute
-                    val accepted = synchronized(lock) {
-                        if (generation.get() != myGen) false else { track = built; true }
-                    }
-                    if (!accepted) {
-                        runCatching { built.release() }
-                        return@execute
-                    }
-                    started = runCatching { built.play() }.isSuccess
                 }
             } catch (t: Throwable) {
-                // 오디오 출력 없음 · 다른 앱 독점 · 기기 오류 → 조용히 무시
+                // 오디오 출력 없음 · 다른 앱 독점 · 기기 오류 → 최후 대체(ToneGenerator)로 시도
                 started = false
             }
+            var usedMs = duration
+            if (!started) {
+                // 최후의 수단 — AudioTrack 초기화·재생 실패 시에만 ToneGenerator(조용히 실패하면 소리 없음)
+                started = startToneFallback(myGen, vol)
+                if (started) usedMs = FALLBACK_TONE_MS
+            }
             if (started) {
-                scheduleRelease(myGen, duration + RELEASE_MARGIN_MS)
+                scheduleRelease(myGen, usedMs + RELEASE_MARGIN_MS)
             } else {
                 // 시작하지 못했으면 잡고 있던 자원을 바로 정리한다
                 releaseIfGeneration(myGen)
@@ -97,6 +105,26 @@ object WakeChimePlayer {
     fun cancel() {
         generation.incrementAndGet()
         stopAndReleaseCurrent()
+    }
+
+    /** 최후의 수단 — AudioTrack 이 안 될 때만 ToneGenerator 로 짧은 삐 소리를 낸다. */
+    private fun startToneFallback(myGen: Int, volume: Int): Boolean {
+        return try {
+            val t = ToneGenerator(AudioManager.STREAM_MUSIC, volume.coerceIn(0, 100))
+            val accepted = synchronized(lock) {
+                if (generation.get() != myGen) false else {
+                    tone = t
+                    true
+                }
+            }
+            if (!accepted) {
+                runCatching { t.release() }
+                return false
+            }
+            runCatching { t.startTone(ToneGenerator.TONE_PROP_BEEP, FALLBACK_TONE_MS) }.getOrDefault(false)
+        } catch (t: Throwable) {
+            false
+        }
     }
 
     private fun buildTrack(pcm: ShortArray): AudioTrack? {
