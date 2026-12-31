@@ -73,6 +73,20 @@ class VoiceService : Service() {
             sp.speak(text, rate, onDone)
             return true
         }
+        /**
+         * v3.6.16-typing-priority: 글자 질문 전송 시 진행 중인 음성 대화(듣기·생각·말하기·바지인·Whisper·온라인 STT)를
+         * 즉시 중단하고 글자 질문이 미디어를 우선 확보한다 (메인 스레드에서만 호출).
+         *  - 첨부 처리 등 다른 소유자가 미디어를 쥐고 있으면 아무것도 바꾸지 않고 false.
+         *  - 이전 글자 질문(낭독 중)이 쥔 점유는 그대로 이어받아 중간에 호출어 대기가 끼어들지 않는다.
+         */
+        fun preemptForTypedQuestion(owner: Any): Boolean {
+            if (!TypedPriorityPolicy.canTakeOverMedia(mediaOwner, owner)) return false
+            val v = currentService
+            if (mediaOwner !== owner) mediaOwner = owner
+            v?.preemptVoiceForTyped()
+            v?.stopWakeForIdle()
+            return true
+        }
         const val ACTION_START = "com.jini.voice.action.START"
         const val ACTION_STOP = "com.jini.voice.action.STOP"
         const val ACTION_TALK_NOW = "com.jini.voice.action.TALK_NOW"
@@ -684,6 +698,47 @@ class VoiceService : Service() {
     // ───────────────────────────── 대화 루프 ─────────────────────────────
 
     private fun isTurnActive(gen: Int): Boolean = running && !paused && conversation && gen == turnGen
+
+    /**
+     * v3.6.16-typing-priority: 글자 질문이 시작될 때 진행 중인 음성 대화를 즉시 중단한다 (메인 스레드).
+     * 세대(turnGen·requestSeq·whisperGen)를 모두 올려 늦게 도착한 음성 응답·Whisper 결과·TTS 완료 콜백·
+     * 지연 듣기를 무효화하고, 마이크(Whisper·구글 인식·바지인)와 낭독·종료음을 정리한다.
+     * Whisper 녹음 스레드는 자기 세대 소유권을 finally 에서 스스로 반납한다(강제 해제·중복 해제 없음).
+     */
+    private fun preemptVoiceForTyped() {
+        val wasConversation = conversation
+        val inv = TypedPriorityPolicy.invalidate(turnGen, requestSeq, whisperGen)
+        turnGen = inv.turnGen
+        requestSeq = inv.requestSeq
+        whisperGen = inv.whisperGen
+        conversation = false
+        captureConversation = false
+        listeningActive = false
+        offlineFallbackArmed = false
+        silenceRetries = 0
+        wakeRetries = 0
+        fragmentRetries = 0
+        applyHintDecision(hintState.reset("글자 질문 우선"))
+        stopBargeIn()
+        cancelRecognitionTimeout()
+        cancelWakeRetry()
+        main.removeCallbacks(wakeStableCheck)
+        destroyRecognizer()
+        try {
+            speaker?.stopSpeaking()
+        } catch (t: Throwable) {
+            // 무시
+        }
+        try {
+            speaker?.stopEndSound()
+        } catch (t: Throwable) {
+            // 무시
+        }
+        hideOverlay()
+        LiveTranscriptBus.clear()
+        if (running) setPhase(VoicePhase.IDLE, "글자 질문 처리 중…")
+        if (wasConversation) LogBus.add("대화", "글자 질문 우선 — 진행 중인 음성 대화를 중단합니다")
+    }
 
     private fun beginConversation() {
         if(mediaOwner!=null) return
@@ -1491,7 +1546,8 @@ class VoiceService : Service() {
             val presentation = runCatching { AnswerGuide.answer(text,reply.text) }
                 .getOrElse { arrayOf(reply.text,reply.text) }
             main.post {
-                if (seq != requestSeq || !isTurnActive(gen)) return@post
+                // v3.6.16-typing-priority: 글자 질문이 음성 대화를 중단했으면 늦게 온 음성 응답은 버린다
+                if (!TypedPriorityPolicy.isVoiceReplyCurrent(seq, gen, requestSeq, turnGen, running, paused, conversation)) return@post
                 if (reply.error.isNotEmpty()) {
                     // v3.6.8-context-vad: 통신 오류는 직전 정상 힌트를 덮어쓰지 않는다
                     // v3.6.9-final: reply.text 에 세션 리셋 문구("질문을 처음부터 다시 말씀해 주세요.")가 있으면 초기화로 판단
@@ -1691,7 +1747,8 @@ class VoiceService : Service() {
         override fun speakPrompt(text: String, done: () -> Unit) {
             main.post {
                 val sp = speaker
-                if (sp == null || !running) {
+                // v3.6.16-typing-priority: 글자 질문이 우선 점유한 뒤 늦게 온 안내 낭독은 글자 답변을 덮지 않는다
+                if (sp == null || !running || mediaOwner != null || !conversation) {
                     done()
                     return@post
                 }
@@ -1701,6 +1758,8 @@ class VoiceService : Service() {
 
         override fun cancelPrompt() {
             main.post {
+                // v3.6.16-typing-priority: 글자 질문 점유 중 늦게 온 취소가 글자 답변 낭독을 멈추지 않는다
+                if (mediaOwner != null || !conversation) return@post
                 try {
                     speaker?.stopSpeaking()
                 } catch (t: Throwable) {

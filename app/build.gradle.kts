@@ -49,8 +49,8 @@ android {
         applicationId = "com.jini.voice"
         minSdk = 26
         targetSdk = 34
-        versionCode = 68
-        versionName = "3.6.15-typing-tts"
+        versionCode = 69
+        versionName = "3.6.16-typing-priority"
 
         // 갤럭시 S10+(arm64) + 구형 32비트 기기까지 커버하되 APK 용량은 줄입니다.
         ndk {

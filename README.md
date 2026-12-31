@@ -22,6 +22,25 @@
 
 ---
 
+## v3.6.16-typing-priority 변경 (2027-01-01 · `versionCode 69`) — 글자 쓰고 전송하면 진행 중인 음성 대화·낭독·듣기를 즉시 중단하고 글자 질문 우선
+
+> v3.6.15-typing-tts(`892f038`) 전체가 그대로 들어 있습니다. 8095/8096 서버 무변경. 앱 이름 · 패키지 ID `com.jini.voice` · 고정 서명(`3cb82c26…8ae0e8`) 그대로라 **덮어쓰기 설치**됩니다. 음성 인식 · TV 대응(`NoiseSuppressor` · 저대비 다중 판정 · 높은 바닥 발화 끝) · 배터리 절약 · `MediaPlayer` `.wav` 호출음(`ToneGenerator`/`AudioTrack`/`TONE_PROP_BEEP`/`MODE_STATIC` 0건) · Whisper 힌트 보호 · 마이크 수명주기 · 타이핑 답변 TTS 설정 스위치 · 입력창(`textMultiLine`) · 기존 설정/데이터는 **무변경**입니다. 권한·서비스·매니페스트도 변경 없습니다.
+
+- **① 글자 전송 = 음성 대화 중단 · 글자 우선 (`TypedQuestion.kt` · `VoiceService.kt` · 신규 `TypedPriorityPolicy.kt`)**
+  - 이제 음성으로 듣는 중 · 지니가 생각 중 · 답을 읽는 중 · 호출어 대기 중 어느 상태에서도 입력창에 글자를 쓰고 **전송**을 누르면 진행 중인 음성 대화가 즉시 끊기고 글자 질문이 먼저 처리됩니다. (전에는 음성 대화 중에는 "음성 대화나 첨부 처리가 끝난 뒤 전송해 주세요." 로 막혔습니다.)
+  - **전송 버튼**은 답변을 기다리거나 낭독 중이어도 계속 활성(`전송`)입니다. 새 글자 질문을 보내면 이전 글자 질문의 HTTP 응답·낭독·안전 타이머는 회차(`jobToken`)가 바뀌어 모두 무시되고, 새 질문이 우선합니다. (단, 빈 입력·1,500자 초과·설정 누락 검증은 이전 질문을 건드리지 않고 안내만 합니다. `말하기` 버튼은 글자 질문 처리 중 비활성 유지.)
+  - **`VoiceService.preemptForTypedQuestion(owner)`** — 메인 스레드에서만 호출. 다른 기능(첨부 처리 등)이 미디어를 쥐고 있으면 아무것도 바꾸지 않고 `false`(기존 보류 안내). 비어 있거나 이미 `TypedQuestion` 소유면 새 질문이 그 점유를 그대로 이어받아(중간에 호출어 대기가 끼어들지 않음) 즉시 `preemptVoiceForTyped()` 를 실행합니다.
+  - **음성 대화 중단(`preemptVoiceForTyped`)** — `TypedPriorityPolicy.invalidate` 로 `turnGen`·`requestSeq`·`whisperGen` 을 모두 올려 늦게 도착한 음성 HTTP 응답·Whisper 결과·TTS 완료 콜백·지연 듣기를 무효화하고, `conversation=false` · 바지인(`BargeInListener.stop()`) · 인식 타임아웃 · 호출어 재시도 예약 · 오버레이를 정리합니다. `destroyRecognizer()` 로 구글 `SpeechRecognizer` 를 cancel/destroy 한 뒤 소유권을 강제 해제하고 Whisper 녹음 스레드는 자기 세대를 `finally` 에서 스스로 반납하게 합니다(강제 해제·중복 해제 없음). `speaker.stopSpeaking()` · `stopEndSound()` 로 낭독·종료음을 즉시 멈추고 `wakeEngine.stop()` 으로 호출어·1.14 캡처 엔진을 내립니다. Whisper 힌트는 초기화하고 상태 배지는 `대기 · 글자 질문 처리 중…` 으로 바뀝니다.
+  - **늦은 음성 응답 차단** — `askJini` 의 메인 반영 조건을 `TypedPriorityPolicy.isVoiceReplyCurrent(seq, gen, requestSeq, turnGen, running, paused, conversation)` 로 바꿔, 중단 뒤 도착한 옛 음성 응답은 화면·낭독에 반영되지 않습니다. 1.14 캡처 호스트의 `speakPrompt`/`cancelPrompt` 도 글자 질문이 미디어를 쥐었거나 대화가 끝났으면 동작하지 않습니다.
+  - **이전 글자 낭독 중 새 질문** — 새 질문이 접수되면 이전 낭독 안전 타이머를 해제하고 서비스 `Speaker` 와 보조 `Speaker` 를 모두 즉시 멈추며, 이전 회차의 늦은 `onDone`·타이머는 `isTypedJobCurrent(token, jobToken)` 로 무시합니다. 이전 답변의 늦은 HTTP 응답도 새 답변을 덮지 않습니다.
+  - **끝나면 정상 복귀** — 글자 답변(과 TTS 낭독)이 끝나면 `releaseMedia` 가 미디어를 정확히 1회 풀고, 서비스가 실행 중이면 호출어 대기가 평소처럼 다시 시작됩니다.
+- **② `TypedPriorityPolicy.kt` (신규 · 순수 정책)** — `invalidate` · `isVoiceReplyCurrent` · `isTypedJobCurrent` · `canTakeOverMedia`. Android 의존 없이 JVM 단위시험에서 실제 파일을 그대로 컴파일해 검증합니다.
+- **③ `Speaker.kt`** — `stopSpeaking()` 이 TTS 불가 시의 지연 완료(`delayedDoneTask`)도 취소하고, `stopEndSound()` 가 종료음 안전 타이머(`endFallback`)를 취소하며 이미 멈춘 종료음은 늦게 `onDone` 을 부르지 않습니다.
+- **④ `MainActivity.kt`** — `renderState()` 에서 `sendTyped` 는 항상 활성·라벨 `전송`, `btnTalkNow` 는 `TypedQuestion.busy` 동안 비활성. 입력창·키보드 처리·레이아웃은 그대로입니다.
+- **⑤ 버전 `3.6.16-typing-priority` / `versionCode 69`** — `app/build.gradle.kts` · `VoiceDiagnostic.kt`(APP_VERSION).
+- **검증**: `checks/TypedQuestionTest.kt`(**679 checks · 10부** — 기존 9부 479 checks 전부 유지 + v3.6.16 10부 200 checks: 정책 세대/늦은 응답 거절/미디어 인수 규칙 · 음성 듣기·말하기 중 글자 전송 즉시 중단과 미디어 확보 · 늦은 음성 응답이 새 글자 답변을 덮지 않음 · 호출어 대기 중 글자 우선 · 첨부 등 다른 소유자면 음성 대화를 끊지 않고 보류 · 보조 Speaker 낭독 중 새 질문이 즉시 중단·재사용 · 이전 서비스 낭독 중 새 질문 중단과 이전 onDone/안전 타이머 무시 · 이전 낭독 타이머 시각 경과에도 새 질문 busy/release 유지 · 실제 `MicOwnership` 으로 Whisper 자기 세대 반납·구글 인식 forceRelease·바지인 반납 시 활성 0/늦은 해제 0/동시 점유 최대 1 · 연속 8회 우선 전송에도 busy·미디어 누수 0) · `VoiceDiagnosticTest`(380, 앱 3.6.16-typing-priority) · `WhisperSttTest`(892) · `MicLifecycleTest`(598) · `OnlineSttTest`(99) · `WakeWordGuardTest`(478) · `EndCommandTest`(298) · `SimpleGptTest`(123) · `ChimeTest`(601) · `Wake114Test`(1,602,827) · `QuietWakePolicyTest`(125,078) **ALL PASS(총 1,732,053 checks)** · 로컬 `kotlinc` 컴파일(MainActivity 포함 44파일 + 스텁) 오류 0 · `aapt2` 리소스 컴파일 OK · GitHub Actions `assembleDebug` · `apksigner verify`(고정 서명) · `zipalign` · dex `ToneGenerator`/`AudioTrack`/`TONE_PROP_BEEP`/`MODE_STATIC` 0건.
+- **미검증(실기기)**: 보조폰(S10+)·S23+ 실설치·덮어쓰기, 실제 스피커로 음성 답변 낭독 중 글자 전송 시 즉시 끊김·오디오 포커스 체감, 실제 Whisper/구글 음성인식 녹음 중 전송 시 마이크 해제와 다음 호출어 대기 복귀, 실제 8095 서버로의 음성·글자 교차 질문, 화면 회전·생명주기. (JVM 단위시험 11종 · 로컬 컴파일 · aapt2 · GitHub Actions 빌드 · 서명/정렬/dex 검증까지만 확인)
+
 ## v3.6.15-typing-tts 변경 (2027-01-01 · `versionCode 68`) — 타이핑 답변 음성으로 읽기(TTS) + 설정 스위치
 
 > v3.6.14-typing(`46bb25b`) 전체가 그대로 들어 있습니다. 8095/8096 서버 무변경. 앱 이름 · 패키지 ID `com.jini.voice` · 고정 서명(`3cb82c26…8ae0e8`) 그대로라 **덮어쓰기 설치**됩니다. 음성 인식 · TV 대응(`NoiseSuppressor` · 저대비 다중 판정 · 높은 바닥 발화 끝) · 배터리 절약 · `MediaPlayer` `.wav` 호출음(`ToneGenerator`/`AudioTrack`/`TONE_PROP_BEEP`/`MODE_STATIC` 0건) · Whisper 힌트 보호 · 마이크 수명주기 · 기존 설정/데이터는 **무변경**입니다. 권한·서비스·매니페스트도 변경 없습니다.

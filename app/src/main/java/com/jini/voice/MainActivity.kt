@@ -211,9 +211,10 @@ class MainActivity : AppCompatActivity() {
 
     private fun renderState() {
         val busy = TypedQuestion.busy
+        // v3.6.16-typing-priority: 답변을 기다리거나 낭독 중이어도 새 글자 질문을 보내면 이전 것을 중단하고 우선 처리한다
         findViewById<Button>(R.id.sendTyped).apply {
-            isEnabled = !busy
-            text = if (busy) "전송 중" else "전송"
+            isEnabled = true
+            text = "전송"
         }
         btnTalkNow.isEnabled = !busy
         val panel=findViewById<View>(R.id.answerCard)

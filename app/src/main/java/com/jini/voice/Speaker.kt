@@ -30,8 +30,12 @@ class Speaker(private val context: Context) {
     private var currentUtteranceId: String? = null
     private var currentOnDone: (() -> Unit)? = null
     private var currentTimeout: Runnable? = null
+    /** v3.6.16-typing-priority: TTS 못 쓸 때의 지연 완료 — stopSpeaking 이 즉시 취소한다 */
+    private var delayedDoneTask: Runnable? = null
 
     private var endPlayer: MediaPlayer? = null
+    /** v3.6.16-typing-priority: 종료음 안전 타이머 — stopEndSound 가 즉시 취소한다 */
+    private var endFallback: Runnable? = null
 
     fun init() {
         if (ttsInitStarted) return
@@ -116,6 +120,8 @@ class Speaker(private val context: Context) {
         currentTimeout = null
         currentOnDone = null
         currentUtteranceId = null
+        delayedDoneTask?.let { main.removeCallbacks(it) }
+        delayedDoneTask = null
 
         val id = "utt-" + counter.incrementAndGet()
         currentUtteranceId = id
@@ -143,7 +149,13 @@ class Speaker(private val context: Context) {
     /** TTS 를 못 쓸 때: 글자 길이만큼 기다린 뒤 다음 단계로 넘어가게 한다. */
     private fun delayedDone(text: String, onDone: () -> Unit) {
         val ms = Math.min(20000L, 1200L + text.length * 110L)
-        main.postDelayed(onDone, ms)
+        delayedDoneTask?.let { main.removeCallbacks(it) }
+        val task = Runnable {
+            delayedDoneTask = null
+            onDone()
+        }
+        delayedDoneTask = task
+        main.postDelayed(task, ms)
     }
 
     private fun finishUtterance(id: String?) {
@@ -163,6 +175,8 @@ class Speaker(private val context: Context) {
         currentTimeout?.let { main.removeCallbacks(it) }
         currentTimeout = null
         currentOnDone = null
+        delayedDoneTask?.let { main.removeCallbacks(it) }
+        delayedDoneTask = null
         try {
             tts?.stop()
         } catch (t: Throwable) {
@@ -189,6 +203,7 @@ class Speaker(private val context: Context) {
             if (!finished) {
                 finished = true
                 fallback?.let { main.removeCallbacks(it) }
+                if (endFallback === fallback) endFallback = null
                 if (endPlayer === mp) {
                     endPlayer = null
                     try {
@@ -196,8 +211,9 @@ class Speaker(private val context: Context) {
                     } catch (t: Throwable) {
                         // 무시
                     }
+                    // v3.6.16-typing-priority: stopEndSound 으로 이미 멈춘 재생은 늦게 완료 콜백을 부르지 않는다
+                    onDone()
                 }
-                onDone()
             }
         }
         mp.setOnCompletionListener { finish() }
@@ -213,10 +229,13 @@ class Speaker(private val context: Context) {
         }
         val fb = Runnable { finish() }
         fallback = fb
+        endFallback = fb
         main.postDelayed(fb, 6000L)
     }
 
     fun stopEndSound() {
+        endFallback?.let { main.removeCallbacks(it) }
+        endFallback = null
         val p = endPlayer
         endPlayer = null
         if (p != null) {
