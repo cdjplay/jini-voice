@@ -1,3 +1,17 @@
+Jini 3.6.5 clean-prompt (versionCode 58) — 3.6.4-whisper-fix 전체 포함 + 앱 지시문 완전 제거 (질문 원문만 전송)
+기존 3.6.4-whisper-fix(96ffe9d) 위 최소 수정. Whisper(Groq whisper-large-v3-turbo) · hasEnoughSpeech 응답음 꼬리/무음 차단 · Whisper 여유 +220ms · no_speech 무음 판정 · 구글 SpeechRecognizer → 오프라인 1.14 대체 · 1.14 호출어 KWS · StandbyGate 절전 · CommandEnd 무음 2초 · 바지인 0.120/2.0 · WakeWordGuard · EndCommandMatcher · 쉼표 보존 · 통합 '서버 주소' · GPT 사용 스위치 · 호출 응답음 4종·볼륨·미리 듣기는 100% 그대로입니다.
+실사고(2026-12-31 11:08:26 · 11:10:29 · 11:11:04 · 11:11:22): AnswerGuide.java 가 사용자 질문 끝에 "\n핵심 답부터 친근한 해요체로 1~2문장만 짧게 답해 주세요. 필요한 수치와 단위는 정확히 쓰고, 표·링크·이모지와 군더더기는 빼세요." STYLE 을 붙여 [보정 질문] · [진단 STT] · [검색 요청] 이 오염됐습니다("치앙마이 싼티탐 맛집 ... 찾아 줘"). 서버 8096(HOTFIX8.2/8.3) system 지시가 말투를 담당하므로 앱은 질문에 아무 지시문도 붙이지 않습니다.
+1) request(raw) = question(raw) 그대로 (수정 AnswerGuide.java)
+   - STYLE · "총 예상 비용과 기준..." 1줄 규칙 · 구조화 stay() 지시문 모두 제거. 남는 것은 "반값→방값" 오타 보정뿐이며 매칭될 때만 바뀝니다.
+   - "치앙마이 싼티탐 맛집 알려줘." · "왜 알림음 안 들려" · "메뉴랑 가격 좀 알려줘." 는 바이트 그대로 전송됩니다.
+2) mediaRequest(s) = s 그대로 (수정 AnswerGuide.java) — 사진·문서 질문에도 지시문을 붙이지 않습니다.
+3) answer(raw, reply) 표시·음성 정리 · KoreanSpeech 쉼표 보존은 무변경.
+4) 버전 3.6.5-clean-prompt / versionCode 58 — app/build.gradle.kts · VoiceDiagnostic.kt(APP_VERSION).
+수정 파일: AnswerGuide.java · VoiceDiagnostic.kt · app/build.gradle.kts · README.md · UPDATE-KO.txt.
+검증: checks/OnlineSttTest.kt(AnswerGuide — request(raw) 무지시문 바이트 동일 단언으로 갱신) · WhisperSttTest(234) · Wake114Test(1,602,827) · EndCommandTest(298) · SimpleGptTest(123) · ChimeTest(141) · VoiceDiagnosticTest · WakeWordGuardTest(478) · QuietWakePolicyTest(125,078) ALL PASS · GitHub Actions assembleDebug · apksigner verify(고정 서명 3cb82c26…8ae0e8) · zipalign.
+미검증(실기기·실서버): 보조폰(S10+)·S23+ 실설치·덮어쓰기, 실제 마이크 질문이 8096 HOTFIX8.3 서버에서 [검색 요청] · [보정 질문] · [진단 STT] 오염 없이 전달되고 1~2문장 말투가 유지되는 체감. 기존 APK 삭제 금지(같은 고정 서명 키라 덮어쓰기 설치 가능).
+
+---
 Jini 3.6.4 whisper-fix (versionCode 57) — 3.6.3-whisper 전체 포함 + 첫 호출 "아" 헛인식 제거 · 무음 환각 차단
 기존 3.6.3-whisper(afe6015) 위 최소 수정. Whisper(Groq whisper-large-v3-turbo) · 문맥 힌트 · 구글 SpeechRecognizer → 오프라인 1.14 대체 · 1.14 호출어 KWS · StandbyGate 절전 · QuietCommand(v3.6.1) · CommandEnd 무음 2초 · 바지인 0.120/2.0 · WakeWordGuard · EndCommandMatcher · AnswerGuide 1~2문장 · 쉼표 보존 · 통합 '서버 주소' · GPT 사용 스위치 · 호출 응답음 4종·볼륨·미리 듣기는 100% 그대로입니다.
 실사고(2026-12-31 10:38:43 · 10:38:59 · 10:39:17): 호출 응답음(띵띵) 직후 "Whisper 녹음 종료 · 무음 2초 · 2100ms · 신호 0ms · 발화 1/21프레임" → 0.3초(10 KB) 조각을 Whisper 로 올려 "아" 로 받아쓰고 "너무 짧은 인식('아') — 다시 들을게요" TTS 로 매 첫 차례를 날렸습니다. 10:41:23에는 아무 말도 안 했는데 "오븐 비공자" 무음 환각이 올라갔습니다.

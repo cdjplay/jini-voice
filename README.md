@@ -22,6 +22,20 @@
 
 ---
 
+## v3.6.5-clean-prompt 변경 (2026-12-31 · `versionCode 58`) — 앱 지시문 완전 제거 (질문 원문만 전송)
+
+> v3.6.4-whisper-fix(`96ffe9d`) 전체가 그대로 들어 있습니다. Whisper(Groq `whisper-large-v3-turbo`) · `hasEnoughSpeech` 응답음 꼬리/무음 차단 · Whisper 여유 +220ms · `no_speech` 무음 판정 · 구글 STT → 오프라인 1.14 대체 · 1.14 호출어 KWS·`StandbyGate` 절전 · 바지인(0.120/2.0) · `CommandEnd` 무음 2초 · 쉼표 보존 · `WakeWordGuard` · `EndCommandMatcher` · 통합 `서버 주소` · `GPT 사용` 스위치 · 호출 응답음 4종·볼륨·미리 듣기는 **무변경**입니다.
+
+실사고(2026-12-31 v3.6.4 라이브 로그 `11:08:26` · `11:10:29` · `11:11:04` · `11:11:22`):
+- **`AnswerGuide.java` 가 사용자 질문 문자열 끝에 `"\n핵심 답부터 친근한 해요체로 1~2문장만 짧게 답해 주세요. 필요한 수치와 단위는 정확히 쓰고, 표·링크·이모지와 군더더기는 빼세요."` 를 그대로 붙여 보냈습니다.**
+- 그래서 `[보정 질문]` · `[진단 STT]` · `[검색 요청]` 이 모두 `왜 알림음 안 들려 핵심 답부터 친근한 해요체로 1~2문장만 짧게 답해 주세요...` 처럼 오염됐고, `치앙마이 싼티탐 맛집` 검색 요청에도 같은 문구가 끼어들었습니다.
+- 서버 8096(HOTFIX8.2/8.3) 은 1~2문장 음성 말투 규칙을 `system` 지시로 이미 갖고 있으므로, 앱은 질문에 어떤 지시문도 붙이면 안 됩니다.
+
+- **① `AnswerGuide.request(raw)` = `question(raw)` 그대로 반환** — `STYLE` 과 `총 예상 비용과 기준…` 1줄 규칙, 구조화 `stay()` 6박7일 지시문까지 **모든 덧붙이는 지시문 제거**. 남는 것은 `반값 → 방값` 오타 보정(`question`)뿐이고 매칭될 때만 바뀝니다.
+- **② `AnswerGuide.mediaRequest(s)` = `s` 그대로 반환** — 사진·문서 질문에도 지시문을 붙이지 않습니다.
+- **③ `answer(raw, reply)` 표시·음성 정리와 `KoreanSpeech` 쉼표 보존은 그대로** — 구조화 계산(`stay()`) 응답이 실제로 `숙박 하한 N원…` 형식으로 오면 예전처럼 요약합니다.
+- **④ 버전 3.6.5-clean-prompt / versionCode 58** — `app/build.gradle.kts` · `VoiceDiagnostic.APP_VERSION`. 고정 서명 키(`3cb82c26…8ae0e8`) 그대로라 덮어쓰기 설치됩니다.
+
 ## v3.6.4-whisper-fix 변경 (2026-12-31 · `versionCode 57`) — 첫 호출 "아" 헛인식 제거 · 무음 환각 차단
 
 > v3.6.3-whisper(`afe6015`) 전체가 그대로 들어 있습니다. Whisper(Groq `whisper-large-v3-turbo`), 문맥 힌트, 구글 STT → 오프라인 1.14 대체, 1.14 호출어 KWS·`StandbyGate` 절전, 바지인(0.120/2.0), `CommandEnd` 무음 2초, `AnswerGuide` 1~2문장, 쉼표 보존, `WakeWordGuard`, `EndCommandMatcher`, 통합 `서버 주소`, `GPT 사용` 스위치, 호출 응답음 4종·볼륨·미리 듣기는 **무변경**입니다.

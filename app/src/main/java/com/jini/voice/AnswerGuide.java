@@ -32,29 +32,15 @@ public final class AnswerGuide {
         if(has(s,"일주일|한\\s*주일|7일\\s*동안") && !s.contains("박")) return new int[]{6,7};
         return null;
     }
-    private static final String STYLE="\n핵심 답부터 친근한 해요체로 1~2문장만 짧게 답해 주세요. 필요한 수치와 단위는 정확히 쓰고, 표·링크·이모지와 군더더기는 빼세요.";
+    // v3.6.5-clean-prompt: 앱은 사용자의 질문 문자열에 어떤 말투·형식 지시문도 덧붙이지 않는다.
+    // 실사고(2026-12-31 11:08:26 · 11:10:29 · 11:11:04 · 11:11:22): STYLE("핵심 답부터 친근한 해요체로 1~2문장만…")이
+    // [검색 요청] · [진단 STT] · [보정 질문] 에 그대로 섞여 들어가 8096 서버의 system 지시를 덮어썼다.
+    // 말투·문장 수·표/링크 제외 규칙은 8096 HOTFIX8.2/8.3 system 지시가 담당하므로 질문 원문만 보낸다.
     public static String mediaRequest(String s) {
-        if(s.length()>3200 || has(s,"검산|원문|글자|그대로|번역|표로|코드|추출|정답만")) return s;
-        return s+STYLE;
+        return s;
     }
     public static String request(String raw) {
-        String s=question(raw);
-        if(s.length()>500) return raw;
-        if(!budget(s)) {
-            if(has(s,"켜|꺼|끄고|닫아|열어|조명|전등|도어락|에어컨|온도|예약|알람|음량|볼륨|날씨|시각|몇 시|토큰|문자|일정|TV|티비|사용량|코드|원문|번역|그대로|표로|정답만")) return raw;
-            if(has(s,"설명|비교|문제|풀어|풀이|어떻게|어떤|뭐야|왜|이유|방법|차이|추천|정리|무엇|장점|단점|알려|얼마|어디|뜻이"))
-                return s+STYLE;
-            return raw;
-        }
-        int[] span=stay(s);
-        if(span!=null) return s+"\n혼자 "+span[0]+"박 "+span[1]+"일로 가정합니다. 숙박과 식비만 원화로 추정해 주세요. "
-            +"첫 문장에서 합계 범위와 가정을 짧게 설명하고, 아래 네 항목을 각각 원 단위 정수로 적어 주세요. "
-            +"숙박 하한 N원. 숙박 상한 N원. 식비 하한 N원. 식비 상한 N원. "
-            +"숙박은 보통 숙소 한 객실의 1박 요금, 식비는 현지 식당에서 하루 세 끼를 합친 하루치입니다. "
-            +"N은 숫자로 바꾸고 만원 표기나 표, 링크, 관광 정보는 빼세요. 추정이 어려우면 필요한 조건을 한 가지 질문하세요.";
-        // v3.6.2-online-stt: 실사고(09:36:34) — 3문장 지시문이 [보정 질문]에 그대로 붙어 8096 HOTFIX7.9 의 1~2문장 톤을 덮어쓰고 8문장 강의를 만들었다.
-        // 이제 핵심 1~2문장 규칙 한 줄만 붙인다 (구조화 stay() 계산은 위에서 조건이 맞을 때만 그대로).
-        return s+"\n총 예상 비용과 기준(인원·기간·포함 항목)만 핵심 1~2문장으로 짧게 답하고, 표·링크·이모지는 빼세요.";
+        return question(raw);
     }
     private static long unit(String text,String key) {
         Matcher m=Pattern.compile(key+"\\s*[:=]?\\s*([0-9]{1,9}|[0-9]{1,3}(?:,[0-9]{3}){1,2})\\s*원").matcher(text);
