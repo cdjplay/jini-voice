@@ -20,7 +20,9 @@ data class JiniReply(
     val error: String = "",
     val errorSpeech: String = "",
     val paidAnswer: Boolean = false,
-    val evidence: String = ""
+    val evidence: String = "",
+    /** v3.6.8-context-vad: 서버가 선택 필드(stt_hint · hint · context_hint)로 보낸 확정 문맥 힌트 — 없으면 "" (기존 API 100% 호환) */
+    val sttHint: String = ""
 )
 
 /**
@@ -372,7 +374,9 @@ object JiniClient {
                 }
             }
         }
-        return JiniReply(ok, reply, "", "", ok && obj.optString("routed_to")=="gpt_fallback" && obj.optString("provider")=="openai", evidence)
+        return JiniReply(ok, reply, "", "", ok && obj.optString("routed_to")=="gpt_fallback" && obj.optString("provider")=="openai", evidence,
+            WhisperHintPolicy.pickServerHintFromJson(obj)
+        )
     }
 
     private fun firstNonBlank(obj: JSONObject, vararg keys: String): String {

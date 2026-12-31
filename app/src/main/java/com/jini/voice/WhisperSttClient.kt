@@ -8,6 +8,7 @@ import java.net.SocketTimeoutException
 import java.net.URL
 import java.net.URLEncoder
 import java.util.Arrays
+import java.util.Locale
 
 /**
  * v3.6.3-whisper: 무료 서버 Whisper(8095 `POST /voice/stt` → 8096 Groq `whisper-large-v3-turbo`) STT 클라이언트.
@@ -24,6 +25,11 @@ import java.util.Arrays
  *    (1프레임 · 신호 0ms · 0.3초 10KB)나 배경 잡음 조각은 Whisper 로 보내지 않고 조용히 다시 듣는다.
  *  - v3.6.4-whisper-fix: 서버가 무음·환각 판정으로 돌려준 `no_speech: true` · 빈 텍스트는 오류가 아니라
  *    조용히 다시 듣기(handleSilence)로 처리한다 ("아" · "오븐 비공자" 같은 헛인식이 AI 로 가지 않는다).
+ *  - v3.6.8-context-vad: [hasEnoughSpeech] 가 '앞뒤 여백을 포함한 WAV 전체 길이'로 통과시키던 마지막 예외를 없앴다.
+ *    실사고(2026-12-31 12:40:07): `Whisper 녹음 2100ms · 신호 0ms · 발화 1/21프레임 · 1.8초 (55 KB)` → Whisper 가 "아".
+ *    이제 [analyzeSpeech] 로 원음 20ms 프레임의 실제 음성 프레임 수 · 연속 구간 · 에너지 · 배경 대비 · 여백 제외
+ *    유효 음성 길이 · 꼬리 모양(시작부터 단조 감쇠)을 재고, 짧은 발화는 그 근거가 충분할 때만 올린다.
+ *    (음성 수집·문턱·220ms 여유·250ms 여백은 그대로 — 판단 근거만 바꿨다)
  *
  *  인증은 기존 8095 호출과 같다: `Authorization: Bearer {token}` · 본문은 `Content-Type: audio/wav` 원음 WAV.
  *  응답: {"ok": true, "text": "...", "provider": "groq", "model": "whisper-large-v3-turbo", "latency_ms": 812}
@@ -64,8 +70,19 @@ object WhisperSttClient {
     /** v3.6.4-whisper-fix: 업로드 최소 기준 — 이만큼 '발화 프레임'과 '신호 시간'이 있어야 Whisper 로 보낸다 */
     const val MIN_VOICED_FRAMES = 3
     const val MIN_ACTIVE_MS = 300
-    /** v3.6.4-whisper-fix: 발화가 그보다 짧을 때의 마지막 기준 — 다듬은 오디오 길이(ms). 한 음절(≈600ms)은 통과, 응답음 꼬리(≈350~450ms)는 탈락 */
-    const val MIN_SPEECH_AUDIO_MS = 500
+    /** v3.6.8-context-vad: 짧은 발화(3프레임 미만 또는 신호 300ms 미만)를 판단하는 실제 음성 근거 기준 — 여백 길이는 쓰지 않는다 */
+    /** 여백 제외 유효 음성 길이 최소 (80ms = 20ms 프레임 4개) — 한 음절(100ms+)은 통과, 기침(60ms)·순간 충격음(20ms)은 탈락 */
+    const val MIN_SHORT_VOICED_MS = 80
+    /** 가장 긴 연속 발화 구간 최소 (80ms) — 떨어진 순간 잡음 여러 개로 길이를 늘리는 문제 차단 */
+    const val MIN_SHORT_RUN_MS = 80
+    /** 발화 RMS / 배경 RMS 최소 대비 (dB) — TV 배경음처럼 배경만 조금 위인 소리 탈락 */
+    const val MIN_SHORT_CONTRAST_DB = 6.0
+    /** 짧은 발화로 인정할 최소 발화 RMS — QuietCommand 발화 문턱(100)과 같은 값 */
+    const val MIN_SHORT_VOICED_RMS = QuietCommand.MIN_VOICED_RMS
+    /** CommandEnd 가 active 누적에서 빼는 첫 0.2초 — 응답음·TTS 꼬리가 떨어지는 창 */
+    const val GUARD_TAIL_MS = CommandEnd.SOUND_SKIP_SAMPLES * 1000 / SAMPLE_RATE
+    /** 꼬리 판정용 10ms 하위 프레임 (160샘플) */
+    const val SUB_FRAME_SAMPLES = 160
     /** 16kHz 모노 PCM16 = 초당 32,000바이트 = 32바이트/ms */
     const val BYTES_PER_MS = SAMPLE_RATE * CHANNELS * BITS_PER_SAMPLE / 8 / 1000
 
@@ -177,26 +194,266 @@ object WhisperSttClient {
     }
 
     /**
-     * v3.6.4-whisper-fix: 이 녹음이 Whisper 로 보낼 만한 '진짜 말소리'인가.
-     *  - 실사고(2026-12-31 10:38:43 · 10:38:59 · 10:39:17): 호출 응답음(띵띵) 꼬리 1프레임만 잡혀
-     *    `발화 1/21프레임 · 신호 0ms · 0.3초 (10 KB)` 를 그대로 올려 Whisper 가 "아" 로 받아썼다.
-     *  - 실사고(10:41:23): 아무 말도 없는데 "오븐 비공자" — 말소리 없는 조각을 올려 생긴 무음 환각.
-     *  - 통과: [voicedFrames] ≥ [MIN_VOICED_FRAMES](3) 이고 [activeMs] ≥ [MIN_ACTIVE_MS](300ms) —
-     *    실제 발화("종료" 5/28프레임 · 500ms · 31KB, "사무실 보조등 꺼." 16/42프레임 · 1600ms · 77KB) 전부 통과.
-     *  - 그보다 짧으면 다듬은 오디오가 [MIN_SPEECH_AUDIO_MS](500ms) 이상일 때만 통과 —
-     *    '꺼'·'켜'·'응' 같은 한 음절(1프레임 + 앞뒤 250ms 여백 = 600ms ≈ 19KB)은 통과하고,
-     *    녹음 맨 앞 1~2프레임 응답음 꼬리(100~200ms + 꼬리 여백 250ms = 350~450ms ≈ 11~14KB)는 걸러진다.
-     *  - 발화 프레임이 하나도 없으면([voicedFrames] < 1) 길이와 무관하게 탈락.
-     *  - [trimmedBytes] 는 44바이트 WAV 헤더를 포함한 WAV 전체 크기.
+     * v3.6.8-context-vad: 원음 PCM 에서 잰 '실제 발화 근거' — 여백을 뺀 음성만 센다.
+     *  - [voicedFrames] / [voicedMs]: 20ms 프레임 중 문턱(rms ≥ max(100, 바닥×2.2))을 넘은 프레임 수와 실제 길이 합.
+     *  - [longestRunMs] / [longestRunStartMs]: 가장 긴 연속 발화 구간 길이와 시작 시각(ms).
+     *  - [firstVoicedMs]: 첫 발화 프레임 시작(ms) — 없으면 -1.
+     *  - [voicedRms] · [peakRms] · [backgroundRms] · [contrastDb]: 음성 에너지와 배경 대비.
+     *  - [attackRatio] · [decayRatio] · [fadingTail]: 가장 긴 구간의 10ms 하위 프레임 모양 — 시작부터 최대 음량으로
+     *    단조 감소하면(어택 없음) 호출 응답음·TTS 꼬리로 본다.
      */
-    fun hasEnoughSpeech(voicedFrames: Int, activeMs: Int, trimmedBytes: Int): Boolean {
-        if (voicedFrames < 1) return false
-        val audioBytes = trimmedBytes - WAV_HEADER_BYTES
-        if (audioBytes < BYTES_PER_MS) return false
-        if (voicedFrames >= MIN_VOICED_FRAMES && activeMs >= MIN_ACTIVE_MS) return true
-        val audioMs = audioBytes / BYTES_PER_MS
-        return audioMs >= MIN_SPEECH_AUDIO_MS
+    data class SpeechEvidence(
+        val totalMs: Int,
+        val voicedFrames: Int,
+        val voicedMs: Int,
+        val longestRunMs: Int,
+        val longestRunStartMs: Int,
+        val firstVoicedMs: Int,
+        val voicedRms: Double,
+        val peakRms: Double,
+        val backgroundRms: Double,
+        val contrastDb: Double,
+        val attackRatio: Double,
+        val decayRatio: Double,
+        val fadingTail: Boolean
+    )
+
+    /** 업로드 판단 결과 — [send] 와 진단용 [reason] */
+    data class SpeechDecision(val send: Boolean, val reason: String)
+
+    /**
+     * v3.6.8-context-vad: 원음 PCM(16kHz 모노 PCM16)을 20ms 프레임으로 재어 발화 근거를 만든다.
+     *  - 바닥·문턱은 [trimSilencePcm16] 과 같은 식이다: floor = min(ambient, 20% 분위), threshold = max(100, floor×2.2).
+     *  - [trimSilencePcm16] 앞뒤 250ms 여백과 달리 여기서는 여백을 전혀 세지 않는다.
+     */
+    fun analyzeSpeech(pcm: ShortArray, ambientRms: Double = 0.0): SpeechEvidence {
+        if (pcm.isEmpty()) return SpeechEvidence(0, 0, 0, 0, -1, -1, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, false)
+        val totalMs = (pcm.size * 1000L / SAMPLE_RATE).toInt()
+        val frames = (pcm.size + TRIM_FRAME_SAMPLES - 1) / TRIM_FRAME_SAMPLES
+        val rms = DoubleArray(frames)
+        val ms = IntArray(frames)
+        for (f in 0 until frames) {
+            val from = f * TRIM_FRAME_SAMPLES
+            val to = Math.min(pcm.size, from + TRIM_FRAME_SAMPLES)
+            var ss = 0.0
+            for (i in from until to) {
+                val v = pcm[i].toDouble()
+                ss += v * v
+            }
+            rms[f] = Math.sqrt(ss / (to - from))
+            ms[f] = ((to - from) * 1000 / SAMPLE_RATE).coerceAtLeast(1)
+        }
+        val sorted = rms.copyOf()
+        Arrays.sort(sorted)
+        val p20 = sorted[Math.floor(0.20 * (frames - 1)).toInt().coerceIn(0, frames - 1)]
+        val floor = if (ambientRms > 0.0) Math.min(ambientRms, p20) else p20
+        val threshold = Math.max(QuietCommand.MIN_VOICED_RMS, floor * QuietCommand.VOICED_OVER_FLOOR)
+        var voicedFrames = 0
+        var voicedMs = 0
+        var firstVoiced = -1
+        var peakRms = 0.0
+        var voicedSq = 0.0
+        val bg = DoubleArray(frames)
+        var bgCount = 0
+        // 가장 긴 연속 발화 구간
+        var bestStart = -1
+        var bestEnd = -1
+        var bestMs = 0
+        var runStart = -1
+        var runMs = 0
+        for (f in 0 until frames) {
+            if (rms[f] > peakRms) peakRms = rms[f]
+            if (rms[f] >= threshold) {
+                voicedFrames++
+                voicedMs += ms[f]
+                voicedSq += rms[f] * rms[f]
+                if (firstVoiced < 0) firstVoiced = f
+                if (runStart < 0) {
+                    runStart = f
+                    runMs = 0
+                }
+                runMs += ms[f]
+                if (runMs > bestMs) {
+                    bestMs = runMs
+                    bestStart = runStart
+                    bestEnd = f + 1
+                }
+            } else {
+                bg[bgCount++] = rms[f]
+                runStart = -1
+                runMs = 0
+            }
+        }
+        val voicedRms = if (voicedFrames > 0) Math.sqrt(voicedSq / voicedFrames) else 0.0
+        val backgroundRms = if (bgCount > 0) {
+            val b = bg.copyOf(bgCount)
+            Arrays.sort(b)
+            if (bgCount % 2 == 1) b[bgCount / 2] else (b[bgCount / 2 - 1] + b[bgCount / 2]) / 2.0
+        } else 0.0
+        val contrastDb = if (voicedRms > 0.0) 20.0 * Math.log10(voicedRms / Math.max(backgroundRms, 1.0)) else 0.0
+        // 가장 긴 구간의 10ms 하위 프레임 모양 (어택·감쇠·꼬리)
+        var attackRatio = 0.0
+        var decayRatio = 0.0
+        var fadingTail = false
+        if (bestStart >= 0 && bestEnd > bestStart) {
+            val from = bestStart * TRIM_FRAME_SAMPLES
+            val to = Math.min(pcm.size, bestEnd * TRIM_FRAME_SAMPLES)
+            val runSamples = to - from
+            val subCount = Math.max(1, (runSamples + SUB_FRAME_SAMPLES - 1) / SUB_FRAME_SAMPLES)
+            val sub = DoubleArray(subCount)
+            for (s in 0 until subCount) {
+                val a = from + s * SUB_FRAME_SAMPLES
+                val b = Math.min(to, a + SUB_FRAME_SAMPLES)
+                var ss = 0.0
+                for (i in a until b) {
+                    val v = pcm[i].toDouble()
+                    ss += v * v
+                }
+                sub[s] = if (b > a) Math.sqrt(ss / (b - a)) else 0.0
+            }
+            var peakIdx = 0
+            for (s in 1 until subCount) if (sub[s] > sub[peakIdx]) peakIdx = s
+            attackRatio = sub[peakIdx] / Math.max(sub[0], 1.0)
+            val q = Math.max(1, subCount / 4)
+            val firstQ = combinedRms(sub, 0, q)
+            val lastQ = combinedRms(sub, subCount - q, subCount)
+            decayRatio = firstQ / Math.max(lastQ, 1.0)
+            if (subCount >= 4) {
+                val q2 = combinedRms(sub, q, 2 * q)
+                val q3 = combinedRms(sub, 2 * q, 3 * q)
+                fadingTail = peakIdx <= 1 &&
+                    firstQ > q2 * 1.05 && q2 > q3 * 1.05 &&
+                    firstQ / Math.max(lastQ, 1.0) >= 1.5
+            }
+        }
+        return SpeechEvidence(
+            totalMs = totalMs,
+            voicedFrames = voicedFrames,
+            voicedMs = voicedMs,
+            longestRunMs = bestMs,
+            longestRunStartMs = if (bestStart >= 0) bestStart * 20 else -1,
+            firstVoicedMs = if (firstVoiced >= 0) firstVoiced * 20 else -1,
+            voicedRms = voicedRms,
+            peakRms = peakRms,
+            backgroundRms = backgroundRms,
+            contrastDb = contrastDb,
+            attackRatio = attackRatio,
+            decayRatio = decayRatio,
+            fadingTail = fadingTail
+        )
     }
+
+    private fun combinedRms(sub: DoubleArray, from: Int, to: Int): Double {
+        val a = from.coerceIn(0, sub.size)
+        val b = to.coerceIn(a, sub.size)
+        if (b <= a) return 0.0
+        var ss = 0.0
+        for (i in a until b) ss += sub[i] * sub[i]
+        return Math.sqrt(ss / (b - a))
+    }
+
+    /**
+     * v3.6.8-context-vad: 이 녹음이 Whisper 로 보낼 만한 '진짜 말소리'인가 — 판단과 사유를 함께 돌려준다.
+     *  - 실사고(2026-12-31 10:38:43): 응답음 꼬리 1프레임 → "아" / (12:40:07): `2100ms · 신호 0ms · 발화 1/21프레임 ·
+     *    1.8초(55 KB)` → "아" — 주변에 흩어진 잡음이 앞뒤 250ms 여백을 늘려 전체 WAV 길이만 길어졌고, 예전 마지막 기준
+     *    `다듬은 오디오 ≥ 500ms` 가 이를 통과시켰다.
+     *  - 유지: [voicedFrames] == 0 차단 · 강한 발화([voicedFrames] ≥ 3 그리고 [activeMs] ≥ 300ms)는 길이와 무관하게 통과.
+     *  - 짧은 발화는 전체 WAV 길이가 아니라 [analyzeSpeech] 의 실제 음성 근거로만 판단한다:
+     *      여백 제외 유효 음성 ≥ [MIN_SHORT_VOICED_MS] · 가장 긴 연속 구간 ≥ [MIN_SHORT_RUN_MS] ·
+     *      발화 RMS ≥ [MIN_SHORT_VOICED_RMS] · 배경 대비 ≥ [MIN_SHORT_CONTRAST_DB].
+     *  - 첫 0.2초([GUARD_TAIL_MS]) 안에서 가장 긴 구간이 시작부터 단조 감소하는 꼬리 모양([SpeechEvidence.fadingTail])이면
+     *    호출 응답음·TTS 잔향 꼬리로 보고 탈락 — 어택이 있는('초기 200ms'의 실제 짧은 한 음절) 발화는 통과한다.
+     *  - [trimmedBytes] 는 44바이트 WAV 헤더를 포함한 WAV 전체 크기 (여기서는 '오디오가 있는가'만 본다).
+     */
+    fun evaluateSpeech(
+        voicedFrames: Int,
+        activeMs: Int,
+        trimmedBytes: Int,
+        evidence: SpeechEvidence
+    ): SpeechDecision {
+        if (voicedFrames < 1) return SpeechDecision(false, "발화 0프레임")
+        val audioBytes = trimmedBytes - WAV_HEADER_BYTES
+        if (audioBytes < BYTES_PER_MS) return SpeechDecision(false, "오디오 없음")
+        if (voicedFrames >= MIN_VOICED_FRAMES && activeMs >= MIN_ACTIVE_MS) return SpeechDecision(true, "정상 발화")
+        if (evidence.voicedFrames < 1) return SpeechDecision(false, "유효 음성 0프레임")
+        if (evidence.voicedMs < MIN_SHORT_VOICED_MS) {
+            return SpeechDecision(false, "유효 음성 짧음(" + evidence.voicedMs + "ms)")
+        }
+        if (evidence.longestRunMs < MIN_SHORT_RUN_MS) {
+            return SpeechDecision(false, "연속 음성 짧음(" + evidence.longestRunMs + "ms)")
+        }
+        if (evidence.voicedRms < MIN_SHORT_VOICED_RMS) {
+            return SpeechDecision(false, "음성 에너지 약함(" + Math.round(evidence.voicedRms) + ")")
+        }
+        if (evidence.contrastDb < MIN_SHORT_CONTRAST_DB) {
+            return SpeechDecision(
+                false,
+                String.format(Locale.US, "배경 대비 약함(%.1fdB)", evidence.contrastDb)
+            )
+        }
+        if (evidence.longestRunStartMs in 0 until GUARD_TAIL_MS && evidence.fadingTail) {
+            return SpeechDecision(false, "호출 응답음 꼬리 의심(첫 " + evidence.longestRunStartMs + "ms · 단조 감쇠)")
+        }
+        val why = if (voicedFrames == 1 && activeMs == 0) "짧은 한 음절(초기 구간)" else "짧은 발화"
+        return SpeechDecision(true, why)
+    }
+
+    /** v3.6.8-context-vad: evaluateSpeech 의 통과 여부만 — 이름 유지 (hasEnoughSpeech) */
+    fun hasEnoughSpeech(
+        voicedFrames: Int,
+        activeMs: Int,
+        trimmedBytes: Int,
+        evidence: SpeechEvidence
+    ): Boolean = evaluateSpeech(voicedFrames, activeMs, trimmedBytes, evidence).send
+
+    /**
+     * v3.6.8-context-vad: 녹음 종료 진단 로그 — 전체 녹음 시간 · activeMs · voicedFrames/totalFrames ·
+     * 실제 음성 연속 구간 · 무음 제거 후 오디오 길이 · 앞뒤 여백 제외 유효 음성 길이 · 배경/대비.
+     * 원음·발화 원문·토큰은 넣지 않는다.
+     */
+    fun formatRecordLog(
+        reason: String,
+        totalMs: Int,
+        activeMs: Int,
+        voicedFrames: Int,
+        totalFrames: Int,
+        evidence: SpeechEvidence,
+        trimmedMs: Int
+    ): String = String.format(
+        Locale.US,
+        "Whisper 녹음 종료 · %s · %dms · 신호 %dms · 발화 %d/%d프레임 · 연속 %dms · 유효음성 %dms · 무음제거후 %dms · 배경 %.0f · 대비 %.1fdB",
+        reason, totalMs, activeMs, voicedFrames, totalFrames,
+        evidence.longestRunMs, evidence.voicedMs, trimmedMs, evidence.backgroundRms, evidence.contrastDb
+    )
+
+    /** v3.6.8-context-vad: Whisper 전송 생략 사유 로그 (전송/차단 사유 · 유효 음성 길이 · 연속 구간) */
+    fun formatRejectLog(
+        decision: SpeechDecision,
+        voicedFrames: Int,
+        totalFrames: Int,
+        activeMs: Int,
+        totalMs: Int,
+        trimmedMs: Int,
+        wavBytes: Int,
+        evidence: SpeechEvidence
+    ): String = String.format(
+        Locale.US,
+        "Whisper 전송 생략 · 사유=%s · 발화 %d/%d프레임 · 신호 %dms · 녹음 %dms · 연속 %dms · 유효음성 %dms · 무음제거후 %dms (%.0f KB) → 올리지 않고 다시 듣기",
+        decision.reason, voicedFrames, totalFrames, activeMs, totalMs,
+        evidence.longestRunMs, evidence.voicedMs, trimmedMs, wavBytes / 1024.0
+    )
+
+    /** v3.6.8-context-vad: Whisper 전송 로그 (판단 사유 · 무음 제거 후 길이 · 힌트 글자 수만 — 힌트 원문 없음) */
+    fun formatSendLog(
+        decision: SpeechDecision,
+        trimmedMs: Int,
+        wavBytes: Int,
+        hintChars: Int
+    ): String = String.format(
+        Locale.US,
+        "Whisper 전송 · %dms (%.0f KB) · 사유=%s · 힌트 %d자",
+        trimmedMs, wavBytes / 1024.0, decision.reason, hintChars
+    )
 
     /**
      * 직전 대화 문맥 힌트 (≤ [HINT_MAX_CHARS]자). 비어 있으면 "".

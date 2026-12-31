@@ -1,3 +1,31 @@
+Jini 3.6.8 context-vad (versionCode 61) — 3.6.7-chime-fix 전체 포함 + Whisper 힌트 문맥 오염 방지 · 무음 꼬리 전송 차단 · 진단 로그 강화
+기존 3.6.7-chime-fix(4ed0e6f) 위 1커밋. MediaPlayer + 캐시 WAV 호출음(240/420/620ms · 20ms 무음 간격 · ToneGenerator/AudioTrack 0) · AnswerGuide 무지시문 · Whisper(Groq whisper-large-v3-turbo) · Whisper 여유 +220ms · no_speech 무음 판정 · 구글 STT → 오프라인 1.14 대체 · 1.14 호출어 KWS · StandbyGate 절전 · CommandEnd 무음 2초 · 바지인 0.120/2.0 · WakeWordGuard · EndCommandMatcher(단독 "꺼" 유지) · 쉼표 보존 · 통합 '서버 주소' · GPT 사용 스위치 · 설정 '고정밀 음성인식 (Whisper, 권장)' 은 100% 그대로입니다.
+실사고(2026-12-31 12:40): "치앙마이 싼티탐 맛집 알려줘" → 정상 검색 → "문과 따마 집으로 찾아줘" → "검색 결과가 없어요." → 오인식 문장과 실패 응답이 직전 정상 힌트("치앙마이 싼티탐 맛집")를 덮어써 이후 Whisper 인식이 오염됐습니다. 같은 시각 "Whisper 녹음 2100ms · 신호 0ms · 발화 1/21프레임 · 1.8초 (55 KB)" 조각을 그대로 올려 Whisper 가 "아" 로 받아썼습니다.
+1) Whisper 힌트 문맥 오염 방지 (신규 WhisperHintPolicy.kt · VoiceService.kt · JiniClient.kt)
+   - 마지막 '정상 검색/대화 힌트'만 WhisperHintState 에 따로 보관 (직전 발화·답변 무조건 결합하던 v3.6.7 동작 대체).
+   - 검색 실패 응답(검색 결과가 없어요 · 찾을 수 없어요 · 잘 못 들었 · 오류 · 시간 초과 등) · 통신 오류 · 잘린 인식/군말("아" · "음 음" · 자모) → 정상 힌트 유지(KEPT). 실사고 12:40:33 재현 시나리오에서 힌트 불변.
+   - 정상 응답 → 교체(REPLACED). 새 주제·명시적 국내/해외 지역 전환(서울 강남 · 방콕 등)도 이 경로이며 사유 "새 주제·지역 전환".
+   - 세션 리셋 응답("질문을 처음부터 다시 말씀해 주세요.") → 초기화. 대화 종료(finishConversation) · 새 대화(beginConversation) · 정지 · 일시 중지 · 서비스 종료 → 초기화(RESET) — 이전 검색 힌트가 새 대화로 유입되지 않음.
+   - 서버 /voice 응답의 선택 필드 stt_hint · hint · context_hint 가 있으면 정상 응답일 때만 사용. 없으면 기존 API 와 100% 동일.
+   - sanitizeHint: 링크 · 메일 · 전화번호 · Bearer/JWT/sk-/긴 영숫자 토큰 · 민감 낱말(토큰 · 비밀번호 · 인증키 · 계좌번호 등) 이후 제거, ≤160자.
+   - 로그에는 힌트 원문 없이 "Whisper 힌트 교체/유지/초기화 · 사유 · N자" 만.
+2) Whisper 무음 꼬리 전송 차단 (수정 WhisperSttClient.kt · VoiceService.kt)
+   - 예전 hasEnoughSpeech 마지막 예외(다듬은 오디오 ≥ 500ms) 제거 — 여백 포함 전체 WAV 길이로 판단하지 않음.
+   - 새 analyzeSpeech(pcm, ambient): 원음 20ms 프레임에서 여백 제외 유효 음성 길이 · 가장 긴 연속 구간 · 발화 RMS · 배경 대비 dB · 꼬리 모양(10ms 하위 프레임 어택/단조 감쇠) 계산. 바닥·문턱은 trimSilencePcm16 과 같은 식 max(100, 바닥×2.2) — 음성 수집 · 문턱 · 220ms 여유 · 250ms 여백 무변경.
+   - evaluateSpeech(voicedFrames, activeMs, trimmedBytes, evidence): voicedFrames==0 차단 유지 · voicedFrames>=3 && activeMs>=300ms 정상 통과(기존 유지) · 짧은 발화는 유효 음성 ≥80ms · 연속 ≥80ms · 발화 RMS ≥100 · 배경 대비 ≥6dB 모두 만족해야 통과 · 첫 200ms 안에서 어택 없이 단조 감소하는 꼬리 모양이면 "호출 응답음 꼬리 의심" 차단 (어택 있는 초기 200ms 실제 한 음절은 보호).
+   - 합성 PCM 실사고 재현(2100ms · 꼬리 100ms + 흩어진 20ms 미세 잡음 2개 → 1.77초 · 55 KB, 발화 1/21프레임 · 신호 0ms) → 전송 차단. 350 · 570 · 600ms+ WAV 모두 차단. 떨어진 순간 잡음 2개(여백으로 길어진 1.17초, 연속 20ms) · 기침 60ms · 순간 충격음 20ms · 숨소리 · TV 배경음(발화 0프레임) · TTS 잔향 차단.
+   - 정상 보호 11종: 켜 · 꺼 · 네 · 응 · 예 · 아니 · 종료 · 그만 · 지니야 · 불 꺼 · 사무실 보조등 켜 모두 통과. 작은 목소리 한 음절(RMS 175) · 초기 200ms 실제 한 음절 · 0.5초 이후 발화 · 평소 목소리 장문 통과.
+   - 무음 전송 생략 시 기존 handleSilence 다시 듣기(최대 2회 뒤 대화 종료) 그대로 — 무한 루프 없음.
+3) 진단 로그 보강 (수정 WhisperSttClient.kt formatRecordLog/formatRejectLog/formatSendLog · VoiceService.kt)
+   - 녹음 종료: 전체 녹음 시간 · activeMs · 발화 N/M프레임 · 연속 · 유효음성 · 무음제거후 · 배경 RMS · 대비 dB.
+   - 차단: "Whisper 전송 생략 · 사유=… · 발화 N/M프레임 · 신호 …ms · 녹음 …ms · 연속 …ms · 유효음성 …ms · 무음제거후 …ms (… KB) → 올리지 않고 다시 듣기".
+   - 전송: "Whisper 전송 · …ms (… KB) · 사유=… · 힌트 N자". 원음 · 토큰 · API 키 · 힌트 원문은 로그에 넣지 않음.
+4) 버전 3.6.8-context-vad / versionCode 61 — app/build.gradle.kts · VoiceDiagnostic.kt(APP_VERSION).
+수정 파일: WhisperHintPolicy.kt(신규) · WhisperSttClient.kt · VoiceService.kt · JiniClient.kt · VoiceDiagnostic.kt · app/build.gradle.kts · README.md · UPDATE-KO.txt.
+검증: checks/WhisperSttTest.kt(403 checks — 7부 evaluateSpeech 경계/사유 · 8부 WhisperHintState 유지·교체·미오염·지역 전환·세션 리셋·종료 초기화·서버 선택 필드·민감정보 제거 · 9부 진단 로그 · 10부 합성 PCM → analyzeSpeech → trimSilencePcm16 → WAV → evaluateSpeech 실사고 재현과 정상 발화 보호) · OnlineSttTest(99) · WakeWordGuardTest(478) · EndCommandTest(298) · SimpleGptTest(123) · ChimeTest(601) · VoiceDiagnosticTest(269) · Wake114Test(1,602,827) · QuietWakePolicyTest(125,078) ALL PASS · GitHub Actions assembleDebug · apksigner verify(고정 서명 3cb82c26…8ae0e8) · zipalign · dex ToneGenerator/AudioTrack/TONE_PROP_BEEP 0건.
+미검증(실기기): 보조폰(S10+)·S23+ 실설치·덮어쓰기, 실제 마이크 소리(응답음 꼬리·TTS 잔향·TV·기침)와 합성 PCM 의 차이에 따른 전송/차단 체감, 실제 Whisper 힌트 효과(고유명사 인식률), 실사용 로그의 새 진단 필드. 기존 APK 삭제 금지(같은 고정 서명 키라 덮어쓰기 설치 가능).
+
+---
 Jini 3.6.7 chime-fix (versionCode 60) — 3.6.6-chime-2x 전체 포함 + 호출 응답음 재생을 MediaPlayer + 캐시 WAV 로 교체 (1번 띵 · 2번 딩동 · 3번 딩동뎅이 실제로 서로 다른 소리)
 기존 3.6.6-chime-2x(51b2444) 위 1커밋. AnswerGuide 무지시문 · Whisper(Groq whisper-large-v3-turbo) · hasEnoughSpeech · Whisper 여유 +220ms · no_speech 무음 판정 · 구글 STT → 오프라인 1.14 대체 · 1.14 호출어 KWS · StandbyGate 절전 · CommandEnd 무음 2초 · 바지인 0.120/2.0 · WakeWordGuard · EndCommandMatcher · 쉼표 보존 · 통합 '서버 주소' · GPT 사용 스위치 · 설정 '고정밀 음성인식 (Whisper, 권장)' 은 100% 그대로입니다.
 주인님 신고: "호출음 1 2 3 소리가 똑같은데.. 라벨만 바꿨네...ㅋㅋㅋ 이걸 그냥"

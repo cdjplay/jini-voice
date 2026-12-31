@@ -160,11 +160,15 @@ class VoiceService : Service() {
     private var offlineFallbackArmed = false
 
     // ── v3.6.3-whisper: 고정밀 Whisper 명령 녹음 ──
-    /** Whisper 힌트용 직전 대화 — 마지막 사용자 발화 / 마지막 지니 답변 (음성으로 읽은 문장) */
+    /**
+     * v3.6.8-context-vad: Whisper 힌트 문맥 보호 상태 — 마지막 '정상' 대화/검색 힌트만 보관한다
+     * (검색 실패·통신 오류·잘린 인식·세션 리셋은 덮어쓰지 않고, 대화 종료·새 대화에서 초기화).
+     * 메인 스레드에서만 갱신한다.
+     */
+    private val hintState = WhisperHintState()
+    /** 녹음 스레드가 읽는 현재 힌트 (≤160자 · 메인 스레드에서만 갱신) */
     @Volatile
-    private var lastUserText: String? = null
-    @Volatile
-    private var lastAssistantText: String? = null
+    private var whisperHint: String = ""
     /** 이번 대화에서 Whisper 가 실패해 구글 SpeechRecognizer 로 대체했는지 (같은 대화의 다음 듣기도 구글) */
     private var whisperFallbackInTurn = false
     /** Whisper 녹음 세대 — stop/재시작할 때마다 올라가서 이전 녹음 스레드를 취소한다 */
@@ -227,6 +231,7 @@ class VoiceService : Service() {
     override fun onDestroy() {
         if(currentService===this) currentService=null
         turnGen++
+        applyHintDecision(hintState.reset("서비스 종료"))
         running = false
         foregroundStarted = false
         captureConversation = false
@@ -344,6 +349,7 @@ class VoiceService : Service() {
         LogBus.add("서비스", "정지")
         cancelBootDelay()
         turnGen++
+        applyHintDecision(hintState.reset("정지"))
         running = false
         paused = false
         conversation = false
@@ -375,6 +381,7 @@ class VoiceService : Service() {
         if (!paused) {
             paused = true
             turnGen++
+            applyHintDecision(hintState.reset("일시 중지"))
             conversation = false
             captureConversation = false
             listeningActive = false
@@ -653,6 +660,8 @@ class VoiceService : Service() {
         if (!running) return
         cancelBootDelay()
         config = Settings.get(this)
+        // v3.6.8-context-vad: 새 대화(새 세션) — 이전 검색 힌트를 물려받지 않게 초기화
+        applyHintDecision(hintState.reset("새 대화 시작"))
         turnGen++
         val gen = turnGen
         conversation = true
@@ -872,14 +881,22 @@ class VoiceService : Service() {
             } catch (t: Throwable) {
                 // 무시
             }
+            val totalMs = total / 16
+            val original = pcm.copyOf(total)
+            // v3.6.8-context-vad: 여백을 뺀 실제 음성 근거 (20ms 프레임 · 연속 구간 · 에너지 · 배경 대비 · 꼬리 모양)
+            val evidence = WhisperSttClient.analyzeSpeech(original, ambient)
+            val trimmed = WhisperSttClient.trimSilencePcm16(original, WhisperSttClient.TRIM_PADDING_MS, ambient)
+            val trimmedMs = trimmed.size / 16
             LogBus.add(
                 "인식",
-                "Whisper 녹음 종료 · " + reason + " · " + total / 16 + "ms · 신호 " + activeMs +
-                    "ms · 발화 " + voicedFrames + "/" + frames + "프레임"
+                WhisperSttClient.formatRecordLog(reason, totalMs, activeMs, voicedFrames, frames, evidence, trimmedMs)
             )
-            val trimmed = WhisperSttClient.trimSilencePcm16(pcm.copyOf(total), WhisperSttClient.TRIM_PADDING_MS, ambient)
             if (trimmed.isEmpty()) {
-                LogBus.add("인식", "Whisper 녹음에 말소리가 없어요 → 올리지 않고 다시 듣기")
+                LogBus.add(
+                    "인식",
+                    "Whisper 전송 생략 · 사유=말소리 없음(무음 제거 후 0ms) · 녹음 " + totalMs +
+                        "ms · 발화 " + voicedFrames + "/" + frames + "프레임 → 올리지 않고 다시 듣기"
+                )
                 main.post {
                     if (isWhisperActive(gen, myWhisper)) {
                         listeningActive = false
@@ -895,15 +912,12 @@ class VoiceService : Service() {
                 main.post { if (isWhisperActive(gen, myWhisper)) onWhisperFailed(gen) }
                 return
             }
-            // v3.6.4-whisper-fix: 응답음 꼬리·숨소리·배경 잡음 조각은 Whisper 로 올리지 않는다 ("아" · "오븐 비공자" 헛인식 차단)
-            if (!WhisperSttClient.hasEnoughSpeech(voicedFrames, activeMs, wav.size)) {
+            // v3.6.8-context-vad: 응답음 꼬리·숨소리·기침·배경 잡음은 Whisper 로 올리지 않는다 ("아" · "오븐 비공자" 헛인식 차단)
+            val decision = WhisperSttClient.evaluateSpeech(voicedFrames, activeMs, wav.size, evidence)
+            if (!decision.send) {
                 LogBus.add(
                     "인식",
-                    String.format(
-                        Locale.US,
-                        "Whisper 전송 생략 · 짧은 소리(발화 %d/%d프레임 · 신호 %dms · %.1f초 (%.0f KB)) → 올리지 않고 다시 듣기",
-                        voicedFrames, frames, activeMs, trimmed.size / (WhisperSttClient.SAMPLE_RATE * 1.0), wav.size / 1024.0
-                    )
+                    WhisperSttClient.formatRejectLog(decision, voicedFrames, frames, activeMs, totalMs, trimmedMs, wav.size, evidence)
                 )
                 main.post {
                     if (isWhisperActive(gen, myWhisper)) {
@@ -913,12 +927,13 @@ class VoiceService : Service() {
                 }
                 return
             }
+            // v3.6.8-context-vad: 실패·오류로 오염되지 않은 '마지막 정상 힌트'만 보낸다 (≤160자 · 힌트 글자 수만 로그)
+            val hint = whisperHint
             LogBus.add(
                 "인식",
-                String.format(Locale.US, "Whisper 전송 · %.1f초 (%.0f KB)", trimmed.size / (WhisperSttClient.SAMPLE_RATE * 1.0), wav.size / 1024.0)
+                WhisperSttClient.formatSendLog(decision, trimmedMs, wav.size, hint.length)
             )
             main.post { if (isWhisperActive(gen, myWhisper)) setPhase(VoicePhase.RECOGNIZING, "Whisper 인식 중…") }
-            val hint = WhisperSttClient.buildHint(lastUserText, lastAssistantText)
             val cfg = Settings.get(this)
             val result = WhisperSttClient.uploadWav(cfg.baseUrl, cfg.token, wav, hint, WHISPER_TIMEOUT_MS)
             main.post {
@@ -1300,8 +1315,7 @@ class VoiceService : Service() {
         silenceRetries = 0
         wakeRetries = 0
         fragmentRetries = 0
-        // v3.6.3-whisper: 다음 발화의 Whisper 힌트로 쓸 직전 사용자 질문
-        lastUserText = text
+        // v3.6.3-whisper: 다음 발화의 Whisper 힌트는 답변 도착 때 hintState 가 정한다
         val seq = ++requestSeq
         thinkingStartedAt = SystemClock.elapsedRealtime()
         setPhase(VoicePhase.THINKING, "지니가 생각 중…")
@@ -1314,12 +1328,24 @@ class VoiceService : Service() {
             main.post {
                 if (seq != requestSeq || !isTurnActive(gen)) return@post
                 if (reply.error.isNotEmpty()) {
+                    // v3.6.8-context-vad: 통신 오류는 직전 정상 힌트를 덮어쓰지 않는다
+                    applyHintDecision(hintState.onReply(text, "", replyOk = false))
                     LogBus.add("8095", "오류: " + reply.error)
                     AppState.answerQuestion = text
                     AppState.lastReply = "(" + reply.error + ")"
                     val spoken = if (reply.errorSpeech.isNotEmpty()) reply.errorSpeech else "지니한테 연결하지 못했어요."
                     speakReply(spoken, gen)
                 } else {
+                    // v3.6.8-context-vad: 정상 대화/검색이면 교체 · 검색 실패/잘린 인식/세션 리셋이면 유지·초기화
+                    applyHintDecision(
+                        hintState.onReply(
+                            text,
+                            presentation[1],
+                            replyOk = true,
+                            replyText = reply.text,
+                            serverHint = reply.sttHint
+                        )
+                    )
                     AppState.answerQuestion = AnswerGuide.question(text)
                     AppState.lastReply = (if(reply.paidAnswer) "GPT 유료 답변\n\n" else "") + presentation[0] + reply.evidence
                     LogBus.add(if(reply.paidAnswer) "지니 GPT" else "지니", presentation[0])
@@ -1332,8 +1358,7 @@ class VoiceService : Service() {
     private fun speakReply(text: String, gen: Int) {
         if (!isTurnActive(gen)) return
         val cfg = config
-        // v3.6.3-whisper: 다음 발화의 Whisper 힌트로 쓸 직전 답변
-        lastAssistantText = text
+        // v3.6.3-whisper: 다음 발화의 Whisper 힌트는 askJini 응답 처리 때 hintState 가 정한다 (v3.6.8)
         setPhase(VoicePhase.SPEAKING, "답변 중…")
         // v3.5.9-bargein-end: 답변을 읽는 동안 "지니야" 하면 바로 멈추고 다시 듣는다
         startBargeIn()
@@ -1434,9 +1459,27 @@ class VoiceService : Service() {
         }, waitMs)
     }
 
+    /**
+     * v3.6.8-context-vad: 힌트 갱신 결과를 Whisper 힌트 스냅샷에 반영하고 진단 로그를 한 줄 남긴다.
+     *  - 힌트 원문은 로그에 쓰지 않는다 (글자 수만) · REPLACED/KEPT/RESET 여부와 사유만 기록.
+     *  - 초기화는 지울 힌트가 있을 때만 로그를 남긴다 (호출어 대기마다 반복 로그 방지).
+     */
+    private fun applyHintDecision(d: HintDecision) {
+        val had = whisperHint.isNotEmpty()
+        whisperHint = d.hint
+        when (d.action) {
+            HintAction.REPLACED -> LogBus.add("인식", "Whisper 힌트 교체 · " + d.reason + " · " + d.length + "자")
+            HintAction.KEPT -> LogBus.add("인식", "Whisper 힌트 유지 · " + d.reason + " · " + d.length + "자")
+            HintAction.RESET -> if (had) LogBus.add("인식", "Whisper 힌트 초기화 · " + d.reason)
+            HintAction.NONE -> {}
+        }
+    }
+
     private fun finishConversation(reason: String, gen: Int) {
         if (gen != turnGen) return
         turnGen++
+        // v3.6.8-context-vad: 대화 종료 — 이전 검색 힌트가 다음 새 대화로 유입되지 않게 초기화
+        applyHintDecision(hintState.reset("대화 종료"))
         conversation = false
         captureConversation = false
         listeningActive = false

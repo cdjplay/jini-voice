@@ -22,6 +22,39 @@
 
 ---
 
+## v3.6.8-context-vad 변경 (2026-12-31 · `versionCode 61`) — Whisper 힌트 문맥 오염 방지 · 무음 꼬리 전송 차단 · 진단 로그 강화
+
+> v3.6.7-chime-fix(`4ed0e6f`) 전체가 그대로 들어 있습니다. MediaPlayer + 캐시 WAV 호출음(240/420/620ms · 20ms 무음 간격 · `ToneGenerator`/`AudioTrack` 0줄) · `AnswerGuide` 무지시문 · Whisper(Groq `whisper-large-v3-turbo`) · Whisper 여유 +220ms · `no_speech` 무음 판정 · 구글 STT → 오프라인 1.14 대체 · 1.14 호출어 KWS·`StandbyGate` 절전 · 바지인(0.120/2.0) · `CommandEnd` 무음 2초 · 쉼표 보존 · `WakeWordGuard` · `EndCommandMatcher`(단독 "꺼" 기본 종료 유지) · 통합 `서버 주소` · `GPT 사용` 스위치 · 설정 '고정밀 음성인식 (Whisper, 권장)' 은 **무변경**입니다.
+> 실사고(2026-12-31 12:40): "치앙마이 싼티탐 맛집 알려줘" → 정상 검색 → "문과 따마 집으로 찾아줘" → **"검색 결과가 없어요."** → 오인식 문장과 실패 응답이 직전 정상 힌트("치앙마이 싼티탐 맛집")를 덮어써 이후 Whisper 인식이 계속 오염됐습니다. 같은 시각 `Whisper 녹음 2100ms · 신호 0ms · 발화 1/21프레임 · 1.8초 (55 KB)` 조각을 그대로 올려 Whisper 가 "아" 로 받아썼습니다.
+
+- **① Whisper 힌트 문맥 오염 방지 (신규 `WhisperHintPolicy.kt` · `VoiceService.kt` · `JiniClient.kt`)**
+  - 마지막 '정상 검색/대화 힌트'만 `WhisperHintState` 에 따로 보관합니다. 직전 발화·답변을 무조건 합치던 v3.6.7 동작을 대체합니다.
+  - 검색 실패 응답(`검색 결과가 없어요` · `찾을 수 없어요` · `잘 못 들었` · `오류` · `시간 초과` 등) · 통신 오류(`reply.error`) · 잘린 인식/군말(`아` · `음 음` · 자모) · 의미 불명확 발화는 정상 힌트를 **덮어쓰지 않고 그대로 유지**(KEPT).
+  - 정상 응답이면 새 힌트로 **교체**(REPLACED) — 새 주제·명시적 국내/해외 지역 전환도 이 경로이며 사유를 `새 주제·지역 전환` 으로 남깁니다.
+  - 세션 리셋 응답(`질문을 처음부터 다시 말씀해 주세요.`) → **초기화**. 대화 종료(`finishConversation`) · 새 대화(`beginConversation`) · 정지 · 일시 중지 · 서비스 종료에서 **초기화**(RESET) — 이전 검색 힌트가 다음 새 대화로 유입되지 않습니다.
+  - 서버 `/voice` 응답의 선택 필드 `stt_hint` · `hint` · `context_hint` 가 있으면 정상 응답일 때만 그 값을 힌트로 씁니다. 없으면 기존과 100% 동일하게 동작합니다.
+  - 힌트 정리(`sanitizeHint`): 링크 · 메일 · 전화번호 · `Bearer`/JWT/`sk-`/긴 영숫자 토큰 모양 · 민감 낱말(토큰 · 비밀번호 · 인증키 · 계좌번호 등) 이후를 지우고 **≤160자**로 자릅니다.
+  - 힌트는 Whisper `?hint=` 보조 자료로만 쓰이며 사용자 발화를 바꾸지 않습니다. 로그에는 힌트 원문 없이 `Whisper 힌트 교체/유지/초기화 · 사유 · N자` 만 남깁니다.
+- **② Whisper 무음 꼬리 전송 차단 (`WhisperSttClient.kt` · `VoiceService.kt`)**
+  - 예전 `hasEnoughSpeech` 마지막 예외(`다듬은 오디오 ≥ 500ms`)를 제거 — 앞뒤 여백을 포함한 전체 WAV 길이로 판단하지 않습니다.
+  - 새 `analyzeSpeech(pcm, ambient)` 가 원음 20ms 프레임에서 **여백 제외 유효 음성 길이 · 가장 긴 연속 구간 · 발화 RMS · 배경 대비(dB) · 꼬리 모양(10ms 하위 프레임의 어택/단조 감쇠)** 을 잽니다. 바닥·문턱은 `trimSilencePcm16` 과 같은 식(`max(100, 바닥×2.2)`), **음성 수집·문턱·220ms 여유·250ms 여백은 그대로**입니다.
+  - `evaluateSpeech(voicedFrames, activeMs, trimmedBytes, evidence)`:
+    - `voicedFrames == 0` → 차단 유지.
+    - `voicedFrames ≥ 3 && activeMs ≥ 300ms` → 길이와 무관하게 정상 통과(기존 유지).
+    - 짧은 발화는 **유효 음성 ≥ 80ms · 연속 구간 ≥ 80ms · 발화 RMS ≥ 100 · 배경 대비 ≥ 6dB** 를 모두 만족해야 통과. 첫 200ms(`CommandEnd.SOUND_SKIP_SAMPLES`) 안에서 시작해 어택 없이 단조 감소하는 꼬리 모양이면 **호출 응답음·TTS 꼬리 의심**으로 차단 — 어택이 있는 초기 200ms 실제 한 음절은 보호합니다.
+  - 실사고 재현(합성 PCM 2100ms · 꼬리 100ms + 흩어진 20ms 미세 잡음 2개 → 1.77초 · 55 KB): `발화 1/21프레임 · 신호 0ms` 그대로지만 이제 **전송 차단**. 350/570/600ms+ WAV 모두 차단. 떨어진 순간 잡음 2개(여백으로 길어진 1.17초)도 연속 20ms → 차단. 기침 60ms · 순간 충격음 20ms · 숨소리 · TV 배경음(발화 0프레임) · TTS 잔향 차단.
+  - 정상 보호: `켜` · `꺼` · `네` · `응` · `예` · `아니` · `종료` · `그만` · `지니야` · `불 꺼` · `사무실 보조등 켜` 11종 전부 통과 · 작은 목소리 한 음절(RMS 175) 통과 · 녹음 시작 직후(초기 200ms) 실제 한 음절 통과 · 평소 목소리 장문 통과.
+  - 무음 전송 생략 시 기존 `handleSilence` 다시 듣기(최대 2회 뒤 대화 종료) 그대로 — 무한 반복 없음.
+- **③ 진단 로그 보강 (`formatRecordLog` · `formatRejectLog` · `formatSendLog`)**
+  - 녹음 종료 로그에 전체 녹음 시간 · `activeMs` · `발화 N/M프레임` · **연속(ms)** · **유효음성(ms)** · **무음제거후(ms)** · 배경 RMS · 대비 dB 를 추가.
+  - 차단 로그: `Whisper 전송 생략 · 사유=… · 발화 N/M프레임 · 신호 …ms · 녹음 …ms · 연속 …ms · 유효음성 …ms · 무음제거후 …ms (… KB) → 올리지 않고 다시 듣기`.
+  - 전송 로그: `Whisper 전송 · …ms (… KB) · 사유=… · 힌트 N자`. 원음 저장 · 토큰 · API 키 · 힌트 원문은 로그에 넣지 않습니다.
+- **④ 버전 3.6.8-context-vad / versionCode 61** — `app/build.gradle.kts` · `VoiceDiagnostic.APP_VERSION`. 고정 서명 키(`3cb82c26…8ae0e8`) 그대로라 덮어쓰기 설치됩니다.
+
+검증: `checks/WhisperSttTest.kt`(403 checks — 7부 evaluateSpeech 경계 · 8부 WhisperHintState(실사고 미오염/지역 전환/세션 리셋/종료 초기화/서버 선택 필드/민감정보 제거) · 9부 진단 로그 · 10부 합성 PCM → analyzeSpeech → trimSilencePcm16 → WAV → evaluateSpeech 실제 경로) · `OnlineSttTest`(99) · `WakeWordGuardTest`(478) · `EndCommandTest`(298) · `SimpleGptTest`(123) · `ChimeTest`(601) · `VoiceDiagnosticTest`(269) · `Wake114Test`(1,602,827) · `QuietWakePolicyTest`(125,078) ALL PASS.
+
+---
+
 ## v3.6.7-chime-fix 변경 (2026-12-31 · `versionCode 60`) — 호출 응답음 재생을 MediaPlayer + 캐시 WAV 로 교체 (1번 띵 · 2번 딩동 · 3번 딩동뎅이 실제로 서로 다른 소리)
 
 > v3.6.6-chime-2x(`51b2444`) 전체가 그대로 들어 있습니다. `AnswerGuide` 무지시문(질문 원문만 전송) · Whisper(Groq `whisper-large-v3-turbo`) · `hasEnoughSpeech` · Whisper 여유 +220ms · `no_speech` 무음 판정 · 구글 STT → 오프라인 1.14 대체 · 1.14 호출어 KWS·`StandbyGate` 절전 · 바지인(0.120/2.0) · `CommandEnd` 무음 2초 · 쉼표 보존 · `WakeWordGuard` · `EndCommandMatcher` · 통합 `서버 주소` · `GPT 사용` 스위치 · 설정 '고정밀 음성인식 (Whisper, 권장)' 은 **무변경**입니다.
