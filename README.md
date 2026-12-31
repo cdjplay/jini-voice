@@ -22,6 +22,23 @@
 
 ---
 
+## v3.6.4-whisper-fix 변경 (2026-12-31 · `versionCode 57`) — 첫 호출 "아" 헛인식 제거 · 무음 환각 차단
+
+> v3.6.3-whisper(`afe6015`) 전체가 그대로 들어 있습니다. Whisper(Groq `whisper-large-v3-turbo`), 문맥 힌트, 구글 STT → 오프라인 1.14 대체, 1.14 호출어 KWS·`StandbyGate` 절전, 바지인(0.120/2.0), `CommandEnd` 무음 2초, `AnswerGuide` 1~2문장, 쉼표 보존, `WakeWordGuard`, `EndCommandMatcher`, 통합 `서버 주소`, `GPT 사용` 스위치, 호출 응답음 4종·볼륨·미리 듣기는 **무변경**입니다.
+
+실사고(2026-12-31 v3.6.3 라이브 로그 `10:38:40 ~ 10:40:16`):
+- Groq Whisper 자체는 훌륭했습니다 — `318~486ms`, `"사무실 보조등 켜져 있으면 꺼줘."` · `"사무실 보조등 꺼."` · `"방금 끈 거 켜줘."` · `"종료."` 100% 정확.
+- 그런데 **호출 응답음(띵띵) 직후에만 3번 연속**(`10:38:43` · `10:38:59` · `10:39:17`) `Whisper 녹음 종료 · 무음 2초 · 2100ms · 신호 0ms · 발화 1/21프레임` → **`0.3초 (10 KB)`** 조각을 그대로 Whisper 로 올려 `"아"` 로 받아썼고, `"너무 짧은 인식('아') — 다시 들을게요"` TTS 로 매 첫 차례를 날렸습니다.
+- `10:41:23`에는 **아무 말도 안 했는데** `"오븐 비공자"` 라는 무음 환각이 올라와 엉뚱한 답변이 나갔습니다.
+
+- **① 업로드 전 '진짜 말소리' 검사 (`WhisperSttClient.hasEnoughSpeech`)** — 녹음이 끝나면 `voicedFrames · activeMs · 다듬은 WAV 크기` 로 먼저 판단합니다.
+  - 통과: `발화 프레임 ≥ 3`(300ms) **그리고** `신호 ≥ 300ms` — 실제 발화(`"종료"` 5/28프레임 · 500ms · 31 KB, `"사무실 보조등 꺼."` 16/42프레임 · 1600ms · 77 KB)는 항상 통과.
+  - 짧은 말 보호: 그보다 짧아도 다듬은 오디오가 **500ms 이상**이면 통과 — `"꺼"` · `"켜"` · `"응"` 같은 한 음절(1프레임 + 앞뒤 250ms 여백 = 600ms ≈ 19 KB)은 그대로 인식됩니다.
+  - 탈락: 응답음 꼬리 `1/21프레임 · 신호 0ms · 0.3초(10 KB)`(오디오 311ms) · 맨 앞 2프레임 꼬리(200+250=450ms) · 발화 프레임 0 — **Whisper 로 올리지 않고** `[인식] Whisper 전송 생략 · 짧은 소리(...) → 올리지 않고 다시 듣기` 로그만 남기고 조용히 `handleSilence`(가짜 "아" 말풍선 0 · Groq 호출 0 · "너무 짧은 인식" TTS 0).
+- **② Whisper 경로 여유 +220ms (`OnlineSttPolicy.whisperMicOpenDelayMs` · `VoiceService.micOpenDelayFor`)** — 호출 응답음(띵띵 210ms → 210+220=430ms) · 답변 TTS 완료 뒤 · 호출어 단독 재청취 · 바지인 재청취 · 1글자 조각 안내 TTS 뒤 모두 Whisper 경로에서는 **+220ms** 뒤에 마이크를 엽니다(구글 STT 경로는 v3.6.2 그대로 +120ms). 응답음·TTS 꼬리가 애초에 녹음에 잡히지 않게 합니다. 시작 로그: `Whisper 음성인식 준비 — 응답음=띵띵 (경쾌한 2음) · 볼륨=80 · 재생=true · 시작음 210ms + 여유 220ms 뒤 마이크를 엽니다`.
+- **③ 무음·환각 응답은 조용히 다시 듣기 (`SttResult.noSpeech` · `parseSttResponse` · `VoiceService.runWhisperCapture`)** — 서버 `/voice/stt` 가 `{"ok": true, "text": "", "no_speech": true, ...}` 또는 빈 `text` 를 돌려주면 오류도 발화도 아니므로 `[인식] Whisper 무음 판정 (no_speech · groq · XXXms) → 다시 듣기` 를 남기고 `handleSilence` 로 다시 듣습니다. **절대 `askJini` 로 보내지 않습니다.** `handleHeard` 도 빈 텍스트를 거부합니다.
+- **④ 버전 3.6.4-whisper-fix / versionCode 57** — `app/build.gradle.kts` · `VoiceDiagnostic.APP_VERSION`. 고정 서명 키(`3cb82c26…8ae0e8`) 그대로라 덮어쓰기 설치됩니다.
+
 ## v3.6.3-whisper 변경 (2026-12-31 · `versionCode 56`) — 고정밀 음성인식(무료 Whisper) 기본 · 실패 시 구글 STT → 오프라인 1.14 대체
 
 > v3.6.2-online-stt(`63d397a`) 전체가 그대로 들어 있습니다. 1.14 호출어 KWS(`ko-kws-zipformer-tiny` 8.9MB · `StandbyGate` 절전), 바지인(0.120/2.0), `CommandEnd` 무음 2초 종료, `WakeWordGuard`(호출어 단독 · 1글자 조각), `EndCommandMatcher`, 통합 `서버 주소`, `GPT 사용` 스위치 하나, 호출 응답음 4종·볼륨·미리 듣기, `AnswerGuide` 1~2문장, 쉼표 보존은 **무변경**입니다.

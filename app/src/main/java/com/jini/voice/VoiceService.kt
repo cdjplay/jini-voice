@@ -83,6 +83,8 @@ class VoiceService : Service() {
         private const val FRAGMENT_MIN_SIGNAL_MS = 600
         /** v3.6.2-online-stt: 시작음·TTS 가 끝난 뒤 마이크를 열기까지 여유 (ms) — OnlineSttPolicy.MIC_GUARD_MS 와 같다 */
         private const val ONLINE_MIC_GUARD_MS = 120L
+        /** v3.6.4-whisper-fix: Whisper 경로의 시작음·TTS 뒤 여유 (ms) — OnlineSttPolicy.WHISPER_MIC_GUARD_MS 와 같다 (응답음 꼬리 차단) */
+        private const val WHISPER_MIC_GUARD_MS = 220L
         /** v3.6.2-online-stt: 온라인 SpeechRecognizer 무응답 감시 (ms) — 이 안에 아무 콜백이 없으면 다시 듣는다 (OnlineSttPolicy.RECOG_TIMEOUT_MS 와 같다) */
         private const val ONLINE_RECOG_TIMEOUT_MS = 15000L
         /** v3.6.3-whisper: Whisper 업로드 응답 제한 (ms) — WhisperSttClient.DEFAULT_TIMEOUT_MS 와 같다 */
@@ -686,19 +688,34 @@ class VoiceService : Service() {
         val chime = WakeChime.normalizeOption(cfg.wakeChime)
         val chimeVolume = WakeChime.normalizeVolume(cfg.wakeChimeVolume)
         val played = runCatching { WakeChimePlayer.play(chime, chimeVolume) }.getOrDefault(false)
-        val waitMs = OnlineSttPolicy.micOpenDelayMs(chime, played)
+        // v3.6.4-whisper-fix: Whisper 경로는 응답음 꼬리가 섞이지 않게 여유를 220ms 로 넓힌다 (구글 STT 는 120ms 그대로)
+        val whisperPath = usesWhisperCapture()
+        val waitMs = micOpenDelayFor(chime, played)
+        val guardMs = if (whisperPath) WHISPER_MIC_GUARD_MS else ONLINE_MIC_GUARD_MS
         setPhase(VoicePhase.PREPARING, "듣기 준비 중…")
         LiveTranscriptBus.updatePartial("듣기 준비 중…", lastRmsLevel, lastDbLevel)
         LogBus.add(
             "인식",
-            "온라인 음성인식 준비 — 응답음=" + WakeChime.label(chime) + " · 볼륨=" + chimeVolume +
-                " · 재생=" + played + " · 시작음 " + (waitMs - ONLINE_MIC_GUARD_MS) + "ms + 여유 " + ONLINE_MIC_GUARD_MS +
+            (if (whisperPath) "Whisper 음성인식 준비" else "온라인 음성인식 준비") +
+                " — 응답음=" + WakeChime.label(chime) + " · 볼륨=" + chimeVolume +
+                " · 재생=" + played + " · 시작음 " + (waitMs - guardMs) + "ms + 여유 " + guardMs +
                 "ms 뒤 마이크를 엽니다 (TTS·시작음 누출 방지)"
         )
         main.postDelayed({
             if (isTurnActive(gen) && !listeningActive) startListening(gen)
         }, waitMs)
     }
+
+    /** v3.6.4-whisper-fix: 이번 듣기가 Whisper 경로인가 (설정 켜짐 + 이번 대화에서 구글로 대체되지 않았을 때) */
+    private fun usesWhisperCapture(): Boolean = Settings.whisperStt(this) && !whisperFallbackInTurn
+
+    /** v3.6.4-whisper-fix: 시작음·TTS 가 끝난 뒤 마이크를 열 때까지 — Whisper 경로는 시작음 길이 + 220ms, 구글 STT 는 + 120ms */
+    private fun micOpenDelayFor(chime: String, played: Boolean): Long =
+        if (usesWhisperCapture()) OnlineSttPolicy.whisperMicOpenDelayMs(chime, played)
+        else OnlineSttPolicy.micOpenDelayMs(chime, played)
+
+    /** v3.6.4-whisper-fix: TTS 안내 뒤 마이크를 다시 열기까지 여유 — Whisper 경로면 220ms */
+    private fun postCueGuardMs(): Long = if (usesWhisperCapture()) WHISPER_MIC_GUARD_MS else ONLINE_MIC_GUARD_MS
 
     private var listenStart = 0L
     private var commandAmbient = -1.0
@@ -726,7 +743,7 @@ class VoiceService : Service() {
             return
         }
         // v3.6.3-whisper: 고정밀 Whisper(서버 /voice/stt) — 설정 켜짐 + 이번 대화에서 실패해 대체되지 않았을 때
-        if (Settings.whisperStt(this) && !whisperFallbackInTurn) {
+        if (usesWhisperCapture()) {
             startWhisperCapture(gen)
             return
         }
@@ -862,7 +879,7 @@ class VoiceService : Service() {
             )
             val trimmed = WhisperSttClient.trimSilencePcm16(pcm.copyOf(total), WhisperSttClient.TRIM_PADDING_MS, ambient)
             if (trimmed.isEmpty()) {
-                LogBus.add("인식", "Whisper 녹음에 말소리가 없어요 → 다시 듣기")
+                LogBus.add("인식", "Whisper 녹음에 말소리가 없어요 → 올리지 않고 다시 듣기")
                 main.post {
                     if (isWhisperActive(gen, myWhisper)) {
                         listeningActive = false
@@ -878,6 +895,24 @@ class VoiceService : Service() {
                 main.post { if (isWhisperActive(gen, myWhisper)) onWhisperFailed(gen) }
                 return
             }
+            // v3.6.4-whisper-fix: 응답음 꼬리·숨소리·배경 잡음 조각은 Whisper 로 올리지 않는다 ("아" · "오븐 비공자" 헛인식 차단)
+            if (!WhisperSttClient.hasEnoughSpeech(voicedFrames, activeMs, wav.size)) {
+                LogBus.add(
+                    "인식",
+                    String.format(
+                        Locale.US,
+                        "Whisper 전송 생략 · 짧은 소리(발화 %d/%d프레임 · 신호 %dms · %.1f초 (%.0f KB)) → 올리지 않고 다시 듣기",
+                        voicedFrames, frames, activeMs, trimmed.size / (WhisperSttClient.SAMPLE_RATE * 1.0), wav.size / 1024.0
+                    )
+                )
+                main.post {
+                    if (isWhisperActive(gen, myWhisper)) {
+                        listeningActive = false
+                        handleSilence(gen)
+                    }
+                }
+                return
+            }
             LogBus.add(
                 "인식",
                 String.format(Locale.US, "Whisper 전송 · %.1f초 (%.0f KB)", trimmed.size / (WhisperSttClient.SAMPLE_RATE * 1.0), wav.size / 1024.0)
@@ -889,14 +924,16 @@ class VoiceService : Service() {
             main.post {
                 if (!isWhisperActive(gen, myWhisper)) return@post
                 listeningActive = false
-                if (result.ok && result.text.isNotBlank()) {
+                if (result.ok && !result.noSpeech && result.text.isNotBlank()) {
                     val prov = result.provider.ifEmpty { "whisper" }
                     LogBus.add("인식", "Whisper 결과 (" + prov + " · " + result.latencyMs + "ms): \"" + result.text + "\"")
                     handleHeard(result.text, gen)
                 } else if (result.ok) {
+                    // v3.6.4-whisper-fix: no_speech: true · 빈 텍스트는 오류도 발화도 아니다 → 조용히 다시 듣기 (askJini 로 보내지 않는다)
+                    val why = if (result.noSpeech) "no_speech" else "빈 텍스트"
                     LogBus.add(
                         "인식",
-                        "Whisper 결과 없음 (" + result.provider.ifEmpty { "whisper" } + " · " + result.latencyMs + "ms) → 다시 듣기"
+                        "Whisper 무음 판정 (" + why + " · " + result.provider.ifEmpty { "whisper" } + " · " + result.latencyMs + "ms) → 다시 듣기"
                     )
                     handleSilence(gen)
                 } else {
@@ -1159,6 +1196,12 @@ class VoiceService : Service() {
 
     private fun handleHeard(text: String, gen: Int) {
         if (!isTurnActive(gen)) return
+        // v3.6.4-whisper-fix: 빈 텍스트는 발화가 아니다 — AI로 보내지 않고 다시 듣는다
+        if (text.isBlank()) {
+            LogBus.add("인식", "빈 인식 결과 → 다시 듣기")
+            handleSilence(gen)
+            return
+        }
         AppState.lastHeard = text
         LogBus.add("나", VoicePrivacy.safe(text))
         LiveTranscriptBus.updateFinal(text, lastRmsLevel, lastDbLevel)
@@ -1210,8 +1253,10 @@ class VoiceService : Service() {
             main.postDelayed({ if (isTurnActive(gen)) startListening(gen) }, 150L)
             return
         }
+        // v3.6.4-whisper-fix: Whisper 경로면 안내 TTS 꼬리가 섞이지 않게 220ms 여유
+        val guardMs = postCueGuardMs()
         sp.speak(FRAGMENT_PROMPT, cfg.ttsRate) {
-            main.postDelayed({ if (isTurnActive(gen)) startListening(gen) }, ONLINE_MIC_GUARD_MS)
+            main.postDelayed({ if (isTurnActive(gen)) startListening(gen) }, guardMs)
         }
     }
 
@@ -1235,7 +1280,8 @@ class VoiceService : Service() {
         setPhase(VoicePhase.RECOGNIZING, "다시 말씀해 주세요")
         LiveTranscriptBus.updatePartial("다시 말씀해 주세요", lastRmsLevel, lastDbLevel)
         // v3.6.2-online-stt: 응답음이 끝난 뒤 +120ms 여유 뒤에 마이크를 연다 (응답음 누출 방지)
-        val waitMs = OnlineSttPolicy.micOpenDelayMs(chime, played)
+        // v3.6.4-whisper-fix: Whisper 경로는 +220ms 여유 (micOpenDelayFor)
+        val waitMs = micOpenDelayFor(chime, played)
         main.postDelayed({
             if (isTurnActive(gen)) startListening(gen)
         }, waitMs)
@@ -1291,6 +1337,8 @@ class VoiceService : Service() {
         setPhase(VoicePhase.SPEAKING, "답변 중…")
         // v3.5.9-bargein-end: 답변을 읽는 동안 "지니야" 하면 바로 멈추고 다시 듣는다
         startBargeIn()
+        // v3.6.4-whisper-fix: Whisper 경로면 답변 TTS 꼬리가 섞이지 않게 220ms 여유 (구글 STT 는 120ms 그대로)
+        val guardMs = postCueGuardMs()
         speaker?.speak(text, cfg.ttsRate) {
             // v3.6.2-online-stt: TTS 가 끝난 뒤 +120ms 여유 뒤에 마이크를 연다 (답변 꼬리가 다음 인식에 섞이지 않게)
             main.postDelayed({
@@ -1298,7 +1346,7 @@ class VoiceService : Service() {
                     stopBargeIn()
                     startListening(gen)
                 }
-            }, ONLINE_MIC_GUARD_MS)
+            }, guardMs)
         }
     }
 
@@ -1379,7 +1427,8 @@ class VoiceService : Service() {
         setPhase(VoicePhase.RECOGNIZING, "다시 말씀해 주세요")
         LiveTranscriptBus.updatePartial("다시 말씀해 주세요", lastRmsLevel, lastDbLevel)
         // v3.6.2-online-stt: 응답음이 끝난 뒤 +120ms 여유 뒤에 마이크를 연다 (응답음 누출 방지)
-        val waitMs = OnlineSttPolicy.micOpenDelayMs(chime, played)
+        // v3.6.4-whisper-fix: Whisper 경로는 +220ms 여유 (micOpenDelayFor)
+        val waitMs = micOpenDelayFor(chime, played)
         main.postDelayed({
             if (isTurnActive(gen)) startListening(gen)
         }, waitMs)

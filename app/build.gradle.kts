@@ -49,8 +49,8 @@ android {
         applicationId = "com.jini.voice"
         minSdk = 26
         targetSdk = 34
-        versionCode = 56
-        versionName = "3.6.3-whisper"
+        versionCode = 57
+        versionName = "3.6.4-whisper-fix"
 
         // 갤럭시 S10+(arm64) + 구형 32비트 기기까지 커버하되 APK 용량은 줄입니다.
         ndk {

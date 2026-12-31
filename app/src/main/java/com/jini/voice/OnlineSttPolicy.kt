@@ -17,6 +17,11 @@ object OnlineSttPolicy {
     const val DEFAULT_ONLINE_STT = true
     /** 시작음·TTS 가 끝난 뒤 마이크를 열기까지 여유 (ms) — VoiceService.ONLINE_MIC_GUARD_MS 와 같다 */
     const val MIC_GUARD_MS = 120
+    /**
+     * v3.6.4-whisper-fix: Whisper 경로(서버 /voice/stt)에서 시작음·TTS 뒤 여유 (ms) — VoiceService.WHISPER_MIC_GUARD_MS 와 같다.
+     * 실사고: 띵띵(210ms) + 120ms 여유로 마이크를 열자 응답음 꼬리가 1프레임 잡혀 "아" 로 받아썼다 → Whisper 는 220ms 여유.
+     */
+    const val WHISPER_MIC_GUARD_MS = 220
     /** 온라인 SpeechRecognizer 무응답 감시 (ms) — 이 안에 아무 콜백이 없으면 다시 듣는다 */
     const val RECOG_TIMEOUT_MS = 15000
 
@@ -35,6 +40,15 @@ object OnlineSttPolicy {
     fun micOpenDelayMs(chimeOption: String, chimePlayed: Boolean): Long {
         val chimeMs = if (chimePlayed) WakeChime.durationMs(chimeOption).toLong() else 0L
         return chimeMs + MIC_GUARD_MS
+    }
+
+    /**
+     * v3.6.4-whisper-fix: Whisper 경로에서 호출 응답음이 끝난 뒤 마이크를 열 때까지 (ms) — 응답음 길이 + 220ms 여유
+     * (꺼짐·재생 실패면 220ms). 응답음 꼬리가 Whisper 입력에 섮이는 것을 막는다.
+     */
+    fun whisperMicOpenDelayMs(chimeOption: String, chimePlayed: Boolean): Long {
+        val chimeMs = if (chimePlayed) WakeChime.durationMs(chimeOption).toLong() else 0L
+        return chimeMs + WHISPER_MIC_GUARD_MS
     }
 
     /**

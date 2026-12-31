@@ -1,3 +1,22 @@
+Jini 3.6.4 whisper-fix (versionCode 57) — 3.6.3-whisper 전체 포함 + 첫 호출 "아" 헛인식 제거 · 무음 환각 차단
+기존 3.6.3-whisper(afe6015) 위 최소 수정. Whisper(Groq whisper-large-v3-turbo) · 문맥 힌트 · 구글 SpeechRecognizer → 오프라인 1.14 대체 · 1.14 호출어 KWS · StandbyGate 절전 · QuietCommand(v3.6.1) · CommandEnd 무음 2초 · 바지인 0.120/2.0 · WakeWordGuard · EndCommandMatcher · AnswerGuide 1~2문장 · 쉼표 보존 · 통합 '서버 주소' · GPT 사용 스위치 · 호출 응답음 4종·볼륨·미리 듣기는 100% 그대로입니다.
+실사고(2026-12-31 10:38:43 · 10:38:59 · 10:39:17): 호출 응답음(띵띵) 직후 "Whisper 녹음 종료 · 무음 2초 · 2100ms · 신호 0ms · 발화 1/21프레임" → 0.3초(10 KB) 조각을 Whisper 로 올려 "아" 로 받아쓰고 "너무 짧은 인식('아') — 다시 들을게요" TTS 로 매 첫 차례를 날렸습니다. 10:41:23에는 아무 말도 안 했는데 "오븐 비공자" 무음 환각이 올라갔습니다.
+1) 업로드 전 '진짜 말소리' 검사 (수정 WhisperSttClient.kt · VoiceService.kt)
+   - hasEnoughSpeech(voicedFrames, activeMs, trimmedBytes): 발화 프레임 ≥ 3(300ms) 그리고 신호 ≥ 300ms → 통과 ("종료" 5/28프레임·500ms·31KB, "사무실 보조등 꺼." 16/42프레임·1600ms·77KB 전부 통과).
+   - 그보다 짧아도 다듬은 오디오가 500ms 이상이면 통과 — "꺼"·"켜"·"응" 한 음절(1프레임 + 앞뒤 250ms 여백 = 600ms ≈ 19KB)은 그대로 인식. 발화 프레임 0 이면 길이와 무관하게 탈락.
+   - 응답음 꼬리 1/21프레임·신호 0ms·0.3초(10KB, 오디오 311ms) · 맨 앞 2프레임 꼬리(200+250=450ms)는 Whisper 로 올리지 않고 [인식] Whisper 전송 생략 · 짧은 소리(...) → 올리지 않고 다시 듣기 → handleSilence (가짜 "아" 말풍선 0 · Groq 호출 0 · "너무 짧은 인식" TTS 0).
+2) Whisper 경로 마이크 여유 +220ms (수정 OnlineSttPolicy.kt · VoiceService.kt)
+   - OnlineSttPolicy.WHISPER_MIC_GUARD_MS = 220 · whisperMicOpenDelayMs(시작음 길이 + 220ms): 띵띵 210+220=430ms · 딩동 260+220=480ms · 단음 80+220=300ms · 끄기 220ms.
+   - 호출 응답음 뒤 · 답변 TTS 완료 뒤 · 호출어 단독 재청취 · 바지인 재청취 · 1글자 조각 안내 TTS 뒤 모두 Whisper 경로면 +220ms. 구글 STT 경로는 v3.6.2 그대로 +120ms (micOpenDelayMs 무변경). 시작 로그 "Whisper 음성인식 준비 — 응답음=... · 시작음 210ms + 여유 220ms 뒤 마이크를 엽니다".
+3) 무음·환각 응답은 조용히 다시 듣기 (수정 WhisperSttClient.kt · VoiceService.kt)
+   - SttResult.noSpeech 추가 · parseSttResponse 가 no_speech / noSpeech 를 읽습니다.
+   - {"ok": true, "text": "", "no_speech": true} 또는 빈 text → [인식] Whisper 무음 판정 (no_speech · groq · XXXms) → 다시 듣기 → handleSilence. 절대 askJini 로 보내지 않습니다. handleHeard 도 빈 텍스트를 거부합니다.
+4) 버전 3.6.4-whisper-fix / versionCode 57 — app/build.gradle.kts · VoiceDiagnostic.kt(APP_VERSION).
+수정 파일: WhisperSttClient.kt · OnlineSttPolicy.kt · VoiceService.kt · VoiceDiagnostic.kt · app/build.gradle.kts · README.md · UPDATE-KO.txt.
+검증: checks/WhisperSttTest.kt(확장 — hasEnoughSpeech 실사고 3건 포함 · no_speech 파싱 · Whisper 여유 220ms) · OnlineSttTest(87) · Wake114Test(1,602,827) · EndCommandTest(298) · SimpleGptTest(123) · ChimeTest(141) · VoiceDiagnosticTest · WakeWordGuardTest(478) · QuietWakePolicyTest(125,078) ALL PASS · GitHub Actions assembleDebug · apksigner verify(고정 서명 3cb82c26…8ae0e8) · zipalign.
+미검증(실기기·실서버): 보조폰(S10+)·S23+ 실설치·덮어쓰기, 실제 마이크로 첫 호출 "아" 미발생·한 음절 명령 통과 체감, 8095/8096 HOTFIX8.2 서버의 no_speech 응답 실연동(서버는 별도 작업). 기존 APK 삭제 금지(같은 고정 서명 키라 덮어쓰기 설치 가능).
+
+---
 Jini 3.6.3 whisper (versionCode 56) — 3.6.2-online-stt 전체 포함 + 고정밀 음성인식(무료 서버 Whisper · Groq whisper-large-v3-turbo) 기본 · 실패 시 구글 SpeechRecognizer → 오프라인 1.14 대체
 기존 3.6.2(63d397a) 위 추가 변경. 1.14 호출어 KWS·절전(StandbyGate)·호출 감도 2단, QuietCommand(v3.6.1 게인·리미터), CommandEnd 무음 2초, 바지인 0.120/2.0, WakeWordGuard(호출어 단독·1글자 조각), 종료어 판정, 통합 '서버 주소', GPT 사용 스위치 하나, 호출 응답음 4종·볼륨·미리 듣기, AnswerGuide 1~2문장, 쉼표 보존은 100% 그대로입니다.
 1) 고정밀 음성인식 Whisper 기본 (신규 WhisperSttClient.kt · Settings.whisperStt · VoiceService.kt · SherpaKwsWakeEngine.kt)
