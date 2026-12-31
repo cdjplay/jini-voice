@@ -927,7 +927,8 @@ class VoiceService : Service() {
                 }
                 return
             }
-            // v3.6.8-context-vad: 실패·오류로 오염되지 않은 '마지막 정상 힌트'만 보낸다 (≤160자 · 힌트 글자 수만 로그)
+            // v3.6.8-context-vad + v3.6.10-anti-echo: 실패·오류로 오염되지 않은 짧은 키워드 힌트만 보낸다
+            // (place_hint ≤40자 · 키워드 ≤32자 · 기본 "" · 힌트 글자 수만 로그)
             val hint = whisperHint
             LogBus.add(
                 "인식",
@@ -936,12 +937,22 @@ class VoiceService : Service() {
             main.post { if (isWhisperActive(gen, myWhisper)) setPhase(VoicePhase.RECOGNIZING, "Whisper 인식 중…") }
             val cfg = Settings.get(this)
             val result = WhisperSttClient.uploadWav(cfg.baseUrl, cfg.token, wav, hint, WHISPER_TIMEOUT_MS)
+            // v3.6.10-anti-echo: Whisper 결과가 보낸 힌트의 메아리(부분 문자열/높은 일치율)이고 대비<26dB 면 환각
+            //   (실사고 13:54:39: 대비 20.0dB · 200ms 잡음 → 힌트 100자 문장을 그대로 복창)
+            val hintEcho = result.ok && !result.noSpeech && result.text.isNotBlank() &&
+                WhisperHintPolicy.isHintEcho(result.text, hint, evidence.contrastDb, activeMs)
             main.post {
                 if (!isWhisperActive(gen, myWhisper)) return@post
                 listeningActive = false
                 if (result.ok && !result.noSpeech && result.text.isNotBlank()) {
                     val prov = result.provider.ifEmpty { "whisper" }
                     LogBus.add("인식", "Whisper 결과 (" + prov + " · " + result.latencyMs + "ms): \"" + result.text + "\"")
+                    if (hintEcho) {
+                        // v3.6.10-anti-echo: 환각(무음 재청취) — 이 문장을 지니에게 보내지 않고 다시 듣는다
+                        LogBus.add("대화", "힌트 메아리 의심 — 다시 들을게요")
+                        handleSilence(gen)
+                        return@post
+                    }
                     handleHeard(result.text, gen)
                 } else if (result.ok) {
                     // v3.6.4-whisper-fix: no_speech: true · 빈 텍스트는 오류도 발화도 아니다 → 조용히 다시 듣기 (askJini 로 보내지 않는다)

@@ -17,8 +17,10 @@ import java.util.Locale
  *  - 호출어("지니야")는 그대로 1.14 오프라인 KWS 가 잡고, 깨어난 뒤 본문·명령만 이 경로로 받는다.
  *  - 녹음은 16kHz 모노 PCM16 원음 그대로 모아 [buildWav16kMono] 로 표준 44바이트 RIFF/WAVE 로 만든다.
  *  - 앞뒤 무음이 길면 [trimSilencePcm16] 로 다듬되 앞뒤 250ms 는 남겨 첫·마지막 음절을 절대 자르지 않는다.
- *  - 직전 대화의 사용자 발화 · 지니 답변에서 짧은 힌트([buildHint], ≤ 160자)를 만들어 `?hint=` 로 보낸다
+ *  - 직전 대화의 짧은 키워드 힌트(WhisperHintPolicy.buildKeywordHint · ≤ 32자)를 만들어 `?hint=` 로 보낸다
  *    (Whisper 가 "산티탐 무카타" · "다낭" 같은 후속 발화의 고유명사를 바로잡게 해 준다).
+ *    v3.6.10-anti-echo: AI 답변 문장을 그대로 넣던 [buildHint] 는 더 이상 whisperHint 에 쓰지 않는다
+ *    (13:54:38 에 Whisper 가 100자 답변을 그대로 복창한 실사고). [buildHint] 는 기존 함수 시험용으로만 남긴다.
  *  - 실패(구서버 HTTP 404 · 429 · 시간 초과 · 연결 실패 · 빈 응답 · ok=false)면 VoiceService 가
  *    구글 SpeechRecognizer(ko-KR) 로 대체하고, 그마저 네트워크 오류면 기존 오프라인 1.14 로 이어 간다.
  *  - v3.6.4-whisper-fix: 업로드 전에 [hasEnoughSpeech] 로 '진짜 말소리'인지 먼저 본다 — 호출 응답음 꼬리
@@ -30,6 +32,9 @@ import java.util.Locale
  *    이제 [analyzeSpeech] 로 원음 20ms 프레임의 실제 음성 프레임 수 · 연속 구간 · 에너지 · 배경 대비 · 여백 제외
  *    유효 음성 길이 · 꼬리 모양(시작부터 단조 감쇠)을 재고, 짧은 발화는 그 근거가 충분할 때만 올린다.
  *    (음성 수집·문턱·220ms 여유·250ms 여백은 그대로 — 판단 근거만 바꿨다)
+ *  - v3.6.10-anti-echo: 대비가 [LOW_CONTRAST_MAX_DB](22dB) 미만인 저대비 주변 잡음은 길이와 무관하게
+ *    Whisper 로 보내지 않는다 (실사고 13:53:06~13:54:38: 대비 15.0~20.0dB · 140~660ms 잡음 5턴 → "눈을 감고").
+ *    실제 발화 6턴은 31.0~37.2dB · 조용한 방 작은 목소리는 보통 24dB 이상 → 그대로 통과.
  *
  *  인증은 기존 8095 호출과 같다: `Authorization: Bearer {token}` · 본문은 `Content-Type: audio/wav` 원음 WAV.
  *  응답: {"ok": true, "text": "...", "provider": "groq", "model": "whisper-large-v3-turbo", "latency_ms": 812}
@@ -79,6 +84,13 @@ object WhisperSttClient {
     const val MIN_SHORT_CONTRAST_DB = 6.0
     /** 짧은 발화로 인정할 최소 발화 RMS — QuietCommand 발화 문턱(100)과 같은 값 */
     const val MIN_SHORT_VOICED_RMS = QuietCommand.MIN_VOICED_RMS
+    /** v3.6.10-anti-echo: 이 대비(dB) 미만은 길이와 무관하게 저대비 주변 잡음으로 본다 — Whisper 로 보내지 않는다 */
+    const val LOW_CONTRAST_MAX_DB = 22.0
+    /** v3.6.10-anti-echo: 짧은 저대비 잡음 기준 — 연속 구간이 이 값(ms) 미만이고 대비 < 22dB */
+    const val LOW_CONTRAST_RUN_MS = 300
+    /** v3.6.10-anti-echo: 아주 짧은 저대비 잡음 기준 — 신호 ≤ 250ms 이고 대비 < 21dB */
+    const val LOW_CONTRAST_SHORT_DB = 21.0
+    const val LOW_CONTRAST_SHORT_ACTIVE_MS = 250
     /** CommandEnd 가 active 누적에서 빼는 첫 0.2초 — 응답음·TTS 꼬리가 떨어지는 창 */
     const val GUARD_TAIL_MS = CommandEnd.SOUND_SKIP_SAMPLES * 1000 / SAMPLE_RATE
     /** 꼬리 판정용 10ms 하위 프레임 (160샘플) */
@@ -363,7 +375,10 @@ object WhisperSttClient {
      *      발화 RMS ≥ [MIN_SHORT_VOICED_RMS] · 배경 대비 ≥ [MIN_SHORT_CONTRAST_DB].
      *  - 첫 0.2초([GUARD_TAIL_MS]) 안에서 가장 긴 구간이 시작부터 단조 감소하는 꼬리 모양([SpeechEvidence.fadingTail])이면
      *    호출 응답음·TTS 잔향 꼬리로 보고 탈락 — 어택이 있는('초기 200ms'의 실제 짧은 한 음절) 발화는 통과한다.
-     *  - [trimmedBytes] 는 44바이트 WAV 헤더를 포함한 WAV 전체 크기 (여기서는 '오디오가 있는가'만 본다).
+     *  - [trimmedBytes] 는 44바이트 WAV 헤더를 포함한 WAV 전체 크기 (여기서는 '오디오가 있는지'만 본다).
+     *  - v3.6.10-anti-echo: 배경 대비 < 22dB 인 저대비 주변 잡음([isLowContrastNoise])은
+     *    짧든 길든 Whisper 로 보내지 않는다 (실사고 13:53:06~13:54:38 환각 루프).
+     *    실제 발화(31~37dB) · 조용한 방 작은 목소리(보통 24dB 이상) · 보호 발화 11종은 그대로 통과.
      */
     fun evaluateSpeech(
         voicedFrames: Int,
@@ -374,28 +389,55 @@ object WhisperSttClient {
         if (voicedFrames < 1) return SpeechDecision(false, "발화 0프레임")
         val audioBytes = trimmedBytes - WAV_HEADER_BYTES
         if (audioBytes < BYTES_PER_MS) return SpeechDecision(false, "오디오 없음")
-        if (voicedFrames >= MIN_VOICED_FRAMES && activeMs >= MIN_ACTIVE_MS) return SpeechDecision(true, "정상 발화")
-        if (evidence.voicedFrames < 1) return SpeechDecision(false, "유효 음성 0프레임")
-        if (evidence.voicedMs < MIN_SHORT_VOICED_MS) {
-            return SpeechDecision(false, "유효 음성 짧음(" + evidence.voicedMs + "ms)")
+        val strong = voicedFrames >= MIN_VOICED_FRAMES && activeMs >= MIN_ACTIVE_MS
+        if (!strong) {
+            if (evidence.voicedFrames < 1) return SpeechDecision(false, "유효 음성 0프레임")
+            if (evidence.voicedMs < MIN_SHORT_VOICED_MS) {
+                return SpeechDecision(false, "유효 음성 짧음(" + evidence.voicedMs + "ms)")
+            }
+            if (evidence.longestRunMs < MIN_SHORT_RUN_MS) {
+                return SpeechDecision(false, "연속 음성 짧음(" + evidence.longestRunMs + "ms)")
+            }
+            if (evidence.voicedRms < MIN_SHORT_VOICED_RMS) {
+                return SpeechDecision(false, "음성 에너지 약함(" + Math.round(evidence.voicedRms) + ")")
+            }
+            if (evidence.contrastDb < MIN_SHORT_CONTRAST_DB) {
+                return SpeechDecision(
+                    false,
+                    String.format(Locale.US, "배경 대비 약함(%.1fdB)", evidence.contrastDb)
+                )
+            }
+            if (evidence.longestRunStartMs in 0 until GUARD_TAIL_MS && evidence.fadingTail) {
+                return SpeechDecision(false, "호출 응답음 꼬리 의심(첫 " + evidence.longestRunStartMs + "ms · 단조 감쇠)")
+            }
         }
-        if (evidence.longestRunMs < MIN_SHORT_RUN_MS) {
-            return SpeechDecision(false, "연속 음성 짧음(" + evidence.longestRunMs + "ms)")
-        }
-        if (evidence.voicedRms < MIN_SHORT_VOICED_RMS) {
-            return SpeechDecision(false, "음성 에너지 약함(" + Math.round(evidence.voicedRms) + ")")
-        }
-        if (evidence.contrastDb < MIN_SHORT_CONTRAST_DB) {
+        // v3.6.10-anti-echo: 저대비 주변 잡음 — 강한 발화(3프레임·300ms)라도 대비<22dB·보내지 않는다
+        if (isLowContrastNoise(evidence, activeMs)) {
             return SpeechDecision(
                 false,
-                String.format(Locale.US, "배경 대비 약함(%.1fdB)", evidence.contrastDb)
+                String.format(Locale.US, "저대비 잡음(대비 %.1fdB · 연속 %dms)", evidence.contrastDb, evidence.longestRunMs)
             )
         }
-        if (evidence.longestRunStartMs in 0 until GUARD_TAIL_MS && evidence.fadingTail) {
-            return SpeechDecision(false, "호출 응답음 꼬리 의심(첫 " + evidence.longestRunStartMs + "ms · 단조 감쇠)")
-        }
+        if (strong) return SpeechDecision(true, "정상 발화")
         val why = if (voicedFrames == 1 && activeMs == 0) "짧은 한 음절(초기 구간)" else "짧은 발화"
         return SpeechDecision(true, why)
+    }
+
+    /**
+     * v3.6.10-anti-echo: 저대비 주변 잡음 판정 (실사고 13:53:06 ~ 13:54:38).
+     *  - 짧은 저대비 잡음: 대비 < 22dB && 연속 < 300ms — 13:53:27(15.0dB · 연속 160ms) ·
+     *    13:53:52(19.2dB · 200ms) · 13:54:19(18.6dB · 200ms) · 13:54:38(20.0dB · 200ms)
+     *  - 아주 짧은 저대비 잡음: 신호 ≤ 250ms && 대비 < 21dB
+     *  - 긴 저대비 배경 잡음: 길지만 대비 < 22dB — 13:53:06(15.8dB · 14.7초 · 연속 660ms)
+     *  - 실제 발화 6턴은 31.0~37.2dB · 조용한 방 작은 목소리는 보통 24dB 이상 → 보호된다.
+     *  → 결국 대비 22dB 미만은 길이와 무관하게 Whisper 로 보내지 않는다.
+     */
+    fun isLowContrastNoise(evidence: SpeechEvidence, activeMs: Int): Boolean {
+        val c = evidence.contrastDb
+        val shortLowContrast = c < LOW_CONTRAST_MAX_DB && evidence.longestRunMs < LOW_CONTRAST_RUN_MS
+        val veryShortLowContrast = activeMs <= LOW_CONTRAST_SHORT_ACTIVE_MS && c < LOW_CONTRAST_SHORT_DB
+        val longLowContrast = c < LOW_CONTRAST_MAX_DB
+        return shortLowContrast || veryShortLowContrast || longLowContrast
     }
 
     /** v3.6.8-context-vad: evaluateSpeech 의 통과 여부만 — 이름 유지 (hasEnoughSpeech) */

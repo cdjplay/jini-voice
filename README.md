@@ -22,6 +22,35 @@
 
 ---
 
+## v3.6.10-anti-echo 변경 (2026-12-31 · `versionCode 63`) — Whisper 힌트 메아리·환각 루프 차단 (긴 AI 문장 힌트 → 짧은 키워드 · 저대비 잡음 전송 차단 · 힌트 복창 드롭)
+
+> v3.6.9-final(`5790fa1`) 전체가 그대로 들어 있습니다. MediaPlayer + 캐시 WAV 호출음(240/420/620ms · 20ms 무음 간격 · `ToneGenerator`/`AudioTrack` 0건) · `AnswerGuide` 무지시문 · Whisper(Groq `whisper-large-v3-turbo`) · Whisper 여유 +220ms · Whisper VAD 무음 꼬리 차단(`analyzeSpeech` · `evaluateSpeech`) · 힌트 문맥 오염 방지(`WhisperHintState`) · 실패 응답 힌트 차단(`ReplyStatus` · `place_hint`) · 진단 표시 정확성 · `no_speech` 무음 판정 · 구글 STT → 오프라인 1.14 대체 · 1.14 호출어 KWS · `StandbyGate` 절전 · 바지인(0.120/2.0) · `CommandEnd` 무음 2초 · `WakeWordGuard` · `EndCommandMatcher` · GPT 사용 스위치 · 설정 '고정밀 음성인식 (Whisper, 권장)' 은 **무변경**입니다.
+> 실사고(2026-12-31 13:53:06 ~ 13:54:39): "눈 예보" 답변(54자)이 힌트로 들어간 뒤, **200ms 저대비 잡음**(대비 18.6~20.0dB · 연속 140~160ms) 5턴이 Whisper 로 올라가 **"눈을 감고"** 로 환각됐고, 13:54:38 에는 AI 답변 100자 문장("눈을 감고 편안한 자세를 유지하며 방금 안내한 근육 이완법을 바로 시작해 보세요. …")을 Whisper 가 **토씨 하나 안 틀리고 그대로 복창**했습니다. 같은 시간 실제 발화 6턴은 대비 31.0~37.2dB 였습니다.
+
+- **① Whisper 힌트를 "긴 AI 문장"이 아닌 "짧은 키워드"로 (`WhisperHintPolicy.kt`)**
+  - 일반 대화에서 AI 답변 문장을 `whisperHint` 에 그대로 넣지 않습니다. 지니 답변에서는 지역·주제 낱말만 취합니다.
+  - 서버 `place_hint`(확정 검색 조건, 예: "치앙마이 싼티탐 맛집")는 그대로 쓰되 **≤40자**(`PLACE_HINT_MAX_CHARS`).
+  - 일반 대화는 사용자 발화의 지역·주제어·내용어만 **≤32자**(`KEYWORD_HINT_MAX_CHARS` · 최대 5낱말 · `buildKeywordHint`). 조사·서술형 어미·요청 어구·지시어는 뺍니다(예: "치앙마이 싼티탐 맛집 알려줘" → `치앙마이 싼티탐 맛집`). 뽑을 것이 없으면 빈 힌트(`""`, 힌트 없이 전송)로 교체해 이전 힌트도 지웁니다.
+  - 서버 `stt_hint`·`hint`·`context_hint` 문자열은 **짧은 키워드(≤32자 · 문장부호/서술형 끝맺음 없음)** 일 때만 씁니다. 문장형·긴 문장(예: 94자 AI 답변)은 버립니다.
+  - 힌트 원문은 로그에 남기지 않습니다(`Whisper 힌트 교체 · 사유 · N자`).
+- **② Whisper 힌트 메아리(환각) 차단 (`WhisperHintPolicy.isHintEcho` · `VoiceService.kt`)**
+  - Whisper 결과가 보낸 힌트의 **부분 문자열**이거나 공백·구두점 제거 후 **정규화 일치율 ≥ 0.6**(`ECHO_MATCH_RATIO`)이고, 동시에 **대비 < 26dB**(`ECHO_CONTRAST_DB`) 또는 신호 ≤ 300ms 이면 환각으로 드롭합니다.
+  - 드롭 시 `[대화] 힌트 메아리 의심 — 다시 들을게요` 로그를 남기고 무음 재청취(`handleSilence`)로 돌아갑니다 — 그 문장을 지니에게 보내지 않습니다.
+  - **대비 ≥ 26dB 인 정상 발화는 절대 드롭하지 않습니다.**
+- **③ 저대비 주변 잡음 전송 차단 보강 (`WhisperSttClient.kt`)**
+  - 기존 보호 조건(켜 · 꺼 · 네 · 응 · 예 · 아니 · 종료 · 그만 · 지니야 · 불 꺼 · 사무실 보조등 켜 11종 · 작은 목소리 한 음절(RMS 175) · 초기 200ms 한 음절 · 꼬리 모양 · 3프레임/300ms 규칙 · 220ms 여유 · 250ms 여백)은 그대로 유지합니다.
+  - `isLowContrastNoise`: 대비 < 22dB(`LOW_CONTRAST_MAX_DB`) 인 저대비 잡음은 **짧든 길든** Whisper 로 보내지 않습니다.
+    - 짧은 저대비 잡음: 대비 < 22dB && 연속 < 300ms — 13:53:27(15.0dB · 연속 160ms) · 13:53:52(19.2dB · 200ms) · 13:54:19(18.6dB · 200ms) · 13:54:38(20.0dB · 200ms)
+    - 아주 짧은 저대비 잡음: 신호 ≤ 250ms && 대비 < 21dB
+    - 긴 저대비 배경 잡음: 13:53:06(15.8dB · 14.7초 · 연속 660ms · 40/147프레임) — 길이와 무관하게 대비 < 22dB 이면 차단
+  - 차단 사유 로그: `Whisper 전송 생략 · 사유=저대비 잡음(대비 15.8dB · 연속 660ms) · … → 올리지 않고 다시 듣기`.
+  - 실제 발화 6턴(31.0~37.2dB) · 보호 발화 11종 · 조용한 방 작은 목소리(배경 대비 24dB 이상)는 그대로 통과합니다. 대비 22dB 경계(22.0 통과 · 21.99 차단)로 시험합니다.
+  - ※ 대비 22dB 미만은 저대비 잡음으로 봅니다 — 기존 시험 ⑭(배경 60 · 음성 240 = 대비 12dB)는 차단으로 바뀌고, 조용한 방 배경 40 · 음성 700(대비 24dB) 통과로 검증합니다.
+- **④ 버전 `3.6.10-anti-echo` / `versionCode 63`** — `app/build.gradle.kts` · `VoiceDiagnostic.kt`(APP_VERSION). 고정 서명 키(`3cb82c26…8ae0e8`) 그대로라 덮어쓰기 설치됩니다.
+- **검증**: `checks/WhisperSttTest.kt`(626 checks — 12부 v3.6.10 신규: 환각 5턴 전부 차단 · 실제 발화 6턴(31~37dB) 통과 · 보호 발화 11종 통과 · 긴 AI 답변이 힌트로 안 들어감 · place_hint 정상 유지 · 힌트 메아리 판정) · `checks/VoiceDiagnosticTest.kt`(380 checks) · 나머지 7개 시험 ALL PASS · GitHub Actions assembleDebug · apksigner verify · zipalign · dex `ToneGenerator`/`AudioTrack`/`TONE_PROP_BEEP`/`MODE_STATIC` 0건.
+
+---
+
 ## v3.6.9-final 변경 (2026-12-31 · `versionCode 62`) — Whisper 힌트 실패 차단 강화 · 진단 표시 정확성 (카카오 로컬 "구버전 서버" 오표시 수정 · 최종 채택 AI)
 
 > v3.6.8-context-vad(`0ae50c3`) 전체가 그대로 들어 있습니다. MediaPlayer + 캐시 WAV 호출음(240/420/620ms · 20ms 무음 간격 · `ToneGenerator`/`AudioTrack` 0줄) · `AnswerGuide` 무지시문 · Whisper(Groq `whisper-large-v3-turbo`) · Whisper 여유 +220ms · Whisper VAD 무음 꼬리 차단 · Whisper 힌트 문맥 오염 방지 · `no_speech` 무음 판정 · 구글 STT → 오프라인 1.14 대체 · 1.14 호출어 KWS·`StandbyGate` 절전 · 바지인(0.120/2.0) · `CommandEnd` 무음 2초 · 쉼표 보존 · `WakeWordGuard` · `EndCommandMatcher`(단독 "꺼" 기본 종료 유지) · 통합 `서버 주소` · `GPT 사용` 스위치 · 설정 '고정밀 음성인식 (Whisper, 권장)' 은 **무변경**입니다.

@@ -29,6 +29,18 @@ import java.util.Locale
  *  - 서버가 선택 필드(stt_hint · hint · context_hint · place_hint 객체)로 확정 문맥을 보내오면 실패 응답이 아닐 때 그 값을 쓴다.
  *  - 힌트에는 링크·메일·전화번호·토큰·인증키·비밀번호 같은 민감 정보를 남기지 않고 160자로 자른다.
  *  - 힌트는 Whisper `?hint=` 보조 자료로만 쓰이며 사용자 발화 자체를 바꾸지 않는다.
+ *
+ * v3.6.10-anti-echo (실사고 2026-12-31 13:53:06 ~ 13:54:39):
+ *   AI 답변 100자 문장("눈을 감고 편안한 자세를 유지하며 방금 안내한 근육 이완법을 바로 시작해 보세요.")이
+ *   그대로 `?hint=` 로 들어가자, 200ms 저대비 잡음(대비 18.6~20.0dB)에 Whisper 가 그 문장을 100% 복창했다.
+ *  - [WhisperHintState.onReply] 는 이제 **문장형 힌트를 만들지 않는다**.
+ *      · 서버 place_hint(확정 검색 조건) → 그대로, ≤40자([PLACE_HINT_MAX_CHARS]).
+ *      · 일반 대화 → 사용자 발화의 지역·주제어·내용어만 ≤32자([KEYWORD_HINT_MAX_CHARS] · [buildKeywordHint]).
+ *        AI 답변 문장은 절대 넣지 않는다(지니 답변에서는 지역·주제 낱말만).
+ *      · 뽑을 것이 없으면 "" (힌트 없이 전송).
+ *      · 서버 stt_hint 등 문자열은 짧은 키워드(≤32자 · 문장부호/서술형 어미 없음)일 때만 쓴다.
+ *  - [isHintEcho]: Whisper 결과가 보낸 힌트의 메아리(부분 문자열/높은 정규화 일치율)이고 동시에
+ *    대비 < 26dB(또는 신호 ≤300ms)면 환각으로 보고 드롭한다 — 높은 대비(≥26dB) 정상 발화는 절대 드롭하지 않는다.
  */
 enum class HintAction { NONE, KEPT, REPLACED, RESET }
 
@@ -96,7 +108,8 @@ class WhisperHintState {
     ): HintDecision {
         val st = status ?: ReplyStatus()
         val server = WhisperHintPolicy.sanitizeHint(serverHint)
-        val place = WhisperHintPolicy.sanitizeHint(st.placeHint)
+        // v3.6.10-anti-echo: place_hint(확정 검색 조건)는 그대로 ≤40자만
+        val place = WhisperHintPolicy.placeHintOf(st.placeHint)
         val spoken = WhisperHintPolicy.sanitizeHint(assistantText)
         val rawReply = replyText ?: assistantText ?: ""
         // 1) 서버 세션 리셋 응답("질문을 처음부터 다시 말씀해 주세요.") → 힌트 초기화
@@ -115,15 +128,19 @@ class WhisperHintState {
             if (textFail) return hold("검색 실패 응답")
             return hold("구조화 실패 응답(" + WhisperHintPolicy.failureStateLabel(st) + ")")
         }
-        // 4) 서버가 확정 문맥 힌트를 주면 그것을 사용 (없으면 기존 API 그대로)
-        if (server.isNotEmpty()) return replace(server, if (place.isNotEmpty()) "서버 place_hint" else "서버 힌트")
+        // 4) v3.6.10-anti-echo: 서버 place_hint(확정 검색 조건) → 그대로 ≤40자
         if (place.isNotEmpty()) return replace(place, "서버 place_hint")
-        // 5) 잘린 인식·군말 등 의미 불명확 발화 → 정상 힌트 유지
+        // 5) 서버 선택 필드(stt_hint 등)는 '짧은 키워드'일 때만 사용 — 문장형·긴 문장은 버린다(원문 복창 환각 차단)
+        if (server.isNotEmpty() && WhisperHintPolicy.isKeywordLikeHint(server)) {
+            return replace(server.take(WhisperHintPolicy.KEYWORD_HINT_MAX_CHARS).trim(), "서버 힌트")
+        }
+        // 6) 잘린 인식·군말 등 의미 불명확 발화 → 정상 힌트 유지
         val u = WhisperHintPolicy.sanitizeHint(userText)
         if (!WhisperHintPolicy.isMeaningfulUtterance(u)) return hold("잘린/의미 불명확 발화")
-        // 6) 정상 대화·검색(검증된 최소 업체 답변 포함) → 새 힌트로 교체
-        val built = WhisperSttClient.buildHint(u, spoken)
-        if (built.isEmpty()) return hold("빈 힌트")
+        // 7) 정상 대화 → 사용자 발화의 짧은 키워드만(≤32자 · 기본 "")으로 교체.
+        //    v3.6.10-anti-echo: AI 답변 문장은 절대 힌트에 넣지 않는다 (지니 답변에서는 지역·주제 낱말만).
+        //    뽑을 것이 없으면 빈 힌트로 교체해 이전 힌트도 지운다.
+        val built = WhisperHintPolicy.buildKeywordHint(u, spoken)
         val reason = when {
             WhisperHintPolicy.isExplicitTopicSwitch(u) -> "새 주제·지역 전환"
             st.evidenceFallback -> "검증된 최소 답변"
@@ -220,6 +237,43 @@ object WhisperHintPolicy {
     /** place_hint 객체에서 힌트로 삼을 필드 순서 */
     private val PLACE_HINT_FIELDS = arrayOf("country", "city", "district", "cuisine", "purpose")
 
+    // ───────────────────── v3.6.10-anti-echo: 짧은 키워드 힌트 · 힌트 메아리 판정 ─────────────────────
+
+    /** v3.6.10-anti-echo: 서버 place_hint 최대 글자 수 (확정 검색 조건은 그대로) */
+    const val PLACE_HINT_MAX_CHARS = 40
+    /** v3.6.10-anti-echo: 일반 대화 키워드 힌트 최대 글자 수 (문장형 힌트 금지) */
+    const val KEYWORD_HINT_MAX_CHARS = 32
+    /** v3.6.10-anti-echo: 키워드 힌트 최대 낱말 수 */
+    const val KEYWORD_HINT_MAX_TOKENS = 5
+    /** v3.6.10-anti-echo: 힌트 메아리 판정 — 대비가 이 값(dB) 이상인 정상 발화는 절대 드롭하지 않는다 */
+    const val ECHO_CONTRAST_DB = 26.0
+    /** v3.6.10-anti-echo: 힌트 메아리 판정 — 짧은 신호 기준(ms) */
+    const val ECHO_SHORT_ACTIVE_MS = 300
+    /** v3.6.10-anti-echo: 힌트 메아리 판정 — 정규화 일치율 문턱 */
+    const val ECHO_MATCH_RATIO = 0.6
+
+    /** 키워드로 쓰지 않는 흔한 지시어·요청 어구 */
+    private val HINT_STOPWORDS = setOf(
+        "여기", "거기", "저기", "그거", "이거", "저거", "그것", "이것", "저것",
+        "다른", "이런", "그런", "저런", "무슨", "어떤", "어느", "어때", "뭐야", "뭔데",
+        "그래", "그럼", "그런데", "근데", "그리고", "그래서", "혹시", "진짜", "정말", "너무", "조금",
+        "다시", "한번", "아니", "맞아", "좋아", "네", "응", "예", "번호", "이름", "정도",
+        "어디", "언제", "누구", "뭐", "무엇", "어떻게", "왜", "이야", "이에요", "예요",
+        "알려줘", "찾아줘", "해줘", "보여줘", "추천해줘", "해봐", "있나", "있어", "없어", "할까", "할래"
+    )
+
+    /** 낱말 끝에 붙는 조사 — 뗀 나머지가 2글자 이상일 때만 뗀다 (예: 맛집을 → 맛집, 화장실이 → 화장실) */
+    private val PARTICLE_SUFFIXES = arrayOf(
+        "에서", "으로", "에게", "까지", "부터", "처럼", "보다", "이나", "라도",
+        "은", "는", "이", "가", "을", "를", "에", "의", "로", "와", "과", "도", "만"
+    )
+
+    /** 서술형 어미로 끝나는 낱말은 키워드가 아니다 (예: 알려줘 · 갔다 · 감고) */
+    private val VERB_ENDINGS = arrayOf("요", "다", "까", "죠", "니까", "니다", "줘", "봐", "며", "고", "면", "자", "네", "해", "지")
+
+    /** 문장형 힌트 표시 — 마침표·물음표·느낌표 같은 문장부호 */
+    private val SENTENCE_PUNCT: Set<Char> = setOf('.', '?', '!', '~', '。', '？', '！', '…')
+
     private val PUNCT: Set<Char> = setOf(
         '.', ',', '!', '?', '~', '`', '\'', '"', '“', '”', '‘', '’', '…', '·',
         '。', '、', '？', '！', '，', '．', '：', ':', ';', '(', ')', '[', ']', '{', '}',
@@ -297,6 +351,201 @@ object WhisperHintPolicy {
         if (c.isEmpty()) return false
         for (w in TOPIC_WORDS) if (c.contains(w)) return true
         return false
+    }
+
+    // ───────────────────── v3.6.10-anti-echo: 짧은 키워드 힌트 ─────────────────────
+
+    /** v3.6.10-anti-echo: 서버 place_hint → 힌트 문자열 (정리 후 ≤40자) */
+    fun placeHintOf(raw: String?): String {
+        val s = sanitizeHint(raw)
+        if (s.isEmpty()) return ""
+        return s.take(PLACE_HINT_MAX_CHARS).trim()
+    }
+
+    /**
+     * v3.6.10-anti-echo: 문장형 힌트인가 — 문장부호가 있거나, 32자를 넘거나, 서술형으로 끝난다.
+     *  실사고의 "눈을 감고 편안한 자세를 유지하며 방금 안내한 근육 이완법을 바로 시작해 보세요." 처럼
+     *  Whisper 가 그대로 복창할 수 있는 문장은 힌트로 쓰지 않는다.
+     */
+    fun isSentenceLikeHint(text: String?): Boolean {
+        val s = (text ?: "").trim()
+        if (s.isEmpty()) return false
+        if (s.length > KEYWORD_HINT_MAX_CHARS) return true
+        for (ch in s) if (ch in SENTENCE_PUNCT) return true
+        for (e in arrayOf("요", "다", "까", "죠", "니다", "니까")) {
+            if (s.length > e.length && s.endsWith(e)) return true
+        }
+        return false
+    }
+
+    /** v3.6.10-anti-echo: 서버 힌트 문자열이 '짧은 키워드'로 쓸 수 있는가 (≤32자 · 문장형 아님) */
+    fun isKeywordLikeHint(text: String?): Boolean {
+        val s = sanitizeHint(text)
+        if (s.isEmpty() || s.length > KEYWORD_HINT_MAX_CHARS) return false
+        return !isSentenceLikeHint(s)
+    }
+
+    /**
+     * v3.6.10-anti-echo: 일반 대화용 '짧은 키워드' 힌트 (≤32자 · 기본 "").
+     *  - AI 답변 문장은 넣지 않는다 — [assistantText] 에서는 지역·주제 낱말([TOPIC_WORDS])만 취한다.
+     *  - [userText] 낱말을 순서대로: 지역·주제 낱말이 들어 있으면 그 낱말(예: 강남역 → 강남),
+     *    아니면 조사를 뗀 2~12자 내용어(지시어·요청 어구·서술형 어미 제외)를 최대 5개까지.
+     *  - 공백으로 이은 낱말 목록이며 문장이 아니다. 뽑을 것이 없으면 "".
+     */
+    fun buildKeywordHint(userText: String?, assistantText: String? = null): String {
+        val user = sanitizeHint(userText)
+        val picked = ArrayList<String>()
+        fun add(word: String) {
+            val w = word.trim()
+            if (w.isEmpty() || picked.size >= KEYWORD_HINT_MAX_TOKENS) return
+            val c = compactOf(w)
+            if (c.isEmpty()) return
+            for (p in picked) {
+                val cp = compactOf(p)
+                if (cp == c || cp.contains(c) || c.contains(cp)) return
+            }
+            picked += w
+        }
+        for (raw in user.split(Regex("[\\s,.!?~·/()\\[\\]{}\"'“”‘’…]+"))) {
+            val t = raw.trim()
+            if (t.isEmpty()) continue
+            val ct = compactOf(t)
+            var topicHit = false
+            for (topic in TOPIC_WORDS) {
+                if (ct.contains(topic)) {
+                    add(topic)
+                    topicHit = true
+                }
+            }
+            if (topicHit) continue
+            if (isAsciiWord(t)) {
+                if (t.length < 2 || t.length > 16) continue
+                if (t.lowercase(Locale.US) in HINT_STOPWORDS) continue
+                add(t)
+            } else {
+                val tok = stripParticle(t)
+                if (tok.length < 2 || tok.length > 12) continue
+                if (tok in HINT_STOPWORDS) continue
+                if (endsWithParticleOnly(tok)) continue
+                if (endsWithVerbEnding(tok)) continue
+                add(tok)
+            }
+        }
+        // 지니 답변에서는 지역·주제 낱말만 (문장·임의 낱말 금지)
+        val ca = compactOf(sanitizeHint(assistantText))
+        if (ca.isNotEmpty()) {
+            for (topic in TOPIC_WORDS) if (ca.contains(topic)) add(topic)
+        }
+        // ≤32자 — 낱말 경계에서 자른다
+        val sb = StringBuilder()
+        for (w in picked) {
+            if (sb.isEmpty()) {
+                if (w.length > KEYWORD_HINT_MAX_CHARS) continue
+                sb.append(w)
+            } else {
+                if (sb.length + 1 + w.length > KEYWORD_HINT_MAX_CHARS) break
+                sb.append(' ').append(w)
+            }
+        }
+        return sb.toString().trim()
+    }
+
+    private fun isAsciiWord(s: String): Boolean {
+        for (ch in s) if (ch.code > 127) return false
+        return true
+    }
+
+    private fun stripParticle(token: String): String {
+        if (token.length < 3) return token
+        for (p in PARTICLE_SUFFIXES) {
+            if (token.endsWith(p) && token.length - p.length >= 2) return token.substring(0, token.length - p.length)
+        }
+        return token
+    }
+
+    /** 2음절 낱말이 조사로 끝나면(눈을 · 사과 · 포도) 조사가 붙은 변형으로 보고 키워드에서 뺀다 */
+    private fun endsWithParticleOnly(tok: String): Boolean {
+        if (tok.length != 2) return false
+        val last = tok[1]
+        return last == '을' || last == '를' || last == '은' || last == '는' || last == '이' || last == '가' ||
+            last == '에' || last == '의' || last == '로' || last == '와' || last == '과' || last == '도' || last == '만'
+    }
+
+    private fun endsWithVerbEnding(token: String): Boolean {
+        for (e in VERB_ENDINGS) if (token.length > e.length && token.endsWith(e)) return true
+        return false
+    }
+
+    // ───────────────────── v3.6.10-anti-echo: 힌트 메아리(환각) 판정 ─────────────────────
+
+    /**
+     * v3.6.10-anti-echo: Whisper 결과가 보낸 힌트의 메아리(환각)인가.
+     *  - 대비 ≥ 26dB 인 정상 발화는 절대 드롭하지 않는다.
+     *  - 대비 < 26dB (또는 신호 ≤ 300ms) 이고, 동시에 힌트의 부분 문자열이거나
+     *    공백·구두점 제거 후 정규화 일치율 ≥ [ECHO_MATCH_RATIO] 이면 메아리로 본다.
+     */
+    fun isHintEcho(text: String?, hint: String?, contrastDb: Double, activeMs: Int): Boolean =
+        echoReason(text, hint, contrastDb, activeMs).isNotEmpty()
+
+    /** v3.6.10-anti-echo: 드롭 사유 — 메아리가 아니면 "" (진단 로그·단위시험용) */
+    fun echoReason(text: String?, hint: String?, contrastDb: Double, activeMs: Int): String {
+        // 정상 높은 대비 발화(≥26dB)는 절대 드롭하지 않는다
+        if (contrastDb >= ECHO_CONTRAST_DB) return ""
+        val lowContrast = contrastDb < ECHO_CONTRAST_DB
+        val shortActive = activeMs <= ECHO_SHORT_ACTIVE_MS
+        if (!lowContrast && !shortActive) return ""
+        val t = compactOf(text)
+        val h = compactOf(hint)
+        if (t.isEmpty() || h.isEmpty()) return ""
+        val why = when {
+            h.contains(t) -> "힌트 부분 문자열"
+            else -> {
+                val ratio = echoMatchRatio(text, hint)
+                if (ratio >= ECHO_MATCH_RATIO) String.format(Locale.US, "정규화 일치율 %.2f", ratio) else return ""
+            }
+        }
+        return String.format(Locale.US, "%s · 대비 %.1fdB · 신호 %dms", why, contrastDb, activeMs)
+    }
+
+    /** 공백·구두점 제거 후 정규화 일치율 (0..1) — 힌트의 부분 문자열이면 1.0 */
+    fun echoMatchRatio(text: String?, hint: String?): Double {
+        val t = compactOf(text)
+        val h = compactOf(hint)
+        if (t.isEmpty() || h.isEmpty()) return 0.0
+        if (h.contains(t)) return 1.0
+        val lcs = longestCommonSubstring(t, h).toDouble() / t.length
+        val raw = (text ?: "").trim()
+        val toks = raw.split(Regex("[\\s,.!?~·/()\\[\\]{}\"'“”‘’…]+")).filter { it.isNotEmpty() }
+        var tokenCov = 0.0
+        if (toks.isNotEmpty()) {
+            var hit = 0
+            for (tok in toks) {
+                val ct = compactOf(tok)
+                if (ct.isNotEmpty() && h.contains(ct)) hit++
+            }
+            tokenCov = hit.toDouble() / toks.size
+        }
+        return Math.max(lcs, tokenCov)
+    }
+
+    private fun longestCommonSubstring(a: String, b: String): Int {
+        if (a.isEmpty() || b.isEmpty()) return 0
+        val prev = IntArray(b.length + 1)
+        val cur = IntArray(b.length + 1)
+        var best = 0
+        for (i in 1..a.length) {
+            for (j in 1..b.length) {
+                if (a[i - 1] == b[j - 1]) {
+                    val v = prev[j - 1] + 1
+                    cur[j] = v
+                    if (v > best) best = v
+                } else {
+                    cur[j] = 0
+                }
+            }
+            System.arraycopy(cur, 0, prev, 0, cur.size)
+        }
+        return best
     }
 
     /**
