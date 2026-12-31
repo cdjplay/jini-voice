@@ -561,6 +561,22 @@
             android:textColor="@color/text_muted"
             android:textSize="12sp" />
 
+        <!-- v3.6.15-typing-tts: 타이핑 답변 음성으로 읽기 (기본 켜짐 · 끄면 화면에만 표시) -->
+        <androidx.appcompat.widget.SwitchCompat
+            android:id="@+id/swTypedTts"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:text="타이핑 답변 음성으로 읽기"
+            android:textSize="16sp" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="끄면 화면에만 표시"
+            android:textColor="@color/text_muted"
+            android:textSize="12sp" />
+
         <CheckBox
             android:id="@+id/cbEndSound"
             android:layout_width="match_parent"

@@ -104,6 +104,8 @@ class SettingsActivity : AppCompatActivity() {
     private lateinit var swOnlineStt: SwitchCompat
     // v3.6.3-whisper: 고정밀 음성인식(서버 Whisper · 무료 Groq) 스위치 — 기본 켜짐
     private lateinit var swWhisperStt: SwitchCompat
+    // v3.6.15-typing-tts: 타이핑 답변 음성으로 읽기 스위치 — 기본 켜짐
+    private lateinit var swTypedTts: SwitchCompat
     private var gptBusy = false
     private var gptBypassSupported = false
     private var gptCfg: JSONObject? = null
@@ -198,6 +200,7 @@ class SettingsActivity : AppCompatActivity() {
         btnPreviewWakeChime = findViewById(R.id.btnPreviewWakeChime)
         swOnlineStt = findViewById(R.id.swOnlineStt)
         swWhisperStt = findViewById(R.id.swWhisperStt)
+        swTypedTts = findViewById(R.id.swTypedTts)
 
         loadValues()
         bindListeners()
@@ -261,6 +264,8 @@ class SettingsActivity : AppCompatActivity() {
         swOnlineStt.isChecked = Settings.onlineStt(this)
         // v3.6.3-whisper: 고정밀 Whisper 스위치 (기본 켜짐)
         swWhisperStt.isChecked = Settings.whisperStt(this)
+        // v3.6.15-typing-tts: 타이핑 답변 음성으로 읽기 (기본 켜짐)
+        swTypedTts.isChecked = Settings.typedTts(this)
         updateSliderLabels()
     }
 
@@ -491,6 +496,11 @@ class SettingsActivity : AppCompatActivity() {
                 Settings.setWhisperStt(this, checked)
                 configDirty = true
             }
+        }
+
+        // v3.6.15-typing-tts: 타이핑 답변 음성으로 읽기 — 전송할 때마다 Settings 를 새로 읽으므로 바로 적용
+        swTypedTts.setOnCheckedChangeListener { _, checked ->
+            if (!loading) Settings.setTypedTts(this, checked)
         }
     }
 

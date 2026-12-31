@@ -22,6 +22,26 @@
 
 ---
 
+## v3.6.15-typing-tts 변경 (2027-01-01 · `versionCode 68`) — 타이핑 답변 음성으로 읽기(TTS) + 설정 스위치
+
+> v3.6.14-typing(`46bb25b`) 전체가 그대로 들어 있습니다. 8095/8096 서버 무변경. 앱 이름 · 패키지 ID `com.jini.voice` · 고정 서명(`3cb82c26…8ae0e8`) 그대로라 **덮어쓰기 설치**됩니다. 음성 인식 · TV 대응(`NoiseSuppressor` · 저대비 다중 판정 · 높은 바닥 발화 끝) · 배터리 절약 · `MediaPlayer` `.wav` 호출음(`ToneGenerator`/`AudioTrack`/`TONE_PROP_BEEP`/`MODE_STATIC` 0건) · Whisper 힌트 보호 · 마이크 수명주기 · 기존 설정/데이터는 **무변경**입니다. 권한·서비스·매니페스트도 변경 없습니다.
+
+- **① 타이핑 답변 TTS (`TypedQuestion.kt` · `VoiceService.kt`)** — v3.6.14에서는 화면에만 표시했던 타이핑 답변을 이제 **소리로도 읽어 줍니다**(기본 켜짐).
+  - 답변 문구는 음성 대화와 같은 규칙입니다 — 화면에는 `AnswerGuide.answer(q, reply)[0]`(+ `paidAnswer` 면 "GPT 유료 답변" 접두 · `reply.evidence`), **낭독은 음성 답변용 문장 `[1]`** 을 읽습니다. "GPT 유료 답변" 접두와 `[근거]` 는 화면에만 표시하고 **읽지 않습니다**. 오류 응답은 `errorSpeech`(없으면 "응답을 확인할 수 없어요.")만, 빈 답변은 "답변이 비어 있어요. 실행 여부를 확인해 주세요.", 통신 예외는 "응답을 확인하지 못했어요. 기기 상태를 확인한 뒤 다시 보내세요." 를 읽습니다. 음성용 `[1]` 이 비어 있으면 표시용 `[0]` 을 대신 읽고, 둘 다 비면 TTS 를 건너뜁니다.
+  - **기존 `Speaker` 를 그대로 재사용**합니다(새 TTS 엔진 없음). 서비스가 켜져 있으면 `VoiceService.speakTyped(...)` 로 그 서비스의 `Speaker` 를 빌려 쓰고, 서비스가 꺼져 있을 때만 같은 `Speaker` 클래스의 보조 인스턴스 1개(`applicationContext`)를 만들어 재사용합니다. TTS 속도는 설정의 `TTS 속도`(`ttsRate`)를 그대로 씁니다.
+  - **답변 도착 → 화면에 먼저 표시 → 낭독 → 낭독이 끝나면 풀림**: 전송 때 잡은 `VoiceService.holdMedia(this)` 점유와 `TypedQuestion.busy` 를 낭독이 끝날 때까지 유지하고, TTS 완료(`onDone`)·오류·시간 초과 때 `busy=false` · `releaseMedia(this)` · 화면 알림을 **정확히 1회** 실행합니다. 낭독 중에도 답변 글자는 바로 화면에 보입니다. 낭독 중 새 입력은 "이전 답변을 기다려 주세요." 로 거절되고 "전송"·"말하기" 버튼은 비활성화됩니다.
+  - **겹침 0**: media 점유 중에는 호출어 대기가 멈추고(`holdMedia`), 음성 대화·"지금 바로 말하기" 시작(`beginConversation`)과 새 `holdMedia` 가 모두 막힙니다. TTS 완료 뒤 `releaseMedia` 가 호출어 대기를 다시 시작합니다.
+  - **busy 고착 방지**: `Speaker` 콜백이 끝내 오지 않아도(예: TTS 초기화 무응답 · 낭독 중 서비스 정지로 `stopSpeaking` 이 콜백을 지운 경우) 안전 타이머 `12000ms + min(90000ms, 8000ms + 350ms×글자수)` 가 지나면 풀립니다. `speakTyped`/`Speaker.speak` 가 던지는 예외는 즉시 잡아 풀고, 늦게 오거나 중복으로 온 `onDone` 은 무시합니다.
+- **② 설정 스위치 — `타이핑 답변 음성으로 읽기` (`activity_settings.xml` · `SettingsActivity.kt` · `Settings.kt`)**
+  - 설정 화면 **"대화와 목소리"** 카드(TTS 속도 · 보이스 선택 아래)에 스위치 `swTypedTts` 한 줄과 짧은 안내 **"끄면 화면에만 표시"** 를 추가했습니다.
+  - **기본 켜짐**(`Settings.DEFAULT_TYPED_TTS = true` · SharedPreferences `typed_tts` · `AppConfig.typedTts`). 끄면 TTS 를 한 번도 호출하지 않고 화면에만 표시하며, 예전처럼 답변이 오는 즉시 풀립니다. 설정은 전송할 때마다 새로 읽으므로 서비스 재시작 없이 바로 적용됩니다.
+- **③ 버전 `3.6.15-typing-tts` / `versionCode 68`** — `app/build.gradle.kts` · `VoiceDiagnostic.kt`(APP_VERSION).
+- **검증**: `checks/TypedQuestionTest.kt`(479 checks · 9부 — 빈 입력·공백 8종 · 1,500/1,501 경계 · 특수문자 11종 원문 그대로 · idle/busy 거절과 재전송 · 설정 누락 · holdMedia 차단과 소유자 동일성 · 정상/유료/근거/오류/빈 답변/예외/AnswerGuide 폴백 · 스레드 이름 JiniTyped · 메인 예약 순서 · **TTS ON 낭독문 `[1]` · 유료 접두/근거 미낭독 · 오류는 errorSpeech 만 · hold → speak → release 순서 · TTS OFF 완전 생략 · 보조 Speaker 1개 재사용 · TTS 예외 2종 · 공백 낭독문 · 안전 타이머 경계 · onDone 중복 무시 · 실제 `Settings.kt` 기본 ON·저장 유지**) · `VoiceDiagnosticTest`(380, 앱 3.6.15-typing-tts) · `WhisperSttTest`(892) · `MicLifecycleTest`(598) · `OnlineSttTest`(99) · `WakeWordGuardTest`(478) · `EndCommandTest`(298) · `SimpleGptTest`(123) · `ChimeTest`(601) · `Wake114Test`(1,602,827) · `QuietWakePolicyTest`(125,078) ALL PASS(총 1,731,853 checks) · 로컬 kotlinc 컴파일(MainActivity + UI 제외 42파일 + 스텁) 오류 0 · aapt2 리소스 컴파일 OK · GitHub Actions assembleDebug · apksigner verify(고정 서명) · zipalign · dex `ToneGenerator`/`AudioTrack`/`TONE_PROP_BEEP`/`MODE_STATIC` 0건.
+- **미검증(실기기)**: 보조폰(S10+)·S23+ 실설치·덮어쓰기, 실제 스피커로 타이핑 답변 낭독(음량·음성·오디오 포커스/미디어 스트림), 설정 화면 스위치 실제 터치, 실제 8095 서버 응답으로 긴 답변 낭독·중단 체감, 낭독 중 서비스 정지. (JVM 단위시험 11종 · 로컬 컴파일 · aapt2 · GitHub Actions 빌드 · 서명/정렬/dex 검증까지만 확인)
+- **참고**: 낭독은 기존 `Speaker` 의 한국어 TTS(미디어 스트림 · 설정의 TTS 속도)를 그대로 씁니다. 음성 답변처럼 "지니야" 로 말을 끊는 바지인은 타이핑 낭독에는 붙이지 않았습니다(media 점유 중이라 호출어 대기 자체가 멈춤). 서비스가 켜져 있으면 별도 TTS 엔진을 만들지 않고, 꺼져 있을 때만 보조 `Speaker` 1개를 만들어 둡니다.
+
+---
+
 ## v3.6.14-typing 변경 (2027-01-01 · `versionCode 67`) — 입력창으로 질문·명령 보내기(타이핑 모드)
 
 > v3.6.13(`b46e5ed`) 전체가 그대로 들어 있습니다. 8095/8096 서버 무변경. 앱 이름 · 패키지 ID `com.jini.voice` · 고정 서명(`3cb82c26…8ae0e8`) 그대로라 **덮어쓰기 설치**됩니다. 음성 인식 · TV 대응(`NoiseSuppressor` · 저대비 다중 판정 · 높은 바닥 발화 끝) · 배터리 절약 · `MediaPlayer` `.wav` 호출음(`ToneGenerator`/`AudioTrack`/`TONE_PROP_BEEP`/`MODE_STATIC` 0건) · Whisper 힌트 보호 · 마이크 수명주기 · 기존 설정/데이터는 **무변경**입니다. 권한·서비스·매니페스트도 변경 없습니다.

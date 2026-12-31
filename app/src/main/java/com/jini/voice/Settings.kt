@@ -33,7 +33,9 @@ data class AppConfig(
     // v3.6.2-online-stt
     val onlineStt: Boolean,
     // v3.6.3-whisper
-    val whisperStt: Boolean
+    val whisperStt: Boolean,
+    // v3.6.15-typing-tts
+    val typedTts: Boolean
 )
 
 /** SharedPreferences 저장소 — 비밀값(토큰)은 이 폰 앱 내부에만 저장된다. */
@@ -105,6 +107,9 @@ object Settings {
 
     // ── v3.6.3-whisper: 고정밀 음성인식(서버 Whisper · 무료 Groq) — 기본 ON · 실패 시 구글 SpeechRecognizer → 오프라인 1.14 ──
     const val DEFAULT_WHISPER_STT = WhisperSttClient.DEFAULT_WHISPER_STT
+
+    // ── v3.6.15-typing-tts: 타이핑 답변 음성으로 읽기 — 기본 ON · OFF 면 화면에만 표시 ──
+    const val DEFAULT_TYPED_TTS = true
 
     private fun sp(context: Context): SharedPreferences =
         context.applicationContext.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
@@ -424,6 +429,18 @@ object Settings {
         sp(context).edit().putBoolean("whisper_stt", value).apply()
     }
 
+    /**
+     * v3.6.15-typing-tts: 타이핑 답변을 TTS 로 읽어 줄지 — 기본 켜짐(true).
+     *  - true  : 답변을 화면에 표시하고 기존 Speaker 로 낭독한 뒤 busy·media 를 푼다.
+     *  - false : 화면에만 표시 (TTS 호출 없음).
+     */
+    fun typedTts(context: Context): Boolean =
+        sp(context).getBoolean("typed_tts", DEFAULT_TYPED_TTS)
+
+    fun setTypedTts(context: Context, value: Boolean) {
+        sp(context).edit().putBoolean("typed_tts", value).apply()
+    }
+
     fun get(context: Context): AppConfig = AppConfig(
         baseUrl = AutoUrl.effectiveBaseUrl(context),
         token = token(context),
@@ -448,6 +465,7 @@ object Settings {
         wakeChime = wakeChime(context),
         wakeChimeVolume = wakeChimeVolume(context),
         onlineStt = onlineStt(context),
-        whisperStt = whisperStt(context)
+        whisperStt = whisperStt(context),
+        typedTts = typedTts(context)
     )
 }

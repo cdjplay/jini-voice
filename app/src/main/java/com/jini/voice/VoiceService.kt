@@ -63,6 +63,16 @@ class VoiceService : Service() {
                 if(v.running && !v.paused && !v.conversation && v.bootDelayRunnable==null) v.startWakeOrIdle()
             }
         }
+        /**
+         * v3.6.15-typing-tts: 타이핑 답변 낭독 — 실행 중인 서비스의 Speaker 를 그대로 빌려 쓴다 (메인 스레드에서만 호출).
+         * 서비스가 없으면 false 를 돌려주고, 호출자(TypedQuestion)가 같은 Speaker 클래스로 대신 읽는다.
+         */
+        fun speakTyped(text: String, rate: Float, onDone: () -> Unit): Boolean {
+            val v = currentService ?: return false
+            val sp = v.speaker ?: return false
+            sp.speak(text, rate, onDone)
+            return true
+        }
         const val ACTION_START = "com.jini.voice.action.START"
         const val ACTION_STOP = "com.jini.voice.action.STOP"
         const val ACTION_TALK_NOW = "com.jini.voice.action.TALK_NOW"
