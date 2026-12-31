@@ -21,8 +21,10 @@ data class JiniReply(
     val errorSpeech: String = "",
     val paidAnswer: Boolean = false,
     val evidence: String = "",
-    /** v3.6.8-context-vad: 서버가 선택 필드(stt_hint · hint · context_hint)로 보낸 확정 문맥 힌트 — 없으면 "" (기존 API 100% 호환) */
-    val sttHint: String = ""
+    /** v3.6.8-context-vad: 서버가 선택 필드(stt_hint · hint · context_hint · place_hint)로 보낸 확정 문맥 힌트 — 없으면 "" (기존 API 100% 호환) */
+    val sttHint: String = "",
+    /** v3.6.9-final: 서버 구조화 상태(quality · evidence_fallback · no_new_place · no_evidence · error · route · place_hint) — 없으면 기본값 */
+    val status: ReplyStatus = ReplyStatus()
 )
 
 /**
@@ -111,7 +113,8 @@ object JiniClient {
             val raw = stream?.let { s ->
                 BufferedReader(InputStreamReader(s, Charsets.UTF_8)).use { r -> r.readText() }
             }.orEmpty()
-            val elapsed = elapsedText(SystemClock.elapsedRealtime() - startedAt)
+            val elapsedMs = SystemClock.elapsedRealtime() - startedAt
+            val elapsed = elapsedText(elapsedMs)
             if (schedule && code == 404) return JiniReply(false, "8095 예약 모듈을 R2로 업데이트해 주세요.")
             when {
                 code == 401 -> return JiniReply(
@@ -132,7 +135,7 @@ object JiniClient {
                     "잠시 후에 다시 말해 주세요."
                 )
             }
-            return parseBody(raw, detailedDiagnostics)
+            return parseBody(raw, detailedDiagnostics, elapsedMs, schedule)
         } catch (e: SocketTimeoutException) {
             val elapsedMs = SystemClock.elapsedRealtime() - startedAt
             val where = when (stage) {
@@ -323,7 +326,12 @@ object JiniClient {
         return if (input.startsWith("http://") || input.startsWith("https://")) input else "https://" + input
     }
 
-    private fun parseBody(raw: String, detailedDiagnostics: Boolean = true): JiniReply {
+    private fun parseBody(
+        raw: String,
+        detailedDiagnostics: Boolean = true,
+        elapsedMs: Long = 0,
+        scheduleEndpoint: Boolean = false
+    ): JiniReply {
         val t = raw.trim()
         if (t.isEmpty()) {
             return JiniReply(false, "", "8095가 빈 응답을 보냈어요.", "대답을 받지 못했어요.")
@@ -340,16 +348,24 @@ object JiniClient {
         val route = obj.optString("routed_to", "local")
         val failure = obj.optString("error", "")
         val reason = obj.optString("g1_error", "")
-        LogBus.add("응답 경로", "경로=$route · 오류=$failure · 무료 AI 결과=$reason")
-        obj.optJSONObject("diagnostic")?.let { info ->
-            // v3.5.2: 기존 로그(문맥·질문·검색어)는 항상 그대로 남긴다
-            for (line in VoiceDiagnostic.formatLegacy(info)) LogBus.add(line.tag, line.message)
-            if (detailedDiagnostics) {
-                if (VoiceDiagnostic.hasDetailedFields(info)) {
-                    for (line in VoiceDiagnostic.formatDetailed(info)) LogBus.add(line.tag, line.message)
-                } else {
-                    LogBus.add("상세 진단", "미지원 (구버전 서버 — HOTFIX7 이상 필요)")
-                }
+        val info = obj.optJSONObject("diagnostic")
+        // v3.6.9-final: 응답 경로를 정확히 구분한다 — 상세 AI 진단 필드가 없다고 구버전 서버로 단정하지 않는다.
+        //  · 상세 AI 진단(detailed) · AI 위임(ai) · 카카오 로컬(kakao) · 일반 기기제어(control) · 예약(schedule) · 일반 로컬(local)
+        val kind = VoiceDiagnostic.responseKind(obj, scheduleEndpoint)
+        val isAiPath = kind == VoiceDiagnostic.KIND_DETAILED || kind == VoiceDiagnostic.KIND_AI
+        if (isAiPath || !detailedDiagnostics) {
+            // AI 경로는 기존 한 줄 그대로 · 로컬 경로(상세 ON)는 아래 블록의 [응답 경로] 가 보여 준다
+            LogBus.add("응답 경로", "경로=$route · 오류=$failure · 무료 AI 결과=$reason")
+        }
+        // v3.5.2: 기존 로그(문맥·질문·검색어) — AI 진단 응답에 레거시 필드가 있을 때만 그대로 남긴다
+        if (isAiPath && VoiceDiagnostic.hasLegacyFields(info)) {
+            for (line in VoiceDiagnostic.formatLegacy(info!!)) LogBus.add(line.tag, line.message)
+        }
+        if (detailedDiagnostics) {
+            when (kind) {
+                VoiceDiagnostic.KIND_DETAILED -> for (line in VoiceDiagnostic.formatDetailed(info!!)) LogBus.add(line.tag, line.message)
+                VoiceDiagnostic.KIND_AI -> for (line in VoiceDiagnostic.formatNoDetailDiagnostic(obj, route, elapsedMs)) LogBus.add(line.tag, line.message)
+                else -> for (line in VoiceDiagnostic.formatLocalDiagnostic(obj, route, elapsedMs, scheduleEndpoint)) LogBus.add(line.tag, line.message)
             }
         }
         if (failure == "free_only") return JiniReply(false, "질문을 처음부터 다시 말씀해 주세요.")
@@ -375,7 +391,8 @@ object JiniClient {
             }
         }
         return JiniReply(ok, reply, "", "", ok && obj.optString("routed_to")=="gpt_fallback" && obj.optString("provider")=="openai", evidence,
-            WhisperHintPolicy.pickServerHintFromJson(obj)
+            WhisperHintPolicy.pickServerHintFromJson(obj),
+            WhisperHintPolicy.statusFromJson(obj)
         )
     }
 

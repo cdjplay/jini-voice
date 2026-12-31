@@ -1,3 +1,28 @@
+Jini 3.6.9 final (versionCode 62) — 3.6.8-context-vad 전체 포함 + Whisper 힌트 실패 차단 강화 · 진단 표시 정확성(카카오 로컬 오표시 · 최종 채택 AI)
+기존 3.6.8-context-vad(0ae50c3) 위 1커밋. MediaPlayer + 캐시 WAV 호출음(240/420/620ms · 20ms 무음 간격 · ToneGenerator/AudioTrack 0건) · AnswerGuide 무지시문 · Whisper(Groq whisper-large-v3-turbo) · Whisper 여유 +220ms · Whisper VAD 무음 꼬리 차단(analyzeSpeech · evaluateSpeech) · Whisper 힌트 문맥 오염 방지(WhisperHintState) · no_speech 무음 판정 · 구글 STT → 오프라인 1.14 대체 · 1.14 호출어 KWS · StandbyGate 절전 · CommandEnd 무음 2초 · 바지인 0.120/2.0 · WakeWordGuard · EndCommandMatcher(단독 "꺼" 유지) · 쉼표 보존 · 통합 '서버 주소' · GPT 사용 스위치 · 설정 '고정밀 음성인식 (Whisper, 권장)' 은 100% 그대로입니다.
+실사고(2026-12-31 13:15:45): "못 갔다 맛집 찾아줘" → "치앙마이 싼티탐 무카타 맛집 찾아 줘" → 검색·모델 호출은 성공했지만 사실 검증에서 요약이 전부 차단되어 "검색 자료는 받았지만 요약하지 못했어요." 가 정상 응답으로 오판되어 기존 Whisper 힌트(99자)가 51자로 교체됐습니다. 같은 시각 13:16:30 "서울 강남 맛집 알려줘." 카카오 로컬 정상 응답(약 0.5초 · HOTFIX8.5)에 "[상세 진단] 미지원 (구버전 서버 — HOTFIX7 이상 필요)" 로 오표시됐고, 13:16:08 Gemini 502 → Groq 성공 응답의 진단 AI 표시가 실제 채택(Tavily + Groq)과 달랐습니다.
+1) P1 Whisper 힌트 실패 차단 강화 (수정 WhisperHintPolicy.kt · JiniClient.kt · VoiceService.kt)
+   - 실패 응답 문구 추가 차단: "검색 자료는 받았지만 요약하지 못했어요." · "검색 결과가 없어요." · "검색 결과를 찾지 못했어요." · "새로 확인된 다른 곳은 없어요(없었어요)." · "정보를 확인하지 못했어요." · "다시 말씀해 주세요." · "연결에 실패했어요." · "응답 시간이 초과됐어요." · 일시적 서버 오류 · 인식 실패/무음 · 의미 불명확("잘 못 알아들었어요" · 확인 질문).
+   - 서버 구조화 상태 우선 활용(있을 때만 · 없으면 기존 API 100% 호환): quality · evidence_fallback · no_new_place · no_evidence · error · route · place_hint(객체/문자열) — 최상위 · g1 · diagnostic · meta · status 어디에 있어도 읽는다.
+   - evidence_fallback 자체는 실패가 아니다 — "검색 자료는 받았지만 요약하지 못했어요." 실패 문구면 유지(KEPT), 검증된 최소 업체 답변(예: "싼티탐에서 검색 자료로 확인되는 무카타 식당은 두 곳이에요 … 확인되지 않았어요.")이면 정상 교체(REPLACED · 사유 "검증된 최소 답변")로 구분한다.
+   - 요약이 실패해도 서버 place_hint(확정 검색 조건: country · city · district · cuisine · purpose · query)가 오면 실패 문구 없이 그 조건만 교체(사유 "서버 place_hint 조건 유지") — 예: 치앙마이 싼티탐 무카타 맛집. place_hint 없이 실패 문구만 오면 직전 정상 힌트 유지. 임의 문자열 serverHint(stt_hint 등)는 실패 응답에서 쓰지 않는다.
+   - no_new_place · no_evidence · error(clarify_place85 · search_failed …) · quality(clarify/error/sources_only …) → 유지(KEPT).
+   - 명시적 국내/해외 지역 전환은 교체(사유 "새 주제·지역 전환"), 대화 종료/새 대화/세션 리셋 응답(free_only 포함)은 초기화(RESET), 민감정보·토큰 제거 · ≤160자 유지.
+2) P2 진단 표시 정확성 + 카카오 로컬 "구버전 서버" 오표시 수정 (수정 VoiceDiagnostic.kt · JiniClient.kt)
+   - 상세 AI 진단 데이터가 없다는 이유만으로 구버전 서버로 판단하지 않는다 — responseKind 로 응답 경로를 구분:
+     · 카카오 로컬: [상세 진단] 카카오 로컬 검색 · [응답 경로] smart_router · [AI 모델] 미사용 · [응답 시간] 0.5초(측정값이 있을 때만)
+     · 일반 기기제어 / 예약 응답 / 일반 로컬 응답(AI 미사용) 도 같은 블록으로 구분. 로컬 응답의 error 는 [응답 경로] 줄에 붙인다.
+     · AI 위임 응답에 상세 키가 없으면 "상세 진단 정보 없음 (서버 버전 미확인)" 또는 확인된 서버 버전 표시.
+   - 실제 서버 버전이 확인되면 그 버전 우선 표시(예: 8095 R11 / HOTFIX8.5). 구버전 서버 경고 "미지원 (구버전 서버 — HOTFIX7 이상 필요)" 는 HOTFIX 숫자가 7 미만임이 실제로 확인됐을 때만 남긴다.
+   - 최종 채택 AI 표시 신설 [진단 채택] — adopted_model · final_model · adopted_ai · final_ai · adopted_provider · final_provider → quality=evidence_fallback 등이면 "검색 근거 기반 최소 답변" → diagnostic.service("Tavily + Groq") → synthesis_provider(+성공한 검색 서비스) → ai_attempts 파생(성공한 비검색 모델이 정확히 하나일 때) 순. Gemini 502 → Groq 성공이면 "최종 채택 AI: Tavily + Groq · 대체 사유: gemini 실패(failed_http_502)". 마지막 호출·병렬 완료 순서를 채택으로 단정하지 않는다.
+   - 로컬 응답의 빈 레거시 3줄("[문맥] 참조 가능 0쌍 · 처리= · AI= · 검증=")은 더 이상 남기지 않는다(레거시 필드가 있는 AI 응답에서만 유지).
+   - 응답 시간은 JiniClient 가 잰 왕복 시간(ms)을 "0.5초" 형식으로 표기 — 측정값이 없으면 줄 자체를 만들지 않는다.
+3) 버전 3.6.9-final / versionCode 62 — app/build.gradle.kts · VoiceDiagnostic.kt(APP_VERSION).
+수정 파일: WhisperHintPolicy.kt · JiniClient.kt · VoiceDiagnostic.kt · VoiceService.kt · app/build.gradle.kts · README.md · UPDATE-KO.txt.
+검증: checks/WhisperSttTest.kt(512 checks — 11부 v3.6.9 추가: 99자 힌트 유지 · evidence_fallback+요약 실패 KEPT · 검증된 최소 답변 REPLACED · place_hint 조건 교체/필드 조합/민감정보 제거 · no_new_place/no_evidence/error/clarify · 신규 실패 문구 22종 · 무음/짧은 인식/통신 실패 미오염 · 국내 전환 교체·종료 초기화) · VoiceDiagnosticTest(380 checks — 9부 v3.6.9 추가: 카카오 로컬/기기제어/예약/일반 로컬/상세 있음·없음 경로 · 구버전 경고는 실제 HOTFIX6.x 일 때만 · Gemini 성공 · Gemini 502→Groq · Cloudflare · 검색 근거 최소 답변 · 명시 채택 필드 우선 · 응답 시간) · OnlineSttTest(99) · WakeWordGuardTest(478) · EndCommandTest(298) · SimpleGptTest(123) · ChimeTest(601) · Wake114Test(1,602,827) · QuietWakePolicyTest(125,078) ALL PASS · GitHub Actions assembleDebug · apksigner verify(고정 서명 3cb82c26…8ae0e8) · zipalign · dex ToneGenerator/AudioTrack/TONE_PROP_BEEP/MODE_STATIC 0건.
+미검증(실기기): 보조폰(S10+)·S23+ 실설치·덮어쓰기, HOTFIX8.6 서버와 함께 실제 마이크 로그에서 카카오 로컬/기기제어/AI 진단 블록 표기 체감, 실제 응답 지연에 따른 응답 시간 수치, place_hint·구조화 상태를 실제로 내려주는 HOTFIX8.6 서버와의 실사용 연동(앱 단위시험은 만든 JSON 기준). 기존 APK 삭제 금지(같은 고정 서명 키라 덮어쓰기 설치 가능).
+
+---
 Jini 3.6.8 context-vad (versionCode 61) — 3.6.7-chime-fix 전체 포함 + Whisper 힌트 문맥 오염 방지 · 무음 꼬리 전송 차단 · 진단 로그 강화
 기존 3.6.7-chime-fix(4ed0e6f) 위 1커밋. MediaPlayer + 캐시 WAV 호출음(240/420/620ms · 20ms 무음 간격 · ToneGenerator/AudioTrack 0) · AnswerGuide 무지시문 · Whisper(Groq whisper-large-v3-turbo) · Whisper 여유 +220ms · no_speech 무음 판정 · 구글 STT → 오프라인 1.14 대체 · 1.14 호출어 KWS · StandbyGate 절전 · CommandEnd 무음 2초 · 바지인 0.120/2.0 · WakeWordGuard · EndCommandMatcher(단독 "꺼" 유지) · 쉼표 보존 · 통합 '서버 주소' · GPT 사용 스위치 · 설정 '고정밀 음성인식 (Whisper, 권장)' 은 100% 그대로입니다.
 실사고(2026-12-31 12:40): "치앙마이 싼티탐 맛집 알려줘" → 정상 검색 → "문과 따마 집으로 찾아줘" → "검색 결과가 없어요." → 오인식 문장과 실패 응답이 직전 정상 힌트("치앙마이 싼티탐 맛집")를 덮어써 이후 Whisper 인식이 오염됐습니다. 같은 시각 "Whisper 녹음 2100ms · 신호 0ms · 발화 1/21프레임 · 1.8초 (55 KB)" 조각을 그대로 올려 Whisper 가 "아" 로 받아썼습니다.

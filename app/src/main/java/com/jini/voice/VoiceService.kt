@@ -1329,7 +1329,8 @@ class VoiceService : Service() {
                 if (seq != requestSeq || !isTurnActive(gen)) return@post
                 if (reply.error.isNotEmpty()) {
                     // v3.6.8-context-vad: 통신 오류는 직전 정상 힌트를 덮어쓰지 않는다
-                    applyHintDecision(hintState.onReply(text, "", replyOk = false))
+                    // v3.6.9-final: reply.text 에 세션 리셋 문구("질문을 처음부터 다시 말씀해 주세요.")가 있으면 초기화로 판단
+                    applyHintDecision(hintState.onReply(text, "", replyOk = false, replyText = reply.text))
                     LogBus.add("8095", "오류: " + reply.error)
                     AppState.answerQuestion = text
                     AppState.lastReply = "(" + reply.error + ")"
@@ -1337,13 +1338,15 @@ class VoiceService : Service() {
                     speakReply(spoken, gen)
                 } else {
                     // v3.6.8-context-vad: 정상 대화/검색이면 교체 · 검색 실패/잘린 인식/세션 리셋이면 유지·초기화
+                    // v3.6.9-final: 서버 구조화 상태(quality · evidence_fallback · no_new_place · no_evidence · error · place_hint)를 함께 넘긴다
                     applyHintDecision(
                         hintState.onReply(
                             text,
                             presentation[1],
                             replyOk = true,
                             replyText = reply.text,
-                            serverHint = reply.sttHint
+                            serverHint = reply.sttHint,
+                            status = reply.status
                         )
                     )
                     AppState.answerQuestion = AnswerGuide.question(text)

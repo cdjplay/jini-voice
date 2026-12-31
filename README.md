@@ -22,6 +22,32 @@
 
 ---
 
+## v3.6.9-final 변경 (2026-12-31 · `versionCode 62`) — Whisper 힌트 실패 차단 강화 · 진단 표시 정확성 (카카오 로컬 "구버전 서버" 오표시 수정 · 최종 채택 AI)
+
+> v3.6.8-context-vad(`0ae50c3`) 전체가 그대로 들어 있습니다. MediaPlayer + 캐시 WAV 호출음(240/420/620ms · 20ms 무음 간격 · `ToneGenerator`/`AudioTrack` 0줄) · `AnswerGuide` 무지시문 · Whisper(Groq `whisper-large-v3-turbo`) · Whisper 여유 +220ms · Whisper VAD 무음 꼬리 차단 · Whisper 힌트 문맥 오염 방지 · `no_speech` 무음 판정 · 구글 STT → 오프라인 1.14 대체 · 1.14 호출어 KWS·`StandbyGate` 절전 · 바지인(0.120/2.0) · `CommandEnd` 무음 2초 · 쉼표 보존 · `WakeWordGuard` · `EndCommandMatcher`(단독 "꺼" 기본 종료 유지) · 통합 `서버 주소` · `GPT 사용` 스위치 · 설정 '고정밀 음성인식 (Whisper, 권장)' 은 **무변경**입니다.
+> 실사고(2026-12-31 13:15:45): "못 갔다 맛집 찾아줘" → "치앙마이 싼티탐 무카타 맛집 찾아 줘" → 검색·모델 호출은 성공했지만 사실 검증에서 요약이 전부 차단되어 **"검색 자료는 받았지만 요약하지 못했어요."** 가 정상 응답으로 오판되어 기존 힌트(99자)가 51자로 교체됐습니다. 같은 시각 13:16:30 "서울 강남 맛집 알려줘." 카카오 로컬 정상 응답(약 0.5초 · HOTFIX8.5)에 **`[상세 진단] 미지원 (구버전 서버 — HOTFIX7 이상 필요)`** 로 오표시됐고, 13:16:08 Gemini 502 → Groq 성공 응답의 진단 AI 표시가 실제 채택(Tavily + Groq)과 달랐습니다.
+
+- **① P1 Whisper 힌트 실패 차단 강화 (`WhisperHintPolicy.kt` · `JiniClient.kt` · `VoiceService.kt`)**
+  - 실패 응답 문구 추가 차단: "검색 자료는 받았지만 요약하지 못했어요." · "검색 결과가 없어요." · "검색 결과를 찾지 못했어요." · "새로 확인된 다른 곳은 없어요(없었어요)." · "정보를 확인하지 못했어요." · "다시 말씀해 주세요." · "연결에 실패했어요." · "응답 시간이 초과됐어요." · 일시적 서버 오류 · 인식 실패/무음 · 의미 불명확("잘 못 알아들었어요" · 확인 질문).
+  - 서버 구조화 상태(`ReplyStatus`) 우선 활용 — 있을 때만 쓰고 없으면 기존 API 100% 호환: `quality` · `evidence_fallback` · `no_new_place` · `no_evidence` · `error` · `route` · `place_hint`(객체/문자열). 최상위 · `g1` · `diagnostic` · `meta` · `status` 어디에 있어도 읽습니다.
+  - `evidence_fallback` 자체는 실패가 아닙니다 — "검색 자료는 받았지만 요약하지 못했어요." 실패 문구면 **유지(KEPT)**, 검증된 최소 업체 답변("싼티탐에서 검색 자료로 확인되는 무카타 식당은 두 곳이에요 … 확인되지 않았어요.")이면 정상 **교체(REPLACED · 사유 `검증된 최소 답변`)** 로 구분합니다.
+  - 요약이 실패해도 서버 `place_hint`(확정 검색 조건: country · city · district · cuisine · purpose · query)가 오면 실패 문구 없이 그 조건만 **교체**(사유 `서버 place_hint 조건 유지`) — 예: 치앙마이 싼티탐 무카타 맛집. `place_hint` 없이 실패 문구만 오면 직전 정상 힌트를 유지하고, 실패 응답에서는 임의 문자열 `stt_hint` 를 쓰지 않습니다.
+  - `no_new_place` · `no_evidence` · `error`(`clarify_place85` · `search_failed` …) · `quality`(clarify/error/sources_only …) → 유지(KEPT).
+  - 명시적 국내/해외 지역 전환은 교체(`새 주제·지역 전환`), 대화 종료/새 대화/세션 리셋 응답(`free_only` 포함)은 초기화(RESET), 민감정보·토큰 제거 · ≤160자 유지.
+- **② P2 진단 표시 정확성 + 카카오 로컬 "구버전 서버" 오표시 수정 (`VoiceDiagnostic.kt` · `JiniClient.kt`)**
+  - 상세 AI 진단 데이터가 없다는 이유만으로 구버전 서버로 판단하지 않습니다 — `responseKind` 로 응답 경로를 구분합니다.
+    - 카카오 로컬: `[상세 진단] 카카오 로컬 검색` · `[응답 경로] smart_router` · `[AI 모델] 미사용` · `[응답 시간] 0.5초`(측정값이 있을 때만).
+    - 일반 기기제어 · 예약 응답 · 일반 로컬 응답도 같은 블록(AI 미사용)으로 구분하고, 로컬 응답의 `error` 는 `[응답 경로]` 줄에 붙입니다.
+    - AI 위임 응답에 상세 키가 없으면 "상세 진단 정보 없음 (서버 버전 미확인)" 또는 확인된 서버 버전을 표시합니다.
+  - 실제 서버 버전이 확인되면 그 버전을 우선 표시(예: `8095 R11 / HOTFIX8.5`). 구버전 서버 경고 `미지원 (구버전 서버 — HOTFIX7 이상 필요)` 는 HOTFIX 숫자가 7 미만임이 **실제로 확인됐을 때만** 남깁니다.
+  - 최종 채택 AI 표시 신설 `[진단 채택]` — `adopted_model` · `final_model` · `adopted_ai` · `final_ai` · `adopted_provider` · `final_provider` → `quality=evidence_fallback` 등이면 "검색 근거 기반 최소 답변" → `diagnostic.service`("Tavily + Groq") → `synthesis_provider`(+성공한 검색 서비스) → `ai_attempts` 파생(성공한 비검색 모델이 정확히 하나일 때) 순. Gemini 502 → Groq 성공이면 **`최종 채택 AI: Tavily + Groq · 대체 사유: gemini 실패(failed_http_502)`**. 마지막 호출·병렬 완료 순서를 채택으로 단정하지 않습니다.
+  - 로컬 응답의 빈 레거시 3줄(`[문맥] 참조 가능 0쌍 · 처리= · AI= · 검증=`)은 더 이상 남기지 않습니다(레거시 필드가 있는 AI 응답에서만 유지).
+  - 응답 시간은 `JiniClient` 가 잰 왕복 시간(ms)을 "0.5초" 형식으로 표기 — 측정값이 없으면 줄 자체를 만들지 않습니다.
+- **③ 버전 `3.6.9-final` / `versionCode 62`** — `app/build.gradle.kts` · `VoiceDiagnostic.kt`(APP_VERSION).
+- **검증**: `checks/WhisperSttTest.kt`(512 checks — 11부 v3.6.9) · `checks/VoiceDiagnosticTest.kt`(380 checks — 9부 v3.6.9) · 기존 9개 단위시험 전부 ALL PASS · GitHub Actions assembleDebug · apksigner verify(고정 서명 `3cb82c26…8ae0e8`) · zipalign · dex `ToneGenerator`/`AudioTrack`/`TONE_PROP_BEEP`/`MODE_STATIC` 0건.
+
+---
+
 ## v3.6.8-context-vad 변경 (2026-12-31 · `versionCode 61`) — Whisper 힌트 문맥 오염 방지 · 무음 꼬리 전송 차단 · 진단 로그 강화
 
 > v3.6.7-chime-fix(`4ed0e6f`) 전체가 그대로 들어 있습니다. MediaPlayer + 캐시 WAV 호출음(240/420/620ms · 20ms 무음 간격 · `ToneGenerator`/`AudioTrack` 0줄) · `AnswerGuide` 무지시문 · Whisper(Groq `whisper-large-v3-turbo`) · Whisper 여유 +220ms · `no_speech` 무음 판정 · 구글 STT → 오프라인 1.14 대체 · 1.14 호출어 KWS·`StandbyGate` 절전 · 바지인(0.120/2.0) · `CommandEnd` 무음 2초 · 쉼표 보존 · `WakeWordGuard` · `EndCommandMatcher`(단독 "꺼" 기본 종료 유지) · 통합 `서버 주소` · `GPT 사용` 스위치 · 설정 '고정밀 음성인식 (Whisper, 권장)' 은 **무변경**입니다.
