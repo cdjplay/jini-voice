@@ -22,6 +22,41 @@
 
 ---
 
+## v3.6.12 변경 (2026-12-31 · `versionCode 65`) — 독립 교차검증 P1 5건 + P2 최소 수정
+
+> v3.6.11(`7e5c404`) 전체가 그대로 들어 있습니다. 호출 감도 · 작은 목소리 본문 인식 · 저대비 잡음 차단 · anti-echo · 배터리 절약 · `MediaPlayer` `.wav` 호출음(`ToneGenerator`/`AudioTrack` 0건) · 220ms 여유 · 잠금화면 · 고정 서명(`3cb82c26…8ae0e8`)은 **무변경**입니다. 특정 테스트 낱말을 예외 목록에 하드코딩하지 않았습니다.
+
+- **① P1-1 마이크 소유권 누수 제거 (`MicLifecycle.kt` `MicOpenFlow` · `SherpaKwsWakeEngine.kt` · `SherpaWakeEngine.kt` · `BargeInListener.kt`)**
+  - `MicOpenFlow.open`: `mic.acquire` 성공 **직후** `bindLease` 로 그 세대에 소유권을 저장하고, AudioRecord **생성자 예외** · 생성 실패(null) · 시작 실패 · 시작 예외 · 도중 취소 어느 경로에서도 `releaseAll`(stop→release→소유권 반납, 멱등)을 **정확히 한 번** 부릅니다.
+  - BargeInListener 도 소유권을 얻은 즉시 세대와 함께 저장합니다.
+- **② P1-2 오프라인 1.14 캡처 중 BargeIn 회귀 해결 (`SherpaKwsWakeEngine.runCaptureConversation` · `awaitCaptureCommand(timeout, mySession)`)**
+  - 본문 캡처가 끝나면(`captureCommand` `mic.stop()` 완료) **그 자리에서 AudioRecord 를 stop+release 하고 소유권을 반납**합니다 — v3.6.11 은 stop 만 하고 KWS 소유권을 쥔 채 기다려 답변 낭독 중 BargeIn 이 800ms 뒤 실패했습니다.
+  - 다음 문장 캡처 요청이 오면 그때 `openOwned` 로 **소유권을 다시 얻어 새 AudioRecord 로** 엽니다(기존 객체를 되살리거나 소유권만 강제로 풀지 않음). `awaitCaptureCommand` 는 세대(session)를 확인해 이전 세대가 새 세대 요청을 먹지 않습니다.
+  - 인식 완료 → 답변 낭독 · BargeIn 감시(mic 해제) → 다음 본문 인식(재획득) 순서로 소유권이 인계됩니다. 온라인 Whisper · Google STT · 오프라인 직접 캡처 · 온라인 실패→오프라인 전환 4경로 시험.
+- **③ P1-3 반복 마이크 장애 재생성 횟수 제한 우회 차단 (`MicInputHealth` · `MicRecoveryPolicy` · `MicRecreateBudget`)**
+  - 정상 입력이 **`HEALTHY_RESET_MS`(10초) 연속**으로 이어져야만 장애 카운터(재연결 시도·dead object 횟수)를 초기화합니다 — `peak=1` 한 프레임으로 0 이 되던 우회 제거(`ERROR_DEAD_OBJECT ↔ peak=1` 반복 → 재생성 5회에서 `GIVE_UP`).
+  - **시간창 상한**: 10분(`RECREATE_WINDOW_MS`) 안에 전체 재생성 **10회**(`RECREATE_WINDOW_MAX`). `MicRecreateBudget` 을 `VoiceService` 가 하나 만들어 모든 호출어 엔진에 넘겨 **서비스 자동 재시작(새 엔진 세션)** 으로 늘어난 `attempts=0` 도 우회하지 못하게 합니다.
+  - 자유 받아쓰기(`SherpaWakeEngine`)의 입력 0 재연결도 같은 기준(정상 10초 연속 뒤 초기화 + 공유 예산)으로 맞췄습니다.
+- **④ P1-4 작업 스레드 종료와 네이티브 자원 해제 경쟁 제거 (`NativeModelGate` · `BargeInListener` · 두 엔진)**
+  - `NativeModelGate`: 살아 있는 작업 스레드를 추적해 `release()`/`retire()`(스포터 교체) 의 네이티브 모델 해제를 **마지막 스레드가 종료할 때**로 미룹니다(메인 스레드 join 없음 · 장시간 차단 금지).
+  - `stop()` 은 스레드가 실제로 끝났을 때만 `thread` 를 비워 `release()` 가 살아 있는 스레드를 추적할 수 있게 했습니다.
+  - `BargeInListener`: 세대별 `record/spotter/lease` — `stop()` join(600ms) 안에 스레드가 안 끝나면 메인 스레드에서 네이티브 객체를 풀지 않고 그 스레드가 자기 세대만 정리합니다. 모델 초기화(600ms+) 중 `stop()` 이 와도 중지·세대를 확인한 뒤 시작합니다. 이전 세대의 늦은 정리가 새 세대를 풀지 않습니다.
+- **⑤ P1-5 Whisper 힌트 고유명사 과잉 삭제 수정 (`WhisperHintPolicy.kt`)**
+  - `dedupeKeywords` · `buildKeywordHint`: 부분 포함(`k.contains(n)` / `n.contains(k)`) 삭제를 없애고 **정확히 동일한 낱말의 반복만** 제거합니다 — `부산 부산역 호텔` · `강남 강남구청역` · `전주 전주비빔밥` · `오류동 맛집` · `검색대 맛집` · `서울 서울역 롯데리아` · `Tokyo tokyo tower` 등 서로 다른 고유명사·복합명사·지역명·음식명·상호명·외국어 보존. 주제 낱말을 품은 다른 고유명사(`부산역`·`강남구청역`·`해운대역`)도 주제 낱말로 줄이지 않습니다.
+  - `isNoiseHintWord`: `검색`·`오류` 같은 어절 **부분 포함** 폐기 — 낱말 전체가 실패 낱말이거나, 실패 응답 문장 구조(`isFailureReply`)이거나, `실패했어` 처럼 실패 어간+서술형 끝맺음일 때만 실패 낱말. 실패 차단은 `ReplyStatus` 구조화 상태 + 응답 문장 구조 기준 그대로. v3.6.10/11 정책(≤32 / ≤40 / 26dB / place_hint 비결합) 보존.
+- **⑥ P2 최소 반영**
+  1. 정상 입력 복귀 시 `afterConversationReturn` 해제(`MicRecoveryPolicy.shouldClearAfterConversation`).
+  2. `isClientSilenced` 장기 무음 시 진단 라벨 명확화(`silencedStateLabel`: 감시 → 지속 → 장기 무음 — 재생성 금지).
+  3. `AudioRecordingCallback` 은 목록의 첫 설정이 아니라 **내 AudioRecord 의 `activeRecordingConfiguration`**(세션 id 비교) 기준으로 확인.
+  4. `SpeechRecognizer` 는 `cancel/destroy` **완료 후** 소유권 해제.
+  5. 700ms 호출 수락 대기 만료 후 지연 실행 세대 검증(`AcceptGenerationGate`).
+  6. `MicOwnership.attachRecord/detachRecord` 로 **실제 녹음 객체 수명주기**(동시 살아 있는 객체 최대 수 · 소유권 없는 등록 0)를 게이트 규약과 따로 추적.
+- **⑦ 버전 `3.6.12` / `versionCode 65`** — `app/build.gradle.kts` · `VoiceDiagnostic.kt`(APP_VERSION).
+- **검증**: `checks/MicLifecycleTest.kt`(374 checks = v3.6.11 146 + v3.6.12 228 — MicOpenFlow 생성자 예외 · DEAD_OBJECT↔peak=1 교차 반복 · 정상 10초 연속 초기화 · 시간창 10회 상한 · 재시작 공유 예산 · 장시간 0/30분 유지/재발 · 시스템 무음 장기 · NativeModelGate 650ms 지연 중 종료 · retire 보류/해제 · attach 수명주기 · 수락 세대 게이트 · 4경로 인계 · 120회 반복 · 모드 빠른 전환) · `checks/WhisperSttTest.kt`(801 checks = 675 + 14부 126 — 고유명사 보존 · 정확 반복만 제거 · 실패 낱말 낱말 단위/문장 구조/상태 · 정상 검색어 비삭제) · `VoiceDiagnosticTest`(380) · OnlineSttTest(99) · WakeWordGuardTest(478) · EndCommandTest(298) · SimpleGptTest(123) · ChimeTest(601) · Wake114Test(1,602,827) · QuietWakePolicyTest(125,078) ALL PASS · GitHub Actions assembleDebug · apksigner verify(고정 서명) · zipalign · dex `ToneGenerator`/`AudioTrack`/`TONE_PROP_BEEP`/`MODE_STATIC` 0건.
+- **미검증(실기기)**: 보조폰(S10+)·S23+ 실설치·덮어쓰기, 실제 마이크로 오프라인 1.14 대화 중 "지니야" 끼어들기 실측, 실제 다른 앱 마이크 점유·시스템 무음 해제 시 동작, 실제 서버 `place_hint` 값으로 고유명사 보존 체감. (JVM 정책 시험과 Android 빌드까지만 확인)
+
+---
+
 ## v3.6.11 변경 (2026-12-31 · `versionCode 64`) — 마이크 수명주기·복구 안정화 & Whisper 힌트 정리
 
 > v3.6.10-anti-echo(`f8cefc7`) 전체가 그대로 들어 있습니다. anti-echo 환각 루프 차단(13.4dB/220ms · 14.1dB/160ms · 15.1dB/100ms · 반복 잡음 자동 종료/힌트 초기화) · `MediaPlayer` + `.wav` 호출음(`ToneGenerator`/`AudioTrack` 0건) · Whisper VAD · 220ms 여유 · 호출/본문 감도 · 배터리 절약 · 잠금/화면 꺼짐 호출 · 바지인 · 종료 명령 · 자동 URL 전환 · `WhisperHintPolicy` 실패 차단 · `VoiceDiagnostic` 카카오/채택 AI 진단 은 **무변경**입니다.

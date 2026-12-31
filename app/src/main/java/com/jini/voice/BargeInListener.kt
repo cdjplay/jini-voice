@@ -58,12 +58,14 @@ class BargeInListener(
     @Volatile
     private var session = 0
 
-    @Volatile
+    /** v3.6.12 (P1-4): 녹음 객체·스포터·소유권을 세대 번호와 묶어 관리한다 — 이전 세대의 늦은 해제가 새 세대의 것을 풀지 못한다 */
     private var record: AudioRecord? = null
-    /** v3.6.11: 이 바지인 세대의 마이크 소유권 */
-    @Volatile
-    private var lease: MicOwnership.Lease? = null
+    private var recordGen: Int = -1
     private var spotter: KeywordSpotter? = null
+    private var spotterGen: Int = -1
+    private var lease: MicOwnership.Lease? = null
+    private var leaseGen: Int = -1
+    @Volatile
     private var thread: Thread? = null
     private var startedAtMs = 0L
     private var idleDeltaDb = BargeInPolicy.DEFAULT_IDLE_DELTA_DB
@@ -122,20 +124,24 @@ class BargeInListener(
 
     /**
      * 감시를 멈추고 마이크를 놓는다 — 다음 듣기(CommandCapture · SpeechRecognizer)를 열기 전에 반드시 부른다.
-     * 스레드가 최대 [STOP_JOIN_MS] 안에 끝나고 AudioRecord·KeywordSpotter 를 해제한다.
+     * v3.6.12 (P1-4): 작업 스레드가 [STOP_JOIN_MS] 안에 끝났으면 여기서 정리하고,
+     * 아직 살아 있으면 네이티브 객체(AudioRecord·KeywordSpotter·소유권)를 메인 스레드에서 풀지 않는다 —
+     * 그 스레드의 finally 가 자기 세대 것만 정리한다 (스레드가 쓰는 중인 모델을 먼저 해제하지 않는다).
      */
     fun stop() {
-        var grabbed: Thread? = null
-        var wasActive = false
+        val grabbed: Thread?
+        val stoppedGen: Int
+        val wasActive: Boolean
         synchronized(lock) {
-            wasActive = running || thread != null || record != null
+            wasActive = running || thread != null || record != null || lease != null || spotter != null
+            stoppedGen = session
             running = false
             session++
             grabbed = thread
             thread = null
         }
         if (!wasActive) return
-        val ar = record
+        val ar = synchronized(lock) { record }
         if (ar != null) {
             try {
                 ar.stop()
@@ -144,53 +150,69 @@ class BargeInListener(
             }
         }
         val target = grabbed
+        var dead = target == null
         if (target != null && target != Thread.currentThread()) {
             try {
                 target.join(STOP_JOIN_MS)
             } catch (e: InterruptedException) {
                 Thread.currentThread().interrupt()
             }
+            dead = !target.isAlive
         }
-        releaseAll()
+        if (dead) {
+            releaseAll(stoppedGen)
+        } else {
+            LogBus.add("호출어", "바지인 마이크 해제 지연 — 작업 스레드가 아직 살아 있어 그 스레드가 종료할 때 자기 세대만 정리합니다 · 세대=" + stoppedGen)
+        }
     }
 
-    private fun releaseAll() {
-        val ar = synchronized(lock) {
-            val a = record
-            record = null
-            a
+    /** v3.6.12 (P1-4): [gen] 세대의 자원만 stop/release 한다 (다른 세대·이미 정리된 것은 건드리지 않는다 · 멱등) */
+    private fun releaseAll(gen: Int) {
+        var ar: AudioRecord? = null
+        var sp: KeywordSpotter? = null
+        var ls: MicOwnership.Lease? = null
+        synchronized(lock) {
+            if (recordGen == gen) {
+                ar = record
+                record = null
+                recordGen = -1
+            }
+            if (spotterGen == gen) {
+                sp = spotter
+                spotter = null
+                spotterGen = -1
+            }
+            if (leaseGen == gen) {
+                ls = lease
+                lease = null
+                leaseGen = -1
+            }
         }
-        val sp = synchronized(lock) {
-            val s = spotter
-            spotter = null
-            s
-        }
-        if (ar != null) {
+        val arOut = ar
+        if (arOut != null) {
             try {
-                ar.stop()
+                if (arOut.recordingState == AudioRecord.RECORDSTATE_RECORDING) arOut.stop()
             } catch (e: Throwable) {
                 // 무시
             }
             try {
-                ar.release()
+                arOut.release()
             } catch (e: Throwable) {
                 // 무시
             }
+            mic.detachRecord(arOut)
         }
         // v3.6.11: AudioRecord.stop/release 가 끝난 뒤에만 이 세대의 마이크 소유권을 놓는다
-        val ls = synchronized(lock) {
-            val l = lease
-            lease = null
-            l
+        val lsOut = ls
+        if (lsOut != null) {
+            mic.markStopped(lsOut.owner, lsOut.generation)
+            mic.release(lsOut.owner, lsOut.generation)
+            LogBus.add("호출어", "바지인 마이크 해제 · 세대=" + lsOut.generation + " · " + mic.snapshot())
         }
-        if (ls != null) {
-            mic.markStopped(ls.owner, ls.generation)
-            mic.release(ls.owner, ls.generation)
-            LogBus.add("호출어", "바지인 마이크 해제 · 세대=" + ls.generation + " · " + mic.snapshot())
-        }
-        if (sp != null) {
+        val spOut = sp
+        if (spOut != null) {
             try {
-                sp.release()
+                spOut.release()
             } catch (e: Throwable) {
                 // 무시
             }
@@ -209,7 +231,11 @@ class BargeInListener(
                 )
                 return
             }
-            lease = myLease
+            // v3.6.12 (P1-1): 소유권은 얻은 즉시 이 세대에 저장 — 생성자 예외·실패·취소에도 finally 가 정확히 한 번 반납한다
+            synchronized(lock) {
+                lease = myLease
+                leaseGen = my
+            }
             val minBuf = AudioRecord.getMinBufferSize(
                 SAMPLE_RATE,
                 AudioFormat.CHANNEL_IN_MONO,
@@ -240,7 +266,11 @@ class BargeInListener(
                 }
                 return
             }
-            synchronized(lock) { record = ar }
+            synchronized(lock) {
+                record = ar
+                recordGen = my
+            }
+            mic.attachRecord(ar)
 
             val config = KeywordSpotterConfig(
                 featConfig = FeatureConfig(sampleRate = SAMPLE_RATE, featureDim = 80, dither = 0.0f),
@@ -262,9 +292,14 @@ class BargeInListener(
                 numTrailingBlanks = NUM_TRAILING_BLANKS,
             )
             val created = KeywordSpotter(null, config)
-            synchronized(lock) { spotter = created }
+            synchronized(lock) {
+                spotter = created
+                spotterGen = my
+            }
             val st = created.createStream()
             stream = st
+            // v3.6.12 (P1-4): 모델 초기화가 오래 걸리는 동안 stop() 이 끝났을 수 있다 — 중지·세대 변경 확인 뒤 시작한다
+            if (!running || session != my) return
 
             ar.startRecording()
             if (ar.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
@@ -400,8 +435,12 @@ class BargeInListener(
             } catch (t: Throwable) {
                 // 무시
             }
-            synchronized(lock) { if (session == my) running = false }
-            releaseAll()
+            synchronized(lock) {
+                if (thread === Thread.currentThread()) thread = null
+                if (session == my) running = false
+            }
+            // v3.6.12 (P1-4): 이 세대(my)의 자원만 정리한다 — stop() 이 join 타임아웃으로 남긴 것은 스레드가 직접 해제한다
+            releaseAll(my)
         }
     }
 

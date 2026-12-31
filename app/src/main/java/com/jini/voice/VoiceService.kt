@@ -181,6 +181,10 @@ class VoiceService : Service() {
 
     /** v3.6.11: 서비스 전체(호출어 대기 · Whisper · 바지인 · 구글 인식)가 공유하는 마이크 소유권 게이트 — 동시 점유 0 · 세대 분리 */
     private val micOwnership = MicOwnership()
+    /** v3.6.12 (P1-3): 엔진 자동 재시작을 넘어 공유하는 재생성 예산 — 10분 시간창 안 전체 재생성 상한 (10회) */
+    private val micBudget = MicRecreateBudget()
+    /** v3.6.12 (P2-5): 700ms 호출 수락 대기 만료 뒤 늦게 실행되는 수락 요청을 무효화하는 세대 게이트 */
+    private val acceptGate = AcceptGenerationGate()
     /** v3.6.11: 대화 종료 직후 호출 대기로 돌아가는 중인가 — KWS 입력 0 첫 재연결 간격 1/2/4초 단축용 */
     private var returnFromConversation = false
     /** v3.6.11: API 29+ 시스템 녹음 상태 콜백 (다른 앱 점유 · 내 무음 여부 진단) */
@@ -465,9 +469,9 @@ class VoiceService : Service() {
             main.post { handleWakeError(message) }
         }
         val created: WakeEngine = if (mode == Settings.WAKE_MODE_KWS) {
-            SherpaKwsWakeEngine(applicationContext, onText, onError, micOwnership).also { it.captureHost = captureHost }
+            SherpaKwsWakeEngine(applicationContext, onText, onError, micOwnership, micBudget).also { it.captureHost = captureHost }
         } else {
-            SherpaWakeEngine(applicationContext, onText, onError, micOwnership)
+            SherpaWakeEngine(applicationContext, onText, onError, micOwnership, micBudget)
         }
         wakeEngine = created
         wakeEngineMode = mode
@@ -881,6 +885,8 @@ class VoiceService : Service() {
                     main.post { if (isWhisperActive(gen, myWhisper)) onWhisperFailed(gen) }
                     return
                 }
+                // v3.6.12 (P2-6): 실제 녹음 객체 수명주기 추적 등록 (release 완료 뒤 finally 에서 해제)
+                micOwnership.attachRecord(r)
                 LogBus.add(
                     "마이크",
                     "입력 시작 — Whisper 녹음 · 소유자=" + lease.owner.label + " · 세대=" + lease.generation + " · " + micOwnership.snapshot()
@@ -940,6 +946,7 @@ class VoiceService : Service() {
                     } catch (t: Throwable) {
                         // 무시
                     }
+                    micOwnership.detachRecord(r)
                     if (whisperRecord === r) whisperRecord = null
                 } else {
                     micOwnership.markStopped(lease.owner, lease.generation)
@@ -1660,26 +1667,38 @@ class VoiceService : Service() {
 
     /** 엔진 스레드 → 메인 스레드 동기 호출 (호출 수락 여부를 엔진이 기다린다) */
     private fun engineWakeAccepted(keyword: String, ambient: Double): Boolean {
-        if (Looper.myLooper() == Looper.getMainLooper()) return acceptCaptureWake(keyword, ambient)
+        if (Looper.myLooper() == Looper.getMainLooper()) return acceptCaptureWake(keyword, ambient, -1L)
+        // v3.6.12 (P2-5): 이번 수락 요청의 세대 번호 — 700ms 안에 메인 스레드가 못 받으면 무효화되어
+        //             뒤늦게 실행된 수락 요청은 대화를 시작하지 않는다
+        val gen = acceptGate.next()
         val latch = CountDownLatch(1)
         val ok = booleanArrayOf(false)
         main.post {
             try {
-                ok[0] = acceptCaptureWake(keyword, ambient)
+                if (acceptGate.isCurrent(gen)) ok[0] = acceptCaptureWake(keyword, ambient, gen)
             } finally {
                 latch.countDown()
             }
         }
-        return try {
-            latch.await(700L, TimeUnit.MILLISECONDS) && ok[0]
+        val answered = try {
+            latch.await(700L, TimeUnit.MILLISECONDS)
         } catch (e: InterruptedException) {
             Thread.currentThread().interrupt()
             false
         }
+        if (!answered) {
+            // 대기 만료 — 메인 스레드에 남은 이 세대의 수락 요청을 무효화한다
+            acceptGate.invalidate(gen)
+            LogBus.add("호출어", "호출 수락 대기 700ms 만료 — 지연 실행될 수락 요청 무효화 · 세대=" + gen)
+            return false
+        }
+        return ok[0]
     }
 
     /** 1.14 호출 감지 수락 — 대화 상태를 만들지만 엔진은 멈추지 않는다 (엔진이 계속 안내·캡처) */
-    private fun acceptCaptureWake(keyword: String, ambient: Double): Boolean {
+    private fun acceptCaptureWake(keyword: String, ambient: Double, acceptGen: Long): Boolean {
+        // v3.6.12 (P2-5): 기다리는 동안 다음 요청이 시작됐거나(세대 변경) 만료된 요청이면 수락하지 않는다
+        if (acceptGen >= 0L && !acceptGate.isCurrent(acceptGen)) return false
         if (mediaOwner != null) return false
         // v3.6.2-online-stt: 온라인 인식 네트워크 오류로 오프라인 1.14 캡처에 넘어가는 강제 호출은 한 번만 받는다
         val forced = offlineFallbackArmed
@@ -1833,24 +1852,45 @@ class VoiceService : Service() {
             val cb = object : AudioManager.AudioRecordingCallback() {
                 override fun onRecordingConfigChanged(configs: MutableList<AudioRecordingConfiguration>?) {
                     val list = configs ?: emptyList()
-                    // isClientSilenced() 는 자기 클라이언트의 설정에만 호출할 수 있다 (다른 앱 설정은 예외/접근 불가)
-                    var mySilenced: Boolean? = null
-                    var mySource = -1
-                    for (c in list) {
+                    // v3.6.12 (P2-3): 목록의 첫 번째 녹음 설정을 내 것으로 간주하지 않는다 —
+                    // 내 AudioRecord(attachedRecord/whisperRecord)의 activeRecordingConfiguration 과 같은 세션인 것만 내 설정이다.
+                    var ownCfg: AudioRecordingConfiguration? = null
+                    if (Build.VERSION.SDK_INT >= 29) {
+                        val own = (micOwnership.attachedRecord() as? AudioRecord) ?: whisperRecord
                         try {
-                            val s = if (Build.VERSION.SDK_INT >= 29) c.isClientSilenced else false
-                            mySilenced = s
-                            mySource = if (Build.VERSION.SDK_INT >= 29) c.clientAudioSource else -1
-                            break
+                            ownCfg = own?.activeRecordingConfiguration
                         } catch (t: Throwable) {
-                            // 다른 앱의 녹음 설정 — 이 앱의 설정이 아니다
+                            ownCfg = null
                         }
                     }
-                    val silenced = mySilenced?.toString() ?: "해당없음"
+                    var mySilenced: Boolean? = null
+                    var mySource = -1
+                    var mineInList = false
+                    if (ownCfg != null) {
+                        try {
+                            mySilenced = ownCfg.isClientSilenced
+                            mySource = ownCfg.clientAudioSource
+                        } catch (t: Throwable) {
+                            mySilenced = null
+                            mySource = -1
+                        }
+                        for (c in list) {
+                            try {
+                                if (c.clientAudioSessionId == ownCfg.clientAudioSessionId) {
+                                    mineInList = true
+                                    break
+                                }
+                            } catch (t: Throwable) {
+                                // 다른 앱의 녹음 설정은 비교할 수 없다
+                            }
+                        }
+                    }
+                    val silenced = if (ownCfg == null) "내 녹음 없음" else (mySilenced?.toString() ?: "확인불가")
                     val src = if (mySource >= 0) audioSourceValueLabel(mySource) else "-"
                     LogBus.add(
                         "마이크",
-                        "시스템 녹음 상태 변경 — 녹음 앱 " + list.size + "개 · 내 무음=" + silenced + " · 내 입력=" + src +
+                        "시스템 녹음 상태 변경 — 녹음 앱 " + list.size + "개 · 내 설정 목록에 " + (if (mineInList) "있음" else "없음") +
+                            " · 내 무음=" + silenced + " · 내 입력=" + src +
                             " · " + micOwnership.snapshot()
                     )
                 }
@@ -1903,8 +1943,6 @@ class VoiceService : Service() {
         releaseCue()
         // v3.6.3-whisper: Whisper 녹음 스레드·AudioRecord 도 함께 정리 (메인 스레드에서만 불린다)
         stopWhisperCapture()
-        // v3.6.11: 구글 인식 소유권 해제 (다른 소유자면 그대로 둔다)
-        micOwnership.forceRelease(MicOwner.SPEECH_RECOGNIZER)
         val r = recognizer
         recognizer = null
         if (r != null) {
@@ -1919,6 +1957,9 @@ class VoiceService : Service() {
                 // 무시
             }
         }
+        // v3.6.12 (P2-4): cancel/destroy 로 구글 인식기를 먼저 멈춘 뒤에 소유권을 해제한다
+        // (v3.6.11 은 소유권부터 강제 해제해서 다음 경로가 아직 cancel 중인 인식기와 잠시 겹칠 수 있었다)
+        micOwnership.forceRelease(MicOwner.SPEECH_RECOGNIZER)
     }
 
     private fun errorName(code: Int): String = when (code) {

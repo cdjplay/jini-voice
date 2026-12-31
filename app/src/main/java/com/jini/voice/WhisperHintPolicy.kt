@@ -46,6 +46,15 @@ import java.util.Locale
  *  - [dedupeKeywords]: 같은 낱말·부분 포함 반복 제거(순서 유지). 사용자 키워드·서버 키워드·place_hint 모두에 적용.
  *  - [pickPlaceHintFromJson]: query 와 필드(도시·지역·음식·목적) 중복 결합 방지.
  *  - [onReply]: place_hint 와 서버 키워드를 합치지 않는다 · 실패 문구/실패 낱말은 힌트로 쓰지 않는다.
+ *
+ * v3.6.12 (P1-5 교차검증): 고유명사 과잉 삭제 수정.
+ *  - [dedupeKeywords] · [buildKeywordHint]: 부분 포함(k.contains(n) / n.contains(k)) 제거를 없애고
+ *    **정확히 동일한 낱말의 반복**만 제거한다 — '부산 부산역 호텔' · '강남 강남구청역' · '전주 전주비빔밥' 처럼
+ *    서로 다른 고유명사·복합명사·지역명·음식명·상호명은 그대로 보존한다.
+ *  - [isNoiseHintWord]: 실패 낱말을 '검색'·'오류' 같은 어절 부분 포함으로 판정하지 않는다 —
+ *    낱말 전체가 실패 낱말(NOISE_HINT_WORDS)이거나, 실패 응답 문구(isFailureReply — 문장 구조 표시)이거나,
+ *    '실패했어' 처럼 실패 어간 + 서술형 끝맺음 모양일 때만 실패 낱말로 본다 ('오류동' · '검색대' 는 보존).
+ *  - 실패 응답 차단은 [ReplyStatus] 구조화 상태(isStructuredFailure) + 응답 문장 구조(isFailureReply) 기준 그대로.
  */
 
 enum class HintAction { NONE, KEPT, REPLACED, RESET }
@@ -249,12 +258,22 @@ object WhisperHintPolicy {
     /** place_hint 객체에서 힌트로 삼을 필드 순서 */
     private val PLACE_HINT_FIELDS = arrayOf("country", "city", "district", "cuisine", "purpose")
 
-    /** v3.6.11: 힌트 키워드로 쓰지 않는 실패·오인식 표현 (정규화 비교용 · 실패 응답 문구가 힌트로 새지 않게) */
+    /** v3.6.11: 힌트 키워드로 쓰지 않는 실패·오인식 표현 (정규화 비교용 · 낱말 전체가 이 말일 때만) */
     private val NOISE_HINT_WORDS = setOf(
         "없어", "없음", "없다", "없어요", "실패", "오류", "에러", "무음", "검색결과", "결과가",
         "못찾았어", "찾지못했어", "다시말해", "다시말씀", "들리지않아", "확인할수없어", "모르겠어",
         "검색", "결과"
     )
+
+    /**
+     * v3.6.12: 실패 서술 낱말의 어간 — 낱말이 이 어간으로 '시작하고' 서술형 어미로 '끝날' 때만 실패 낱말로 본다.
+     * 예: "실패했어"(실패+어) · "오류입니다"(오류+다) 는 실패 낱말, "오류동"(오류+동) · "검색대" 는 지명/상호로 보존.
+     */
+    private val FAILURE_WORD_STEMS = arrayOf(
+        "실패", "오류", "에러", "못찾", "못알아들", "못알아듣", "찾지못", "확인할수없", "모르겠", "없어", "없었", "없음"
+    )
+    /** 실패 서술 낱말의 끝맺음 */
+    private val FAILURE_WORD_ENDINGS = arrayOf("요", "다", "어", "아", "까", "죠", "니다", "니까", "습니다", "음", "함", "네", "지")
 
     // ───────────────────── v3.6.10-anti-echo: 짧은 키워드 힌트 · 힌트 메아리 판정 ─────────────────────
 
@@ -375,9 +394,11 @@ object WhisperHintPolicy {
     // ───────────────────── v3.6.10-anti-echo: 짧은 키워드 힌트 ─────────────────────
 
     /**
-     * v3.6.11: 힌트 낱말의 같은 말 반복을 제거한다 (순서 유지 · 공백·문장부호·대소문자 무시).
-     *  - 앞에 이미 나온 낱말과 같거나, 앞 낱말에 포함되거나, 앞 낱말을 포함하면 버린다.
-     *    예: "치앙마이 치앙마이 맛집 맛집" → "치앙마이 맛집" · "싼티탐 싼티탐집" → "싼티탐"
+     * v3.6.12 (P1-5): 힌트 낱말의 같은 말 반복만 제거한다 (순서 유지 · 공백·문장부호·대소문자 무시).
+     *  - **정확히 동일한 낱말**만 중복으로 본다. 부분 포함(k.contains(n) / n.contains(k))은 다른 낱말로 보존한다.
+     *    예: "치앙마이 치앙마이 맛집 맛집" → "치앙마이 맛집" · "Seoul seoul" → "Seoul"
+     *    반면 "부산 부산역 호텔" · "전주 전주비빔밥" · "강남 강남구청역" 은 서로 다른 고유명사라 그대로 둔다.
+     *    (v3.6.11 은 부분 포함을 지워 "부산 부산역 호텔" → "부산 호텔" 처럼 정상 고유명사를 삭제했다)
      *  - 문장이 아니라 낱말 목록의 중복만 다룬다 (AI 답변 문장 규칙은 [buildKeywordHint] 그대로).
      */
     fun dedupeKeywords(text: String?): String {
@@ -392,7 +413,7 @@ object WhisperHintPolicy {
             if (n.isEmpty()) continue
             var dup = false
             for (k in norms) {
-                if (k == n || k.contains(n) || n.contains(k)) {
+                if (k == n) {
                     dup = true
                     break
                 }
@@ -404,13 +425,24 @@ object WhisperHintPolicy {
         return out.joinToString(" ")
     }
 
-    /** v3.6.11: 힌트 낱말로 쓰면 안 되는 실패·오인식 표현인가 */
+    /**
+     * v3.6.12 (P1-5): 힌트 낱말로 쓰면 안 되는 실패·오인식 표현인가 — 부분 포함이 아니라 낱말 단위·문장 구조로 본다.
+     *  1) 낱말 전체가 실패 낱말(NOISE_HINT_WORDS) — "검색" · "결과" · "없어요" · "실패"
+     *  2) 문장 구조가 실패 응답(isFailureReply) — "검색 결과가 없어요" · "다시 말씀해 주세요"
+     *  3) 실패 어간 + 서술형 끝맺음 모양 — "실패했어" · "오류입니다" · "없어졌어요"
+     *  → "오류동" · "검색대" 같은 정상 고유명사·지명은 보존한다.
+     */
     fun isNoiseHintWord(token: String?): Boolean {
         val c = compactOf(token)
         if (c.isEmpty()) return false
         if (c in NOISE_HINT_WORDS) return true
-        for (w in NOISE_HINT_WORDS) if (w.length >= 2 && c.contains(w)) return true
-        return isFailureReply(token)
+        if (isFailureReply(token)) return true
+        for (stem in FAILURE_WORD_STEMS) {
+            if (c.startsWith(stem) && c.length > stem.length) {
+                for (e in FAILURE_WORD_ENDINGS) if (c.endsWith(e)) return true
+            }
+        }
+        return false
     }
 
     /** v3.6.10-anti-echo + v3.6.11: 서버 place_hint → 힌트 문자열 (실패 문구 제외 · 같은 낱말 제거 · 정리 후 ≤40자) */
@@ -450,8 +482,9 @@ object WhisperHintPolicy {
     /**
      * v3.6.10-anti-echo: 일반 대화용 '짧은 키워드' 힌트 (≤32자 · 기본 "").
      *  - AI 답변 문장은 넣지 않는다 — [assistantText] 에서는 지역·주제 낱말([TOPIC_WORDS])만 취한다.
-     *  - [userText] 낱말을 순서대로: 지역·주제 낱말이 들어 있으면 그 낱말(예: 강남역 → 강남),
-     *    아니면 조사를 뗀 2~12자 내용어(지시어·요청 어구·서술형 어미 제외)를 최대 5개까지.
+     *  - [userText] 낱말을 순서대로: 주제·지역 낱말과 정확히 같은 낱말이면 그 낱말, 주제 낱말을 품은 다른 고유명사
+     *    (예: 부산역·강남구청역)는 줄이지 않고 그 낱말 그대로, 아니면 조사를 뗀 2~12자 내용어(지시어·요청 어구·서술형 어미 제외)를
+     *    최대 5개까지. 정확히 같은 낱말의 반복만 제거한다 (v3.6.12).
      *  - 공백으로 이은 낱말 목록이며 문장이 아니다. 뽑을 것이 없으면 "".
      */
     fun buildKeywordHint(userText: String?, assistantText: String? = null): String {
@@ -462,11 +495,12 @@ object WhisperHintPolicy {
             if (w.isEmpty() || picked.size >= KEYWORD_HINT_MAX_TOKENS) return
             val c = compactOf(w)
             if (c.isEmpty()) return
-            // v3.6.11: 실패·오인식 표현은 힌트 키워드로 넣지 않는다
+            // v3.6.11: 실패·오인식 표현은 힌트 키워드로 넣지 않는다 (v3.6.12: 낱말 단위 판정)
             if (isNoiseHintWord(w)) return
             for (p in picked) {
                 val cp = compactOf(p)
-                if (cp == c || cp.contains(c) || c.contains(cp)) return
+                // v3.6.12 (P1-5): 정확히 같은 낱말만 중복으로 본다 — 부분 포함(부산/부산역)은 다른 고유명사로 보존
+                if (cp == c) return
             }
             picked += w
         }
@@ -476,9 +510,22 @@ object WhisperHintPolicy {
             val ct = compactOf(t)
             var topicHit = false
             for (topic in TOPIC_WORDS) {
-                if (ct.contains(topic)) {
+                if (ct == topic) {
                     add(topic)
                     topicHit = true
+                    break
+                }
+                if (ct.contains(topic)) {
+                    // v3.6.12 (P1-5): 주제 낱말을 품은 서로 다른 고유명사(부산역·강남구청역·해운대역·제주공항…)는
+                    // 주제 낱말로 줄이지 않고 낱말 그대로 보존한다 (정확히 같은 낱말끼리만 중복 제거)
+                    val whole = if (isAsciiWord(t)) t else stripParticle(t)
+                    if (whole.length in 2..12 && whole !in HINT_STOPWORDS && !endsWithParticleOnly(whole) && !endsWithVerbEnding(whole)) {
+                        add(whole)
+                    } else {
+                        add(topic)
+                    }
+                    topicHit = true
+                    break
                 }
             }
             if (topicHit) continue

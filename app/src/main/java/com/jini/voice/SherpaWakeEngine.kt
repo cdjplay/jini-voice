@@ -45,7 +45,9 @@ class SherpaWakeEngine(
     private val onText: (text: String, isFinal: Boolean, score: Int) -> Unit,
     private val onError: (message: String) -> Unit,
     /** v3.6.11: 서비스 전체가 공유하는 마이크 소유권 게이트 (동시 점유 0 · 세대 분리) */
-    private val mic: MicOwnership = MicOwnership()
+    private val mic: MicOwnership = MicOwnership(),
+    /** v3.6.12 (P1-3): 엔진 재시작을 넘어 공유하는 재생성 예산 — 시간창 안 전체 상한 */
+    private val budget: MicRecreateBudget = MicRecreateBudget()
 ) : WakeEngine {
     companion object {
         const val SAMPLE_RATE = 16000
@@ -111,7 +113,11 @@ class SherpaWakeEngine(
     }
 
     private var recognizer: OnlineRecognizer? = null
+    @Volatile
     private var thread: Thread? = null
+
+    /** v3.6.12 (P1-4): 살아 있는 작업 스레드 추적 · 네이티브 모델 해제를 마지막 스레드 종료 뒤로 미루는 게이트 */
+    private val modelGate = NativeModelGate()
 
     @Volatile
     private var running = false
@@ -266,6 +272,8 @@ class SherpaWakeEngine(
                         } catch (t: Throwable) {
                             // 무시
                         }
+                        // v3.6.12 (P2-6): 실제 녹음 객체 수명주기 추적 해제 — release 완료 뒤
+                        mic.detachRecord(a)
                     } else if (l != null) {
                         mic.markStopped(l.owner, l.generation)
                     }
@@ -276,43 +284,52 @@ class SherpaWakeEngine(
                 }
                 releaseOwned = { why -> releaseLocal(why) }
 
-                /** v3.6.11: 소유권을 얻은 뒤에만 AudioRecord 를 연다 (이전 세대 release 완료를 작업 스레드에서 기다린다) */
+                /**
+                 * v3.6.12 (P1-1): 소유권 획득 → AudioRecord 생성 → 시작을 [MicOpenFlow] 로 묶는다
+                 * (acquire 직후 myLease 에 저장 → 생성자 예외·실패·취소에도 정확히 한 번 반납).
+                 */
                 fun openOwned(purpose: String): AudioRecord? {
-                    val lease = mic.acquire(MicOwner.KWS, SystemClock.elapsedRealtime(), 3000L)
-                    if (lease == null) {
-                        LogBus.add("마이크", "소유권 대기 시간 초과 — 호출어 대기 마이크를 열지 못했습니다 · " + mic.snapshot())
-                        return null
+                    var failReason = ""
+                    val opened = try {
+                        MicOpenFlow.open<AudioRecord>(
+                            mic, MicOwner.KWS, SystemClock.elapsedRealtime(), 3000L,
+                            canContinue = { running && session == mySession },
+                            bindLease = { l -> myLease = l },
+                            create = { openMic() },
+                            start = { rec ->
+                                rec.startRecording()
+                                val ok = rec.recordingState == AudioRecord.RECORDSTATE_RECORDING
+                                if (!ok) LogBus.add("마이크", "입력 시작 실패 — 상태=" + rec.recordingState + " · 세대=" + (myLease?.generation ?: -1L))
+                                ok
+                            },
+                            bindObject = { rec ->
+                                myAr = rec
+                                record = rec
+                            },
+                            attach = { rec -> mic.attachRecord(rec) },
+                            releaseAll = { releaseOwned("입력 열기 실패") },
+                            onFail = { why -> failReason = why }
+                        )
+                    } catch (t: Throwable) {
+                        failReason = "예외: " + t.javaClass.simpleName
+                        null
                     }
-                    val a = openMic()
-                    if (a == null) {
-                        mic.release(lease.owner, lease.generation)
-                        return null
-                    }
-                    if (!running || session != mySession) {
-                        try {
-                            a.release()
-                        } catch (t: Throwable) {
-                            // 무시
-                        }
-                        mic.release(lease.owner, lease.generation)
-                        return null
-                    }
-                    myLease = lease
-                    myAr = a
-                    record = a
-                    a.startRecording()
-                    if (a.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
-                        LogBus.add("마이크", "입력 시작 실패 — 상태=" + a.recordingState + " · 세대=" + lease.generation)
-                        releaseOwned("시작 실패")
+                    if (opened == null) {
+                        LogBus.add(
+                            "마이크",
+                            (if (failReason == "소유권 대기 시간 초과") "소유권 대기 시간 초과 — 호출어 대기 마이크를 열지 못했습니다"
+                            else "입력 열기 실패(" + failReason + ") — 호출어 대기 마이크를 열지 못했습니다") +
+                                " · " + mic.snapshot()
+                        )
                         return null
                     }
                     LogBus.add(
                         "마이크",
-                        "입력 시작 — " + audioSourceLabel() + " 16kHz 모노 · 소유자=" + lease.owner.label +
-                            " · 세대=" + lease.generation + (if (purpose.isNotEmpty()) " · " + purpose else "") +
+                        "입력 시작 — " + audioSourceLabel() + " 16kHz 모노 · 소유자=" + MicOwner.KWS.label +
+                            " · 세대=" + (myLease?.generation ?: -1L) + (if (purpose.isNotEmpty()) " · " + purpose else "") +
                             " · " + mic.snapshot()
                     )
-                    return a
+                    return opened
                 }
 
                 val firstAr = openOwned("")
@@ -542,6 +559,8 @@ class SherpaWakeEngine(
                 var zeroSinceAt = 0L
                 var zeroRetryAttempts = 0
                 var zeroGaveUp = false
+                // v3.6.12 (P1-3): 정상 입력 연속 시작 시각 — 충분히(HEALTHY_RESET_MS) 이어져야 카운터 초기화
+                var healthySinceAt = 0L
 
                 while (running && session == mySession) {
                     val n = ar.read(frame, 0, frame.size)
@@ -615,12 +634,18 @@ class SherpaWakeEngine(
                     val now = SystemClock.elapsedRealtime()
                     if (framePeak > 0) {
                         zeroSinceAt = 0L
-                        if (zeroRetryAttempts > 0) {
-                            LogBus.add("마이크", "소리 입력 회복 (피크=" + framePeak + ") — 자동 재연결 카운터 초기화")
+                        // v3.6.12 (P1-3): 한 프레임 peak>0 으로는 초기화하지 않는다 — 정상 입력이 HEALTHY_RESET_MS 연속일 때만
+                        if (healthySinceAt == 0L) healthySinceAt = now
+                        if (zeroRetryAttempts > 0 && now - healthySinceAt >= MicInputHealth.HEALTHY_RESET_MS) {
+                            LogBus.add(
+                                "마이크",
+                                "정상 입력 " + (MicInputHealth.HEALTHY_RESET_MS / 1000L) + "초 연속 (피크=" + framePeak + ") — 자동 재연결 카운터 초기화"
+                            )
                             zeroRetryAttempts = 0
                         }
-                        zeroGaveUp = false
+                        if (now - healthySinceAt >= MicInputHealth.HEALTHY_RESET_MS) zeroGaveUp = false
                     } else {
+                        healthySinceAt = 0L
                         if (zeroSinceAt == 0L) zeroSinceAt = now
                         if (!zeroGaveUp) {
                             val zeroFor = now - zeroSinceAt
@@ -630,12 +655,13 @@ class SherpaWakeEngine(
                                 else -> ZERO_MIC_WAIT_MAX_MS
                             }
                             if (zeroFor >= waitMs) {
-                                if (zeroRetryAttempts >= ZERO_MIC_MAX_ATTEMPTS) {
+                                if (zeroRetryAttempts >= ZERO_MIC_MAX_ATTEMPTS || !budget.tryConsume(now)) {
                                     zeroGaveUp = true
                                     LogBus.add(
                                         "마이크",
                                         "소리 입력 0 계속 — 자동 재연결 " + ZERO_MIC_MAX_ATTEMPTS +
-                                            "회 뒤 잠시 멈춥니다 (소리가 들어오면 다시 재시도)"
+                                            "회 또는 시간창 " + MicRecoveryPolicy.RECREATE_WINDOW_MAX + "회/" +
+                                            (MicRecoveryPolicy.RECREATE_WINDOW_MS / 60000L) + "분 한도 뒤 잠시 멈춥니다 (소리가 들어오면 다시 재시도)"
                                     )
                                 } else {
                                     zeroRetryAttempts++
@@ -705,6 +731,20 @@ class SherpaWakeEngine(
                 }
                 // v3.6.11: 공유 필드 record 가 아니라 이 세대만의 myAr 만 stop/release + 소유권 해제
                 releaseOwned("호출어 대기 종료")
+                if (thread === Thread.currentThread()) thread = null
+                // v3.6.12 (P1-4): 이 스레드가 마지막 작업 스레드일 때만 네이티브 모델을 해제한다
+                val plan = modelGate.workerExited(Thread.currentThread())
+                for (r in plan.retired) {
+                    try {
+                        r.release()
+                    } catch (t: Throwable) {
+                        // 무시
+                    }
+                }
+                if (plan.freeCurrentModels) {
+                    freeModels()
+                    LogBus.add("Sherpa", "작업 스레드 종료 — 보류해 둔 네이티브 모델 해제 완료")
+                }
                 if (running && session == mySession && !reported) {
                     onError("호출어 스레드가 예기치 않게 멈췄어요")
                 }
@@ -712,6 +752,7 @@ class SherpaWakeEngine(
         }
         worker.name = "jini-sherpa-kws"
         thread = worker
+        modelGate.workerStarted(worker)
         worker.start()
     }
 
@@ -807,7 +848,6 @@ class SherpaWakeEngine(
             }
         }
         val t = thread
-        thread = null
         if (t != null && t != Thread.currentThread()) {
             try {
                 t.join(800)
@@ -815,12 +855,27 @@ class SherpaWakeEngine(
                 Thread.currentThread().interrupt()
             }
         }
+        // v3.6.12 (P1-4): 스레드가 실제로 끝났을 때만 thread 를 비운다 — 살아 있으면 release()/모델 해제가 그 스레드를 추적한다
+        if (t == null || !t.isAlive) thread = null
         LiveTranscriptBus.clear()
     }
 
     /** 서비스 종료 시 모델까지 해제 */
     override fun release() {
         stop()
+        // v3.6.12 (P1-4): 작업 스레드가 모두 끝난 뒤에만 네이티브 모델을 해제한다 (살아 있으면 마지막 스레드가 종료할 때 해제)
+        if (modelGate.requestModelRelease()) {
+            freeModels()
+        } else {
+            LogBus.add(
+                "Sherpa",
+                "네이티브 모델 해제 보류 — 작업 스레드가 아직 끝나지 않아 마지막 스레드가 종료할 때 해제 · " + modelGate.liveWorkerCount() + "개"
+            )
+        }
+    }
+
+    /** v3.6.12: 인식 모델 실제 해제 — 작업 스레드가 없을 때만 호출된다 */
+    private fun freeModels() {
         synchronized(this) {
             try {
                 recognizer?.release()
