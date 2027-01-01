@@ -22,6 +22,23 @@
 
 ---
 
+## v3.6.19-gpt-header 변경 (2027-01-01 · `versionCode 72`) — GPT 스위치를 메인 상단 헤더 한 줄로 옮기고 설정 화면 GPT 카드 제거
+
+> v3.6.18-empty-stop(`29df6593`) 전체가 그대로 들어 있습니다. 8095/8096 서버 무변경. 앱 이름 · 패키지 ID `com.jini.voice` · 고정 서명(`3cb82c26…8ae0e8`) 그대로라 **덮어쓰기 설치**됩니다. 빈 입력 `전송(대기)` 즉시 중단, TV 켜진 방 호출어 문턱 자동 강화, 외부 주소 자동 복구·현재 위치 같이 보내기, 음성 인식, TV 대응, 배터리 절약, `MediaPlayer` `.wav` 호출음(`ToneGenerator`/`AudioTrack`/`TONE_PROP_BEEP`/`MODE_STATIC` 0건), Whisper 힌트 보호, 마이크 수명주기, 타이핑 답변 TTS 스위치, 기존 설정/데이터는 **무변경**입니다. 매니페스트 무변경, 레이아웃은 아래 두 파일만 바뀝니다.
+
+- **① `GPT` 스위치를 메인 화면 상단 헤더 한 줄로 (`MainActivity.kt` · `activity_main.xml`)**
+  - 사용자 요청: `"설정안 GPT사용은 삭제해야지"`, `"그리고 화면 상단 그러니까 음성비서 옆에 나오게 하라니깐 설명은 빼도 됨"`.
+  - v3.6.18이 헤더 아래에 따로 넣었던 큰 카드(`GPT 사용` 스위치 + 상태줄 + 짧은 상태 문구 + `다시 불러오기` 버튼)를 통째로 없앴습니다.
+  - 대신 맨 위 헤더 한 줄(`지니` … `설정`)의 `지니` 제목 바로 오른쪽에 **`GPT` 라벨 + `SwitchCompat(swGptMain)`**만 인라인으로 놓았습니다 — 설명 문구·상태줄·다시 불러오기 버튼 없이 화면을 차지하지 않습니다.
+  - 동작은 안전 로직 그대로: 화면을 열 때와 돌아올 때마다 `GET /voice/ai/config`로 서버 상태를 읽고, 불러오기 전에는 토글을 저장하지 않습니다(스위치는 마지막 확인 상태로 되돌리고 짧은 토스트 + 서버 재확인 시도). 켜고 끄면 `POST /voice/ai/config` 저장 → 곧바로 다시 `GET`으로 실제 적용값 확인, 실패하면 스위치를 되돌리고 짧은 토스트(`GPT 설정 저장에 실패했어요`), 성공하면 `GPT 사용 켜짐`/`GPT 사용 꺼짐` 토스트. 적용 후 재확인이 안 되면 잠그고 `적용 후 재확인이 안 돼요` 토스트 후 다시 누르면 재확인합니다.
+  - `GptConfigPolicy.kt` · `JiniClient.fetchGptConfig`/`saveGptConfig`는 그대로 유지합니다.
+- **② 설정 화면의 `GPT` 카드 제거 (`activity_settings.xml` · `SettingsActivity.kt`)**
+  - 설정 화면에 있던 `GPT` 카드(제목 `GPT` · `GPT 사용` 스위치 · 한 줄 설명 · 상태 `GPT: 확인 중…` · `다시 불러오기` 버튼)와 관련 상태·핸들러를 모두 제거했습니다. 이제 GPT ON/OFF는 메인 화면 상단 헤더 한 곳에만 있습니다.
+  - 설정 화면의 다른 항목(음성 인식·호출어·호출 응답음·위치 전송 등)은 그대로입니다.
+- **③ 버전 `3.6.19-gpt-header` / `versionCode 72`** — `app/build.gradle.kts` · `VoiceDiagnostic.kt`(APP_VERSION).
+- **검증**: JVM 단위시험 11종 **ALL PASS(총 1,732,437 checks)** — `VoiceDiagnosticTest` 380(앱 3.6.19-gpt-header) · `WhisperSttTest` 892 · `MicLifecycleTest` 598 · `OnlineSttTest` 99 · `WakeWordGuardTest` 478 · `EndCommandTest` 298 · `SimpleGptTest` 215 · `ChimeTest` 601 · `Wake114Test` 1,602,827 · `QuietWakePolicyTest` 125,153 · `TypedQuestionTest` 896 · 로컬 `kotlinc` 컴파일(MainActivity·SettingsActivity 포함 46파일 + 스텁) 오류 0 · `aapt2` 리소스 컴파일 OK · GitHub Actions `assembleDebug` · `apksigner verify`(고정 서명 3cb82c26…8ae0e8) · `zipalign` · dex `ToneGenerator`/`AudioTrack`/`TONE_PROP_BEEP`/`MODE_STATIC` 0건.
+- **미검증(실기기)**: 보조폰·S23+ 실설치·덮어쓰기, 상단 헤더 한 줄에서 `GPT` 라벨 + 스위치가 실제로 어떻게 보이는지(작은 화면·큰 글자 설정), 실제 터치로 8095 적용/실패 롤백/토스트·불러오기 전 탭 시 재확인, 설정 화면에서 GPT 카드가 사라진 화면, 화면 회전·생명주기.
+
 ## v3.6.18-empty-stop 변경 (2027-01-01 · `versionCode 71`) — 빈 입력 `전송` = 읽기·대화 즉시 중단 후 호출어 대기 · 버튼 `전송(대기)` · TV 켜진 방 호출어 문턱 자동 강화
 
 > v3.6.17-url-loc(`0675d9cc`) 전체가 그대로 들어 있습니다. 8095/8096 서버 무변경. 앱 이름 · 패키지 ID `com.jini.voice` · 고정 서명(`3cb82c26…8ae0e8`) 그대로라 **덮어쓰기 설치**됩니다. v3.6.16 글자 전송 우선 · v3.6.17 외부 주소 자동 복구·현재 위치 같이 보내기 · 음성 인식 · TV 대응(`NoiseSuppressor` · 저대비 다중 판정 · 높은 바닥 발화 끝) · 배터리 절약 · `MediaPlayer` `.wav` 호출음(`ToneGenerator`/`AudioTrack`/`TONE_PROP_BEEP`/`MODE_STATIC` 0건) · Whisper 힌트 보호 · 마이크 수명주기 · 타이핑 답변 TTS 스위치 · 기존 설정/데이터는 **무변경**입니다. 레이아웃은 `sendTyped` 버튼 글자 변경과 메인 상단 `GPT 사용` 카드 추가만 있고 매니페스트도 그대로입니다.

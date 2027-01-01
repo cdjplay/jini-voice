@@ -2,33 +2,10 @@
 <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="0dp"  android:orientation="vertical" android:gravity="center_vertical" android:padding="18dp" >
 <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="0dp"  android:orientation="horizontal" android:gravity="center_vertical" android:padding="0dp" >
 <TextView android:layout_width="0dp" android:layout_height="wrap_content" android:layout_marginTop="0dp"  android:text="지니" android:textSize="28sp" android:textColor="#191C31" android:textStyle="bold" android:layout_weight="1" />
+<!-- v3.6.19-gpt-header: 상단 헤더 한 줄 인라인 GPT 스위치 (설명·상태줄·다시 불러오기 없음) -->
+<TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginStart="4dp" android:text="GPT" android:textSize="15sp" android:textColor="#191C31" android:textStyle="bold" />
+<androidx.appcompat.widget.SwitchCompat android:id="@+id/swGptMain" android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginStart="2dp" android:layout_marginEnd="6dp" android:enabled="false" android:contentDescription="GPT 사용" />
 <com.google.android.material.button.MaterialButton android:layout_width="wrap_content" android:layout_height="52dp" android:layout_marginTop="0dp" android:id="@+id/btnSettings" android:layout_marginStart="0dp" android:text="설정" android:textSize="15sp" android:minWidth="0dp" android:paddingLeft="10dp" android:paddingRight="10dp" android:textColor="#5043B3" app:backgroundTint="#F4F5FB" app:cornerRadius="16dp" app:elevation="0dp" app:icon="@drawable/jini_tune" app:iconTint="#5043B3" app:iconGravity="textStart" />
-</LinearLayout>
-<!-- v3.6.18-empty-stop: 메인 상단 GPT 사용 ON/OFF 스위치 (설정 화면과 같은 8095 /voice/ai/config) -->
-<LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
-    android:layout_marginTop="10dp" android:orientation="vertical" android:padding="12dp"
-    android:background="@drawable/surface_jini">
-    <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
-        android:orientation="horizontal" android:gravity="center_vertical">
-        <androidx.appcompat.widget.SwitchCompat
-            android:id="@+id/swGptMain"
-            android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1"
-            android:enabled="false" android:text="GPT 사용" android:textSize="15sp" />
-        <Button
-            android:id="@+id/btnGptMainReload"
-            android:layout_width="wrap_content" android:layout_height="wrap_content"
-            android:text="다시 불러오기" android:visibility="gone" />
-    </LinearLayout>
-    <TextView
-        android:id="@+id/tvGptMainState"
-        android:layout_width="match_parent" android:layout_height="wrap_content"
-        android:layout_marginTop="2dp" android:text="GPT: 확인 중…"
-        android:textColor="#191C31" android:textSize="14sp" android:textStyle="bold" />
-    <TextView
-        android:id="@+id/tvGptMainStatus"
-        android:layout_width="match_parent" android:layout_height="wrap_content"
-        android:layout_marginTop="2dp" android:text="서버 설정을 확인하는 중…"
-        android:textColor="#596178" android:textSize="12sp" />
 </LinearLayout>
 <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="12dp"  android:orientation="vertical" android:gravity="center_vertical" android:padding="20dp" android:background="@drawable/hero_jini">
 <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="0dp"  android:orientation="horizontal" android:gravity="center_vertical" android:padding="0dp" >

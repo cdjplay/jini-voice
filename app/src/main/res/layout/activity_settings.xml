@@ -252,60 +252,7 @@
             android:textSize="12sp" />
 
         </LinearLayout>
-        <!-- v3.5.7-simple-gpt: GPT 사용 ON/OFF 한 개 스위치 (복잡한 스위치·상한·확인 창 제거) -->
-<LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="14dp"  android:orientation="vertical" android:gravity="center_vertical" android:padding="16dp" android:background="@drawable/surface_jini">
-<TextView
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="6dp"
-            android:text="GPT"
-            android:textColor="@color/section_title"
-            android:textSize="16sp"
-            android:textStyle="bold" />
-
-        <androidx.appcompat.widget.SwitchCompat
-            android:id="@+id/swGptUse"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="10dp"
-            android:enabled="false"
-            android:text="GPT 사용"
-            android:textSize="16sp" />
-
-        <TextView
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:text="꺼짐: 무료 AI만 사용 · 켜짐: 부족하거나 실패할 때 GPT 함께 사용"
-            android:textColor="@color/text_muted"
-            android:textSize="12sp" />
-
-        <TextView
-            android:id="@+id/tvGptState"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="8dp"
-            android:text="GPT: 확인 중…"
-            android:textColor="@color/text_main"
-            android:textSize="15sp"
-            android:textStyle="bold" />
-
-        <TextView
-            android:id="@+id/tvGptStatus"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="2dp"
-            android:text="서버 설정을 확인하는 중…"
-            android:textColor="@color/text_muted"
-            android:textSize="12sp" />
-
-        <Button
-            android:id="@+id/btnGptReload"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="8dp"
-            android:text="다시 불러오기"
-            android:visibility="gone" />
-</LinearLayout>
+        <!-- v3.6.19-gpt-header: 설정 화면 GPT 카드 제거 — GPT 사용 스위치는 메인 화면 상단 헤더 한 곳에만 있다 -->
 <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="14dp"  android:orientation="vertical" android:gravity="center_vertical" android:padding="16dp" android:background="@drawable/surface_jini">
 <TextView
             android:layout_width="match_parent"

@@ -24,7 +24,6 @@ import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.widget.SwitchCompat
 import androidx.core.widget.doAfterTextChanged
-import org.json.JSONObject
 import java.io.File
 import java.util.Locale
 
@@ -72,12 +71,6 @@ class SettingsActivity : AppCompatActivity() {
     private lateinit var tvOverlayPermStatus: TextView
     private lateinit var btnOverlayPerm: Button
 
-    // v3.5.7-simple-gpt: GPT 사용 ON/OFF 한 개 스위치 (8095 서버 · 켜고 끄면 바로 적용)
-    private lateinit var swGptUse: SwitchCompat
-    private lateinit var tvGptState: TextView
-    private lateinit var tvGptStatus: TextView
-    private lateinit var btnGptReload: Button
-
     // v3.5.5-wake114-eco: 1.14 호출부 설정 (호출 감도 2단 · 배터리 절약 · 자동 주소 전환)
     private lateinit var rgWakeSensitivity: RadioGroup
     private lateinit var rbWakeSensSoft: RadioButton
@@ -110,13 +103,6 @@ class SettingsActivity : AppCompatActivity() {
     // v3.6.17-url-loc: 현재 위치 같이 보내기 스위치 — 기본 꺼짐 (켤 때만 위치 권한 요청)
     private lateinit var swShareLocation: SwitchCompat
     private var suppressLocationToggle = false
-    private var gptBusy = false
-    private var gptBypassSupported = false
-    private var gptCfg: JSONObject? = null
-    // v3.5.3-safe-fix: 서버 GET 성공으로 불러온 뒤에만 저장 허용 (v3.5.7 그대로 유지)
-    private var gptLoaded = false
-    private var suppressGptToggle = false
-
     private var loading = true
     private var modelBusy = false
     private var kwsBusy = false
@@ -187,11 +173,6 @@ class SettingsActivity : AppCompatActivity() {
         tvOverlayPermStatus = findViewById(R.id.tvOverlayPermStatus)
         btnOverlayPerm = findViewById(R.id.btnOverlayPerm)
 
-        swGptUse = findViewById(R.id.swGptUse)
-        tvGptState = findViewById(R.id.tvGptState)
-        tvGptStatus = findViewById(R.id.tvGptStatus)
-        btnGptReload = findViewById(R.id.btnGptReload)
-
         rgWakeSensitivity = findViewById(R.id.rgWakeSensitivity)
         rbWakeSensSoft = findViewById(R.id.rbWakeSensSoft)
         rbWakeSensStandard = findViewById(R.id.rbWakeSensStandard)
@@ -219,9 +200,6 @@ class SettingsActivity : AppCompatActivity() {
         loadValues()
         bindListeners()
         loading = false
-        // v3.5.7-simple-gpt: 화면을 열면 서버의 GPT 사용 상태를 바로 확인한다(읽기 전용 GET)
-        if (Settings.token(this).isNotBlank()) loadGptConfigFromServer(auto = true)
-        else showGptLoadFailed("8095 토큰을 입력해 주세요.")
     }
 
     private fun loadValues() {
@@ -427,13 +405,6 @@ class SettingsActivity : AppCompatActivity() {
         btnOverlayPerm.setOnClickListener { openOverlayPermissionSettings() }
         btnKwsDownload.setOnClickListener { confirmDownloadKwsModel() }
         btnKwsPickFiles.setOnClickListener { pickKwsFiles() }
-
-        // v3.5.7-simple-gpt: GPT 사용 스위치 하나 — 켜고 끄면 바로 서버에 적용(저장 버튼·확인 창 없음)
-        swGptUse.setOnCheckedChangeListener { _, checked ->
-            if (loading || suppressGptToggle) return@setOnCheckedChangeListener
-            applyGptUse(checked)
-        }
-        btnGptReload.setOnClickListener { loadGptConfigFromServer() }
 
         // ── v3.5.5-wake114-eco: 1.14 호출부 설정 ──
         rgWakeSensitivity.setOnCheckedChangeListener { _, checkedId ->
@@ -924,135 +895,6 @@ class SettingsActivity : AppCompatActivity() {
                 ).show()
             }
         }
-    }
-
-    // ───────────────────────────── v3.5.7-simple-gpt: GPT 사용 ON/OFF 한 개 스위치 (8095 서버) ─────────────────────────────
-
-    /** 화면 스위치를 다이얼로그·저장 이벤트 없이 서버 상태로 맞춘다 */
-    private fun setGptSwitch(on: Boolean) {
-        val prev = suppressGptToggle
-        suppressGptToggle = true
-        swGptUse.isChecked = on
-        suppressGptToggle = prev
-    }
-
-    /** 서버 설정을 확인하지 못했을 때 — 스위치를 잠그고 '다시 불러오기'를 보여 준다 */
-    private fun showGptLoadFailed(message: String) {
-        gptLoaded = false
-        val on = GptConfigPolicy.simpleUseOn(gptCfg)
-        setGptSwitch(on)
-        swGptUse.isEnabled = false
-        btnGptReload.visibility = View.VISIBLE
-        btnGptReload.isEnabled = !gptBusy
-        tvGptState.text = GptConfigPolicy.simpleStateText(on)
-        tvGptStatus.text = message
-    }
-
-    /** GET /voice/ai/config 성공 응답을 화면에 반영 — 자동 협업(유효값) 또는 대체 기능이 true 면 ON */
-    private fun applyGptServerObject(obj: JSONObject) {
-        gptCfg = obj
-        gptLoaded = true
-        // 구버전 서버에 gpt_limits_bypass 필드가 없으면 그 키는 보내지 않는다(크래시·unknown_field 금지)
-        gptBypassSupported = GptConfigPolicy.bypassSupported(obj)
-        val on = GptConfigPolicy.simpleUseOn(obj)
-        setGptSwitch(on)
-        swGptUse.isEnabled = !gptBusy
-        btnGptReload.visibility = View.GONE
-        tvGptState.text = GptConfigPolicy.simpleStateText(on)
-    }
-
-    private fun loadGptConfigFromServer(auto: Boolean = false) {
-        if (gptBusy) return
-        val baseUrl = AutoUrl.effectiveBaseUrl(this)
-        val token = Settings.token(this)
-        if (token.isBlank()) {
-            showGptLoadFailed("8095 토큰을 입력해 주세요.")
-            return
-        }
-        gptBusy = true
-        swGptUse.isEnabled = false
-        btnGptReload.isEnabled = false
-        if (!gptLoaded) tvGptState.text = "GPT: 확인 중…"
-        tvGptStatus.text = if (auto) "서버 설정을 확인하는 중…" else "서버에서 다시 확인하는 중…"
-        Thread {
-            val res = JiniClient.fetchGptConfig(baseUrl, token)
-            runOnUiThread {
-                if (isFinishing || isDestroyed) return@runOnUiThread
-                gptBusy = false
-                val cfg = res.config
-                if (res.ok && cfg != null) {
-                    applyGptServerObject(cfg)
-                    tvGptStatus.text = ""
-                } else {
-                    showGptLoadFailed("확인 실패 — " + res.message)
-                    if (!auto) Toast.makeText(this, res.message, Toast.LENGTH_LONG).show()
-                }
-            }
-        }.start()
-    }
-
-    /** 스위치를 켜거나 끄면 곧바로 PATCH — ON: 협업+대체 켜짐 / OFF: 협업+대체 꺼짐 (보완 제안·제한 해제는 항상 false) */
-    private fun applyGptUse(useGpt: Boolean) {
-        if (gptBusy) return
-        // v3.5.3-safe-fix [P0-1]: 서버 GET 성공으로 불러오기 전에는 이전 화면값으로 저장하지 않는다
-        val blocked = GptConfigPolicy.saveBlockedMessage(gptLoaded, gptCfg)
-        if (blocked != null) {
-            setGptSwitch(GptConfigPolicy.simpleUseOn(gptCfg))
-            tvGptStatus.text = "먼저 다시 불러오기를 눌러 주세요."
-            return
-        }
-        val patch = GptConfigPolicy.simplePatch(useGpt, gptBypassSupported)
-        doSaveGptUse(patch, useGpt)
-    }
-
-    private fun doSaveGptUse(patch: JSONObject, useGpt: Boolean) {
-        if (gptBusy) return
-        val baseUrl = AutoUrl.effectiveBaseUrl(this)
-        val token = Settings.token(this)
-        gptBusy = true
-        swGptUse.isEnabled = false
-        btnGptReload.isEnabled = false
-        tvGptStatus.text = if (useGpt) "GPT 켜는 중…" else "GPT 끄는 중…"
-        Thread {
-            val res = JiniClient.saveGptConfig(baseUrl, token, patch)
-            // 저장 성공 후 반드시 GET /voice/ai/config 를 다시 호출해 실제 적용값을 확인한다
-            val confirm = if (res.ok) JiniClient.fetchGptConfig(baseUrl, token) else null
-            runOnUiThread {
-                if (isFinishing || isDestroyed) return@runOnUiThread
-                gptBusy = false
-                val saved = res.config
-                if (res.ok && saved != null) {
-                    if (confirm != null && confirm.ok && confirm.config != null) {
-                        val finalCfg = confirm.config!!
-                        applyGptServerObject(finalCfg)
-                        // 요청(patch) · 저장 응답(saved) · 재조회 GET 유효값을 비교 — 환경변수 우선 등으로 다르면 경고
-                        val check = GptConfigPolicy.compareAfterSave(patch, saved, finalCfg)
-                        if (check.ok) {
-                            tvGptStatus.text = "적용 완료"
-                        } else {
-                            tvGptStatus.text = check.warningText()
-                        }
-                    } else {
-                        // v3.5.4-safety-guard [P1]: 저장 후 재조회 실패 → 불확실한 상태로 추가 저장하지 않도록 잠그고 재확인 유도
-                        applyGptServerObject(saved)
-                        gptLoaded = false
-                        swGptUse.isEnabled = false
-                        btnGptReload.visibility = View.VISIBLE
-                        btnGptReload.isEnabled = true
-                        tvGptStatus.text = "적용 후 재확인이 안 돼요 — 다시 불러와 주세요"
-                    }
-                } else {
-                    // 실패 — 서버에서 마지막으로 확인한 상태로 스위치를 되돌린다
-                    val on = GptConfigPolicy.simpleUseOn(gptCfg)
-                    setGptSwitch(on)
-                    swGptUse.isEnabled = gptLoaded
-                    btnGptReload.isEnabled = true
-                    tvGptState.text = GptConfigPolicy.simpleStateText(on)
-                    tvGptStatus.text = "실패 — " + res.message.ifBlank { "서버 응답이 없어요" }
-                    Toast.makeText(this, "GPT 설정 저장에 실패했어요", Toast.LENGTH_SHORT).show()
-                }
-            }
-        }.start()
     }
 
     // ───────────────────────────── 기타 설정 화면 열기 ─────────────────────────────
