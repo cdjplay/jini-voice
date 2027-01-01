@@ -71,6 +71,8 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // v3.6.24-google-stt-default: 업그레이드 첫 시작 1회 — Whisper 기본 ON 이던 저장값을 구글 STT 기본으로 (이후 수동 ON 유지)
+        Settings.migrateWhisperDefaultOffOnce(applicationContext)
         setContentView(R.layout.activity_main)
         media = MediaPanel(this)
         val typed = findViewById<android.widget.EditText>(R.id.typedQuestion)

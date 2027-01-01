@@ -270,6 +270,10 @@ class VoiceService : Service() {
         super.onCreate()
         currentService=this
         LogBus.init(this)
+        // v3.6.24-google-stt-default: 앱 화면을 열지 않고 서비스만 시작(부팅 후 자동 시작)된 경우에도 1회 마이그레이션을 실행한다
+        if (Settings.migrateWhisperDefaultOffOnce(this)) {
+            LogBus.add("설정", "음성인식 기본값을 구글 STT로 전환했어요 (Whisper는 설정에서 켤 수 있어요)")
+        }
         createNotificationChannel()
         speaker = Speaker(this)
         executor = Executors.newSingleThreadExecutor()

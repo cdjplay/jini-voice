@@ -142,8 +142,8 @@ object WhisperSttClient {
     /** 설정 화면 스위치 이름 · 한 줄 설명 (v3.6.3-whisper) */
     const val SWITCH_LABEL = "고정밀 음성인식 (Whisper, 권장)"
     const val SWITCH_NOTE = "고유명사·외래어 인식 최고 (무료 · 0.5~1초 더 걸림)"
-    /** 기본값 — 고정밀 Whisper 사용 */
-    const val DEFAULT_WHISPER_STT = true
+    /** 기본값 — v3.6.24-google-stt-default: 구글 온라인 STT 우선(Whisper 는 설정에서 켜는 선택 · 기본 꺼짐) */
+    const val DEFAULT_WHISPER_STT = false
 
     /** 본문 인식 경로 */
     const val MODE_WHISPER = "whisper"

@@ -22,6 +22,28 @@
 
 ---
 
+## v3.6.24-google-stt-default 변경 (2027-01-01 · `versionCode 77`) — 구글 온라인 STT 기본 우선(Whisper 는 설정에서 켜는 선택) · 업그레이드 1회 자동 전환
+
+> v3.6.23-stt-timeout-cooldown(`02ba0ca6`) 전체가 그대로 들어 있습니다. 8095/8096 서버 무변경. 앱 이름 · 패키지 ID `com.jini.voice` · 고정 서명(`3cb82c26…8ae0e8`) 그대로라 **덮어쓰기 설치**됩니다. v3.6.23 기능(429 10분 쿨다운 · 연결 실패·시간 초과 2회 연속 3분 쿨다운 · 응답음 꼬리 보정 · `구글 인식으로 전환 중…`)은 한 줄도 바꾸지 않았습니다. 매니페스트 무변경.
+
+- **① 문제 (실사용 로그 2027-01-01 13:44:41~13:45:08)**
+  - 무료 Groq Whisper 쿨다운이 풀린 직후 `4.9s 무음 + 20s 상한 녹음 + HTTP 429`로 **26초 멈춰 말을 두 번 해야 했습니다**. 반면 구글 STT 는 준비 0.2~0.3초 · 429 없음 · 지연 없음으로 훨씬 안정적입니다.
+  - 사용자가 구글 STT 우선 기본 전환을 승인 — 앱의 기본 인식 경로를 구글 온라인 STT 로 바꿉니다.
+- **② 기본값 전환 (`Settings.kt` · `WhisperSttClient.kt`)**
+  - `WhisperSttClient.DEFAULT_WHISPER_STT = false` → `Settings.whisperStt(ctx)` 기본값이 **꺼짐(false)** 입니다. `onlineStt(ctx)` 기본값은 **켜짐(true) 유지**.
+  - 새 설치의 인식 경로는 `commandSttMode(false, true)` = **구글 STT**(`MODE_GOOGLE`)이고, Whisper 는 설정에서 직접 켜는 **선택**입니다.
+- **③ 업그레이드 1회 자동 전환 (`Settings.kt` · `MainActivity.kt` · `VoiceService.kt`)**
+  - `Settings.MIGRATION_WHISPER_OFF_FLAG = "whisper_default_off_v3624"` · `migrateWhisperDefaultOffOnce(context)`: 플래그가 없을 때만 `whisper_stt=false` · `online_stt=true` 로 저장하고 플래그를 남깁니다(전환이 일어나면 `true`).
+  - `MainActivity.onCreate` 맨 앞과 `VoiceService.onCreate`(`LogBus.init` 뒤)에서 호출 — v3.6.23 에서 덮어설치해 이미 `whisper_stt=true` 가 저장된 기기도 **최초 1회 자동으로 구글 STT 기본**으로 전환됩니다(부팅 후 서비스만 시작돼도 실행, 전환 시 `[설정] 음성인식 기본값을 구글 STT로 전환했어요 (Whisper는 설정에서 켤 수 있어요)` 로그 한 줄).
+  - 그 뒤로는 플래그가 있어 다시 덮어쓰지 않습니다 — 사용자가 설정에서 Whisper 를 다시 켜면 그 값이 서비스 재시작 뒤에도 그대로 유지됩니다.
+- **④ 설정 화면 문구·순서 (`activity_settings.xml`)**
+  - **온라인 음성인식**을 음성 인식 카드의 **첫 항목**으로: 제목 `온라인 음성인식 (구글 · 권장)` · 부제 `빠르고 안정적이에요 (인터넷 필요)`.
+  - **고정밀 Whisper**는 아래 항목으로: 제목 `고정밀 음성인식 (Whisper · 선택)` · 부제 `외래어 인식은 좋지만 무료 한도(429) 지연이 생길 수 있어요`.
+  - 스위치 id(`swOnlineStt` · `swWhisperStt`)와 기존 저장·reload 로직은 그대로입니다.
+- **⑤ 버전 `3.6.24-google-stt-default` / `versionCode 77`** — `app/build.gradle.kts` · `VoiceDiagnostic.kt`(APP_VERSION).
+- **검증**: JVM 단위시험 11종 **ALL PASS(총 1,732,962 checks)** — `TypedQuestionTest` 1,017(v3.6.24 15부 +40 checks: 새 설치 기본값 `whisperStt=false` · `onlineStt=true` · `commandSttMode=구글` · 첫 실행 1회 플래그 저장 · v3.6.23 상태 `whisper_stt=true`/`online_stt=false` → 1회 전환 · 같은 시작·재시작(새 Context)에서 재실행 안 함 · 사용자 수동 Whisper ON 유지 · 사용자가 끈 설정 유지 · 토큰/다른 설정 유지 · AppConfig 반영) · `WhisperSttTest` 1,131(기본값 확인을 v3.6.24 로 갱신) · `VoiceDiagnosticTest` 380(앱 3.6.24-google-stt-default) · `MicLifecycleTest` 598 · `OnlineSttTest` 110 · `WakeWordGuardTest` 478 · `EndCommandTest` 298 · `SimpleGptTest` 215 · `ChimeTest` 755 · `Wake114Test` 1,602,827 · `QuietWakePolicyTest` 125,153 · 로컬 `kotlinc` 컴파일(47파일 + 스텁) 오류 0(경고 26 = v3.6.23과 동일) · `aapt2` 리소스 컴파일 OK · GitHub Actions `assembleDebug` · `apksigner verify`(고정 서명 3cb82c26…8ae0e8) · `zipalign` · dex `ToneGenerator`/`AudioTrack`/`TONE_PROP_BEEP`/`MODE_STATIC` 0건.
+- **미검증(실기기)**: 보조폰·S23+ 덮어쓰기 설치, v3.6.23 → v3.6.24 덮어쓰기 첫 시작 뒤 전환 로그와 실제 구글 STT 인식 체감, 설정에서 Whisper 수동 ON 뒤 재시작에도 유지, 화면 회전·생명주기.
+
 ## v3.6.23-stt-timeout-cooldown 변경 (2027-01-01 · `versionCode 76`) — Whisper 시간 초과·연결 실패 2회 연속 3분 쿨다운 · 응답음 꼬리 버림 보정 · 구글 전환 문구
 
 > v3.6.22-whisper-cooldown(`f6639317`) 전체가 그대로 들어 있습니다. 8095/8096 서버 무변경. 앱 이름 · 패키지 ID `com.jini.voice` · 고정 서명(`3cb82c26…8ae0e8`) 그대로라 **덮어쓰기 설치**됩니다. 레이아웃·리소스·매니페스트 무변경, 429 10분 쿨다운 · 빠른 첫 듣기(`FastListenPolicy` · 응답음 실제 재생 완료 뒤 Whisper 60ms/구글 100ms · 끄기 0ms 즉시 · 응답음이 우는 동안 마이크 미리 열기) · GPT 스위치 위치(v3.6.20) · 빈 입력 중단(v3.6.18) · TV 문턱 강화(v3.6.18) · URL 자동 복구·위치 전송(v3.6.17) · Whisper 힌트 보호(`isHintEcho`) · `evaluateSpeech`(꼬리·저대비 다중 판정·짧은 발화) · 1글자 `"아"` 조각 차단 · `MediaPlayer` `.wav` 호출음(`ToneGenerator`/`AudioTrack`/`TONE_PROP_BEEP`/`MODE_STATIC` 0건) · 마이크 수명주기 그대로입니다.

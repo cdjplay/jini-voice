@@ -209,7 +209,7 @@
             android:textSize="12sp" />
 
         </LinearLayout>
-        <!-- v3.6.2-online-stt + v3.6.3-whisper: 음성 인식 카드 — 고정밀 Whisper(기본 켜짐) · 구글 온라인(대체·Whisper 끌 때) -->
+        <!-- v3.6.24-google-stt-default: 음성 인식 카드 — 구글 온라인 STT 기본(권장) 먼저 · 고정밀 Whisper 는 선택 -->
 <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="14dp"  android:orientation="vertical" android:gravity="center_vertical" android:padding="16dp" android:background="@drawable/surface_jini">
 <TextView
             android:layout_width="match_parent"
@@ -220,34 +220,35 @@
             android:textSize="16sp"
             android:textStyle="bold" />
 
-        <!-- v3.6.3-whisper: 고정밀 Whisper 스위치 (기본 켜짐 · 무료 · 실패 시 구글 STT 로 대체) -->
-        <androidx.appcompat.widget.SwitchCompat
-            android:id="@+id/swWhisperStt"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="10dp"
-            android:text="고정밀 음성인식 (Whisper, 권장)"
-            android:textSize="16sp" />
-
-        <TextView
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:text="고유명사·외래어 인식 최고 (무료 · 0.5~1초 더 걸림)"
-            android:textColor="@color/text_muted"
-            android:textSize="12sp" />
-
+        <!-- v3.6.2-online-stt + v3.6.24-google-stt-default: 온라인 음성인식(구글) 스위치 — 기본 켜짐 · 첫 항목 -->
         <androidx.appcompat.widget.SwitchCompat
             android:id="@+id/swOnlineStt"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="10dp"
-            android:text="온라인 음성인식 (권장)"
+            android:text="온라인 음성인식 (구글 · 권장)"
             android:textSize="16sp" />
 
         <TextView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:text="고유명사·명령어 인식이 더 정확해요 (인터넷 필요)"
+            android:text="빠르고 안정적이에요 (인터넷 필요)"
+            android:textColor="@color/text_muted"
+            android:textSize="12sp" />
+
+        <!-- v3.6.3-whisper + v3.6.24-google-stt-default: 고정밀 Whisper 스위치 — 기본 꺼짐 · 설정에서 켜는 선택 -->
+        <androidx.appcompat.widget.SwitchCompat
+            android:id="@+id/swWhisperStt"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="10dp"
+            android:text="고정밀 음성인식 (Whisper · 선택)"
+            android:textSize="16sp" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="외래어 인식은 좋지만 무료 한도(429) 지연이 생길 수 있어요"
             android:textColor="@color/text_muted"
             android:textSize="12sp" />
 

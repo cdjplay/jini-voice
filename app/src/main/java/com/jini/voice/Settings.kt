@@ -105,7 +105,8 @@ object Settings {
     // ── v3.6.2-online-stt: 온라인 음성인식(구글 SpeechRecognizer) — 기본 ON · OFF 면 1.14 오프라인 모델로 명령 캡처 ──
     const val DEFAULT_ONLINE_STT = OnlineSttPolicy.DEFAULT_ONLINE_STT
 
-    // ── v3.6.3-whisper: 고정밀 음성인식(서버 Whisper · 무료 Groq) — 기본 ON · 실패 시 구글 SpeechRecognizer → 오프라인 1.14 ──
+    // ── v3.6.3-whisper: 고정밀 음성인식(서버 Whisper · 무료 Groq) ──
+    // v3.6.24-google-stt-default: 기본을 구글 온라인 STT 로 (Whisper 는 설정에서 켜는 선택 · 실패 시 구글 SpeechRecognizer → 오프라인 1.14)
     const val DEFAULT_WHISPER_STT = WhisperSttClient.DEFAULT_WHISPER_STT
 
     // ── v3.6.15-typing-tts: 타이핑 답변 음성으로 읽기 — 기본 ON · OFF 면 화면에만 표시 ──
@@ -425,9 +426,10 @@ object Settings {
     }
 
     /**
-     * v3.6.3-whisper: 본문·명령 인식을 고정밀 Whisper(서버 /voice/stt · 무료 Groq)로 받을지 — 기본 켜짐(true).
+     * v3.6.3-whisper: 본문·명령 인식을 고정밀 Whisper(서버 /voice/stt · 무료 Groq)로 받을지
      *  - true  : 깨어난 뒤 본문을 16kHz 원음으로 녹음 → Whisper 업로드. 실패하면 구글 SpeechRecognizer 로 대체.
      *  - false : v3.6.2 그대로 — onlineStt 가 켜져 있으면 구글 SpeechRecognizer, 끄면 1.14 오프라인 캡처.
+     * v3.6.24-google-stt-default: 기본 꺼짐(false) — 구글 온라인 STT 우선, Whisper 는 설정에서 켜는 선택.
      */
     fun whisperStt(context: Context): Boolean =
         sp(context).getBoolean("whisper_stt", DEFAULT_WHISPER_STT)
@@ -440,6 +442,29 @@ object Settings {
             clearWhisperCooldown(context)
             setWhisperNetFailStreak(context, 0)
         }
+    }
+
+    // ── v3.6.24-google-stt-default: 구글 STT 기본 우선 — v3.6.23 덮어설치 기기 1회 마이그레이션 ──
+    /** 1회 마이그레이션 완료 플래그 — 한 번 전환한 뒤에는 사용자가 다시 켠 Whisper 를 덮어쓰지 않는다 */
+    const val MIGRATION_WHISPER_OFF_FLAG = "whisper_default_off_v3624"
+
+    /**
+     * v3.6.24-google-stt-default: 업그레이드(또는 새 설치) 첫 시작 때 딱 한 번만 —
+     * v3.6.23 에서 덮어설치해 `whisper_stt=true` 가 저장된 기기도 구글 STT 기본
+     * (`whisper_stt=false` · `online_stt=true`)으로 바꾼다.
+     * 플래그([MIGRATION_WHISPER_OFF_FLAG])를 같은 저장에 남기므로 이후 시작에서는 다시 실행되지 않고,
+     * 사용자가 설정에서 Whisper 를 다시 켜면 그 값이 그대로 유지된다.
+     * @return 이번 호출에서 전환을 수행했으면 true, 이미 했으면 false
+     */
+    fun migrateWhisperDefaultOffOnce(context: Context): Boolean {
+        val prefs = sp(context)
+        if (prefs.getBoolean(MIGRATION_WHISPER_OFF_FLAG, false)) return false
+        prefs.edit()
+            .putBoolean("whisper_stt", false)
+            .putBoolean("online_stt", true)
+            .putBoolean(MIGRATION_WHISPER_OFF_FLAG, true)
+            .apply()
+        return true
     }
 
     // ── v3.6.22-whisper-cooldown: Whisper 429(rate_limited) 쿨다운 종료 시각 (벽시계 epoch ms · 없으면 0) ──
