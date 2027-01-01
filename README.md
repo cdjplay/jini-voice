@@ -22,6 +22,41 @@
 
 ---
 
+## v3.6.21-fast-listen 변경 (2027-01-01 · `versionCode 74`) — 호출 응답음 직후 첫 질문을 바로 듣는 '빠른 첫 듣기'
+
+> v3.6.20-gpt-label(`65b5a881`) 전체가 그대로 들어 있습니다. 8095/8096 서버 무변경. 앱 이름 · 패키지 ID `com.jini.voice` · 고정 서명(`3cb82c26…8ae0e8`) 그대로라 **덮어쓰기 설치**됩니다. 레이아웃·리소스·매니페스트 무변경, Whisper 힌트 보호(`isHintEcho`) · `evaluateSpeech`(꼬리·저대비 다중 판정·짧은 발화) · 1글자 `"아"` 조각 차단 · `MediaPlayer` `.wav` 호출음(`ToneGenerator`/`AudioTrack`/`TONE_PROP_BEEP`/`MODE_STATIC` 0건) · 마이크 수명주기 그대로입니다.
+
+- **① 사용자 보고와 원인**
+  - 사용자 보고: `"앱에서 호출하고 호출음 나오고 말하면 안되네 약간 딜레이가 있네? 그 다음질문부턴 바로 되는데?"`
+  - v3.6.20은 `WakeChimePlayer.play()` 를 **부른 시각** + 응답음 길이(240/420/620ms) + 220ms(Whisper)/120ms(구글) 를 `postDelayed` 로 한 번에 기다린 뒤에야 `startListening()` 을 불렀습니다. 그 뒤에야 Whisper 스레드가 `AudioRecord` 를 만들고 `startRecording()` 을 해서, 응답음이 끝나고 **300ms 안팎**(고정 220ms + AudioRecord 생성·시작 시간) 뒤에야 첫 PCM 이 들어왔습니다. 게다가 `MediaPlayer` 재생 시작은 비동기(작업 스레드 WAV 준비 → 메인 prepare/start)라 호출 시각과 실제 재생 시각이 어긋났습니다.
+  - 두 번째 질문부터는 응답음이 없어 바로 들었기 때문에 "그 다음질문부턴 바로" 되었습니다.
+- **② 빠른 첫 듣기 (`FastListenPolicy.kt` 신규 · `WakeChimePlayer.kt` · `VoiceService.kt`)**
+  - 기준을 '호출 시각 + 고정 지연' 에서 **실제 재생 완료 시각**(`MediaPlayer` `OnCompletionListener`)과 **실제 WAV 길이**로 바꿨습니다.
+  - **Whisper 경로(기본)**: 응답음이 우는 동안 Whisper 녹음기(마이크 소유권·`AudioRecord`·`NoiseSuppressor`)를 미리 열어 두고, 실제 재생이 끝난 뒤 **60ms**(v3.6.20 220ms) 부터 PCM 을 모읍니다. 그 전에 들어오는 응답음 꼬리 프레임은 20ms씩 읽어 버리기만 하고 `QuietCommand`·`CommandEnd`·`analyzeSpeech`·Whisper 입력 어디에도 넣지 않습니다(경계 20ms 프레임 1개도 버림).
+  - **구글 SpeechRecognizer 경로**: 실제 재생 완료 + **100ms**(v3.6.20 120ms) 뒤 시작.
+  - **응답음 4번 끄기·재생 요청 실패**: 기다리지 않고 **즉시(0ms)** 듣습니다(v3.6.20은 끄기여도 Whisper 220ms·구글 120ms 를 기다렸습니다).
+  - **지연·실패 대비**: 재생이 늦게 시작되어도 호출 시각 기준 어림 타이머로 마이크를 열지 않습니다. 완료 콜백이 오지 않으면 실제 재생 시작 + WAV 길이 + 90ms 를 완료로 보고, 재생 시작 자체가 1000ms 넘게 안 되면 재생을 취소하고 바로 듣습니다. `VoiceService` 도 최종 안전 마감을 따로 겁니다.
+  - 첫 대화(`startCueThenSpeechListen`)뿐 아니라 **본문 중 호출어 재시도**(`handleWakeOnly`)와 **답변 중 중단(바지인)** 뒤 응답음에도 같은 경로를 씁니다. TTS 답변 뒤 듣기(220/120ms)와 무음 재시도는 v3.6.20 그대로입니다.
+  - `WakeChimePlayer.play(context, option, volume, onComplete, onError)` — 완료 알림은 메인 스레드에서 정확히 한 번(완료 · 실패 · 시작 시간 초과 · 완료 대체). 설정 미리 듣기 호출은 그대로 컴파일됩니다.
+- **③ ms 비교 (Whisper 기본 경로 · 응답음 끝 → 첫 PCM)**
+
+| 항목 | v3.6.20 | v3.6.21-fast-listen |
+|---|---|---|
+| 응답음 꼬리 여유 | 220ms (고정) | **60ms** (실제 재생 완료 기준) |
+| 마이크·AudioRecord 여는 시점 | 타이머가 끝난 뒤 생성·시작 | **응답음이 우는 동안 미리 열기** |
+| 타이머 기준 | `play()` 호출 시각 (재생 시작 지연만큼 어긋남) | **실제 재생 완료 시각** |
+| 1번 띵 · 호출 기준 마이크 열기 | 240+220 = 460ms | 완료+60ms (호출 기준 약 300ms, 재생 시작 지연은 그대로 추종) |
+| 2번 딩동 | 420+220 = 640ms | 완료+60ms (약 480ms) |
+| 3번 딩동뎅 | 620+220 = 840ms | 완료+60ms (약 680ms) |
+| 4번 끄기 | 220ms (소리 없음에도 대기) | **0ms 즉시** |
+| 구글 STT 경로 | 120ms (호출 기준) | 100ms (실제 완료 기준) |
+| 재생 시작이 늦어질 때 | 타이머는 호출 시각 기준 → 어긋남 | 완료 콜백을 기다림 (어긋나지 않음) |
+| 완료 콜백이 없을 때 | 없음(고정 타이머) | 실제 시작 + WAV 길이 + 90ms 를 완료로 처리, 시작 1000ms 초과 시 재생 취소 |
+
+- **④ 버전 `3.6.21-fast-listen` / `versionCode 74`** — `app/build.gradle.kts` · `VoiceDiagnostic.kt`(APP_VERSION).
+- **검증**: JVM 단위시험 11종 **ALL PASS(총 1,732,529 checks)** — `ChimeTest` 693(v3.6.21 8부 92 checks: 꼬리 여유 60/100ms · 실제 WAV 길이 · 완료 기준 시작 시각 · 완료 지연 추종 · 끄기 0ms 즉시 · 고정 지연 없음(-1) · 완료 대체(시작+길이+90ms) · 시작 감시 1000ms · 최종 안전 마감 · `FastListenGate` 경계/이른 시각 우선/시뮬레이션) · `VoiceDiagnosticTest` 380(앱 3.6.21-fast-listen) · `WhisperSttTest` 892 · `MicLifecycleTest` 598 · `OnlineSttTest` 99 · `WakeWordGuardTest` 478 · `EndCommandTest` 298 · `SimpleGptTest` 215 · `Wake114Test` 1,602,827 · `QuietWakePolicyTest` 125,153 · `TypedQuestionTest` 896 · 로컬 `kotlinc` 컴파일(MainActivity·SettingsActivity 포함 46파일 + 스텁) 오류 0(경고 26 = v3.6.20과 동일) · `aapt2` 리소스 컴파일 OK · GitHub Actions `assembleDebug` · `apksigner verify`(고정 서명 3cb82c26…8ae0e8) · `zipalign` · dex `ToneGenerator`/`AudioTrack`/`TONE_PROP_BEEP`/`MODE_STATIC` 0건.
+- **미검증(실기기)**: 보조폰·S23+ 실설치·덮어쓰기, 실제 스피커 응답음 직후 말할 때 첫 음절이 잡히는지·체감 딜레이, 실제 재생 완료 콜백 시점(기기·출력 경로별 지연), 워밍업 중 마이크 점유·권한, 응답음 꼬리 누출("아") 재발 여부, 바지인·호출어 재시도 응답음 경로, 화면 회전·생명주기.
+
 ## v3.6.20-gpt-label 변경 (2027-01-01 · `versionCode 73`) — `GPT` 스위치를 `음성 비서` 제목 글자 바로 옆으로 이동
 
 > v3.6.19-gpt-header(`2b07ed7c`) 전체가 그대로 들어 있습니다. 8095/8096 서버 무변경. 앱 이름 · 패키지 ID `com.jini.voice` · 고정 서명(`3cb82c26…8ae0e8`) 그대로라 **덮어쓰기 설치**됩니다. 동작(Kotlin 로직)은 무변경이고 `GPT` 스위치의 **레이아웃 위치만** 옮겼습니다. 설정 화면에는 `GPT` 카드가 없습니다(메인 한 곳에만 존재).

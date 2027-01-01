@@ -9,6 +9,8 @@ package com.jini.voice
  *      · OFF → 1.14 오프라인 모델(약 126MB) 명령 캡처 (v3.6.1 QuietCommand·CommandEnd 그대로). 모델이 없으면 SpeechRecognizer 로 대체.
  *  - 시작음·안내 TTS 는 마이크를 열기 전에 끝내고 [MIC_GUARD_MS](120ms) 여유 뒤에 SpeechRecognizer.startListening() 을 호출한다
  *    → 시작음·TTS 문장이 온라인 STT 결과에 섞이지 않는다.
+ *    (v3.6.21-fast-listen 부터 호출 응답음은 [FastListenPolicy] 가 실제 재생 완료 + 100ms(구글) / 60ms(Whisper) 로 계산한다.
+ *     [micOpenDelayMs] · [whisperMicOpenDelayMs] 는 v3.6.20 까지의 고정 지연 기록과 TTS 뒤 여유 계산용으로 남아 있다.)
  *  - 온라인 인식이 네트워크 오류(ERROR_NETWORK · ERROR_NETWORK_TIMEOUT · ERROR_SERVER)로 실패하면
  *    오프라인 모델이 있을 때만 1.14 캡처로 이번 대화를 대신 이어 간다.
  */
@@ -38,7 +40,8 @@ object OnlineSttPolicy {
 
     /**
      * v3.6.6-chime-2x: 호출 응답음이 끝난 뒤 마이크를 열 때까지 기다릴 시간 (ms) — 응답음 길이 + 120ms 여유 (꺼짐·재생 실패면 120ms).
-     * 1번 띵 220+120=340 · 2번 딩동 340+120=460 · 3번 딩동뎅 460+120=580 · 4번 끄기 120
+     * 1번 띵 240+120=360 · 2번 딩동 420+120=540 · 3번 딩동뎅 620+120=740 · 4번 끄기 120
+     * v3.6.21-fast-listen: 앱의 호출 응답음 경로는 이 고정 지연 대신 [FastListenPolicy](실제 재생 완료 + 100ms · 끄기 즉시)를 쓴다.
      */
     fun micOpenDelayMs(chimeOption: String, chimePlayed: Boolean): Long {
         val chimeMs = if (chimePlayed) WakeChime.durationMs(chimeOption).toLong() else 0L
@@ -48,7 +51,8 @@ object OnlineSttPolicy {
     /**
      * v3.6.4-whisper-fix · v3.6.6-chime-2x: Whisper 경로에서 호출 응답음이 끝난 뒤 마이크를 열 때까지 (ms) — 응답음 길이 + 220ms 여유
      * (꺼짐·재생 실패면 220ms). 응답음 꼬리가 Whisper 입력에 섮이는 것을 막는다.
-     * 1번 띵 220+220=440 · 2번 딩동 340+220=560 · 3번 딩동뎅 460+220=680 · 4번 끄기 220
+     * 1번 띵 240+220=460 · 2번 딩동 420+220=640 · 3번 딩동뎅 620+220=840 · 4번 끄기 220
+     * v3.6.21-fast-listen: 앱의 호출 응답음 경로는 이 고정 지연 대신 [FastListenPolicy](실제 재생 완료 + 60ms · 끄기 즉시)를 쓴다.
      */
     fun whisperMicOpenDelayMs(chimeOption: String, chimePlayed: Boolean): Long {
         val chimeMs = if (chimePlayed) WakeChime.durationMs(chimeOption).toLong() else 0L

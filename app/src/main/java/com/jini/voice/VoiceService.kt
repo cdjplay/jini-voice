@@ -121,9 +121,12 @@ class VoiceService : Service() {
         private const val FRAGMENT_PROMPT = "잘 못 들었어요, 다시 말씀해 주세요."
         /** v3.6.1-capture-fix: 이만큼(ms) 이상 소리가 있었는데 1글자면 잘린 파편으로 본다 */
         private const val FRAGMENT_MIN_SIGNAL_MS = 600
-        /** v3.6.2-online-stt: 시작음·TTS 가 끝난 뒤 마이크를 열기까지 여유 (ms) — OnlineSttPolicy.MIC_GUARD_MS 와 같다 */
+        /** v3.6.2-online-stt: TTS 안내가 끝난 뒤 마이크를 열기까지 여유 (ms) — OnlineSttPolicy.MIC_GUARD_MS 와 같다 */
         private const val ONLINE_MIC_GUARD_MS = 120L
-        /** v3.6.4-whisper-fix: Whisper 경로의 시작음·TTS 뒤 여유 (ms) — OnlineSttPolicy.WHISPER_MIC_GUARD_MS 와 같다 (응답음 꼬리 차단) */
+        /**
+         * v3.6.4-whisper-fix: Whisper 경로의 TTS·안내 뒤 여유 (ms) — OnlineSttPolicy.WHISPER_MIC_GUARD_MS 와 같다 (TTS 꼬리 차단).
+         * v3.6.21-fast-listen: 호출 응답음 뒤에는 이 값을 쓰지 않는다 — FastListenPolicy 가 실제 재생 완료 + 60ms 로 계산한다.
+         */
         private const val WHISPER_MIC_GUARD_MS = 220L
         /** v3.6.2-online-stt: 온라인 SpeechRecognizer 무응답 감시 (ms) — 이 안에 아무 콜백이 없으면 다시 듣는다 (OnlineSttPolicy.RECOG_TIMEOUT_MS 와 같다) */
         private const val ONLINE_RECOG_TIMEOUT_MS = 15000L
@@ -131,6 +134,8 @@ class VoiceService : Service() {
         private const val WHISPER_TIMEOUT_MS = 12000
         /** v3.6.3-whisper: 녹음 읽기 프레임 (0.1초 = 1,600샘플) */
         private const val WHISPER_FRAME_SAMPLES = 1600
+        /** v3.6.21-fast-listen: 응답음이 우는 동안 버리는 워밍업 읽기 프레임 (20ms = 320샘플) — 게이트 경계를 촘촘하게 */
+        private const val WHISPER_WARMUP_FRAME_SAMPLES = 320
         private const val WATCHDOG_MS = 30000L
         private const val THINKING_TIMEOUT_MS = 70000L
         private const val END_SOUND_TIMEOUT_MS = 12000L
@@ -216,6 +221,12 @@ class VoiceService : Service() {
     private var whisperThread: Thread? = null
     @Volatile
     private var whisperRecord: AudioRecord? = null
+    /** v3.6.21-fast-listen: 이번 턴의 Whisper 첫 듣기 게이트 — 응답음 실제 재생 끝 + 꼬리 여유까지 들어오는 PCM 을 버린다 */
+    @Volatile
+    private var fastListenGate: FastListenGate? = null
+    /** v3.6.21-fast-listen: 게이트가 아직 안 열렸을 때 녹음 준비 실패·DEAD_OBJECT 처리를 게이트가 열린 뒤로 미뤄 둔다 (메인 스레드 전용) */
+    private var pendingAfterGateGen = -1
+    private var pendingAfterGateAction: (() -> Unit)? = null
 
     /** v3.6.11: 서비스 전체(호출어 대기 · Whisper · 바지인 · 구글 인식)가 공유하는 마이크 소유권 게이트 — 동시 점유 0 · 세대 분리 */
     private val micOwnership = MicOwnership()
@@ -843,45 +854,142 @@ class VoiceService : Service() {
         destroyRecognizer()
         speaker?.stopSpeaking()
         speaker?.stopEndSound()
-        // v3.6.2-online-stt: 호출 응답음을 끝까지 울리고 +120ms 여유 뒤에 SpeechRecognizer 마이크를 연다
+        // v3.6.21-fast-listen: 호출 응답음이 실제로 끝나면 최소 꼬리 여유만 두고 바로 듣는다 (Whisper 는 우는 동안 마이크 미리 열기)
         startCueThenSpeechListen(gen)
     }
 
-    /** v3.6.2-online-stt: 시작음·TTS 가 끝난 뒤 마이크를 열어야 그 소리가 온라인 STT 결과에 섞이지 않는다 */
+    /**
+     * v3.6.21-fast-listen: 첫 듣기 — 호출 응답음이 실제로 끝나면 최소 꼬리 여유만 두고 바로 듣는다.
+     *  - Whisper 경로: 응답음이 우는 동안 마이크·AudioRecord 를 미리 열고 실제 재생 완료 + 60ms 부터 PCM 을 모은다.
+     *  - 구글 STT 경로: 실제 재생 완료 + 100ms 뒤 시작. 응답음 끄기·재생 실패면 즉시.
+     */
     private fun startCueThenSpeechListen(gen: Int) {
         if (!isTurnActive(gen)) return
-        val cfg = config
-        val chime = WakeChime.normalizeOption(cfg.wakeChime)
-        val chimeVolume = WakeChime.normalizeVolume(cfg.wakeChimeVolume)
-        val played = runCatching { WakeChimePlayer.play(this, chime, chimeVolume) }.getOrDefault(false)
-        // v3.6.4-whisper-fix: Whisper 경로는 응답음 꼬리가 섞이지 않게 여유를 220ms 로 넓힌다 (구글 STT 는 120ms 그대로)
-        val whisperPath = usesWhisperCapture()
-        val waitMs = micOpenDelayFor(chime, played)
-        val guardMs = if (whisperPath) WHISPER_MIC_GUARD_MS else ONLINE_MIC_GUARD_MS
-        setPhase(VoicePhase.PREPARING, "듣기 준비 중…")
-        LiveTranscriptBus.updatePartial("듣기 준비 중…", lastRmsLevel, lastDbLevel)
-        LogBus.add(
-            "인식",
-            (if (whisperPath) "Whisper 음성인식 준비" else "온라인 음성인식 준비") +
-                " — 응답음=" + WakeChime.label(chime) + " · 볼륨=" + chimeVolume +
-                " · 재생=" + played + " · 시작음 " + (waitMs - guardMs) + "ms + 여유 " + guardMs +
-                "ms 뒤 마이크를 엽니다 (TTS·시작음 누출 방지)"
-        )
-        main.postDelayed({
-            if (isTurnActive(gen) && !listeningActive) startListening(gen)
-        }, waitMs)
+        playChimeThenListen(gen, "듣기 준비 중…", "문장을 듣고 있어요")
     }
 
     /** v3.6.4-whisper-fix: 이번 듣기가 Whisper 경로인가 (설정 켜짐 + 이번 대화에서 구글로 대체되지 않았을 때) */
     private fun usesWhisperCapture(): Boolean = Settings.whisperStt(this) && !whisperFallbackInTurn
 
-    /** v3.6.4-whisper-fix: 시작음·TTS 가 끝난 뒤 마이크를 열 때까지 — Whisper 경로는 시작음 길이 + 220ms, 구글 STT 는 + 120ms */
-    private fun micOpenDelayFor(chime: String, played: Boolean): Long =
-        if (usesWhisperCapture()) OnlineSttPolicy.whisperMicOpenDelayMs(chime, played)
-        else OnlineSttPolicy.micOpenDelayMs(chime, played)
-
     /** v3.6.4-whisper-fix: TTS 안내 뒤 마이크를 다시 열기까지 여유 — Whisper 경로면 220ms */
     private fun postCueGuardMs(): Long = if (usesWhisperCapture()) WHISPER_MIC_GUARD_MS else ONLINE_MIC_GUARD_MS
+
+    /** v3.6.21-fast-listen: 호출 응답음 1회 재생 → 듣기 전환 상태 (메인 스레드 전용 · 완료 처리는 정확히 한 번) */
+    private class ChimeListenToken(
+        val gen: Int,
+        val whisperPath: Boolean,
+        val gate: FastListenGate?,
+        val preparingStatus: String,
+        val listeningStatus: String
+    ) {
+        var done = false
+    }
+
+    /**
+     * v3.6.21-fast-listen: 호출 응답음을 틀고 실제 재생이 끝난 뒤 최소 꼬리 여유만 두고 듣기 시작한다.
+     *  - Whisper 경로: 응답음이 우는 동안 Whisper 녹음기(마이크 소유권·AudioRecord·NoiseSuppressor)를 미리 열어 두고,
+     *    재생 완료 콜백 시각 + [FastListenPolicy.WHISPER_CHIME_TAIL_GUARD_MS](60ms) 부터 PCM 을 모은다.
+     *    (그 전까지 들어오는 응답음 꼬리 프레임은 VAD·발화 근거·Whisper 입력 어디에도 넣지 않고 버린다.)
+     *  - 구글 SpeechRecognizer 경로: 완료 콜백 시각 + [FastListenPolicy.GOOGLE_CHIME_TAIL_GUARD_MS](100ms) 뒤 시작.
+     *  - 응답음 4번 끄기 · 재생 요청 실패: 기다리지 않고 즉시(0ms) 듣는다.
+     *  - 재생이 늦게 시작되거나 완료 콜백이 오지 않아도 실제 재생 시작 + WAV 길이 기준으로 연다
+     *    (WakeChimePlayer 의 시작 시간 초과·완료 대체 + 여기 최종 안전 마감).
+     * @param preparingStatus 응답음이 울리는 동안 보여 줄 상태 문구
+     * @param listeningStatus 게이트가 열려 실제 듣기 시작할 때 보여 줄 상태 문구
+     */
+    private fun playChimeThenListen(gen: Int, preparingStatus: String, listeningStatus: String): Boolean {
+        if (!isTurnActive(gen)) return false
+        val cfg = config
+        val chime = WakeChime.normalizeOption(cfg.wakeChime)
+        val chimeVolume = WakeChime.normalizeVolume(cfg.wakeChimeVolume)
+        val whisperPath = usesWhisperCapture()
+        val gate = if (whisperPath) FastListenGate() else null
+        val token = ChimeListenToken(gen, whisperPath, gate, preparingStatus, listeningStatus)
+        fastListenGate = gate
+        pendingAfterGateGen = -1
+        pendingAfterGateAction = null
+        val played = runCatching {
+            WakeChimePlayer.play(this, chime, chimeVolume, onComplete = { onChimeComplete(token, false) })
+        }.getOrDefault(false)
+        if (whisperPath) {
+            // 응답음이 우는 동안 녹음기를 미리 연다 — 게이트가 열릴 때까지 들어오는 PCM 은 버리기만 한다
+            launchWhisperCapture(gen, gate)
+        }
+        setPhase(VoicePhase.PREPARING, preparingStatus)
+        LiveTranscriptBus.updatePartial(preparingStatus, lastRmsLevel, lastDbLevel)
+        if (played) {
+            if (whisperPath) {
+                LogBus.add(
+                    "인식",
+                    "Whisper 빠른 듣기 준비 — 응답음=" + WakeChime.label(chime) + " · " + WakeChime.durationMs(chime) +
+                        "ms · 볼륨=" + chimeVolume + " · 응답음이 우는 동안 마이크를 미리 열고 실제 재생 끝 + " +
+                        FastListenPolicy.WHISPER_CHIME_TAIL_GUARD_MS + "ms 뒤부터 녹음합니다"
+                )
+            } else {
+                LogBus.add(
+                    "인식",
+                    "온라인 음성인식 준비 — 응답음=" + WakeChime.label(chime) + " · " + WakeChime.durationMs(chime) +
+                        "ms · 볼륨=" + chimeVolume + " · 실제 재생 끝 + " +
+                        FastListenPolicy.GOOGLE_CHIME_TAIL_GUARD_MS + "ms 뒤에 마이크를 엽니다"
+                )
+            }
+            // 최종 안전 마감 — WakeChimePlayer 의 완료·실패·시작 감시가 모두 오지 않아도 듣기를 시작한다
+            main.postDelayed({ onChimeComplete(token, false) }, FastListenPolicy.hardBackstopDelayMs(whisperPath, chime))
+            return true
+        }
+        // 4번 끄기 · 재생 요청 실패 — 응답음이 없으니 기다리지 않고 바로 듣는다 (게이트는 지금 열린다)
+        onChimeComplete(token, true)
+        return false
+    }
+
+    /** v3.6.21-fast-listen: 응답음이 실제로 끝났을 때(또는 재생되지 않았을 때) 정확히 한 번 — 게이트 열기 · 구글 인식 시작 */
+    private fun onChimeComplete(token: ChimeListenToken, immediate: Boolean) {
+        if (token.done) return
+        token.done = true
+        val gen = token.gen
+        if (!isTurnActive(gen)) return
+        val now = SystemClock.elapsedRealtime()
+        if (token.whisperPath) {
+            val gate = token.gate ?: return
+            // 게이트가 열리는 시각: 실제 재생 완료 + 꼬리 여유. 응답음이 없었으면 지금(0ms).
+            val openAt = if (immediate) now else FastListenPolicy.listenAtFromCompletion(true, now)
+            gate.openAt(openAt)
+            val delayToOpen = Math.max(0L, openAt - now)
+            LogBus.add(
+                "인식",
+                if (immediate) "응답음 없음 → 바로 듣기 (Whisper 마이크 미리 열림)"
+                else "응답음 실제 재생 끝 → " + FastListenPolicy.WHISPER_CHIME_TAIL_GUARD_MS +
+                    "ms 꼬리 여유 뒤부터 녹음 (Whisper 마이크 미리 열림)"
+            )
+            // 게이트가 열리면 '듣는 중' 상태로 바꾼다 (그 전에는 '준비 중')
+            main.postDelayed({
+                if (isTurnActive(gen) && listeningActive && phase == VoicePhase.PREPARING) {
+                    setPhase(VoicePhase.RECOGNIZING, token.listeningStatus)
+                    LiveTranscriptBus.updatePartial("듣는 중…", lastRmsLevel, lastDbLevel)
+                }
+            }, delayToOpen)
+            // 워밍업 중 준비 실패·DEAD_OBJECT 로 미뤄 둔 처리가 있으면 게이트가 열린 뒤 실행한다
+            if (pendingAfterGateGen == gen) {
+                val act = pendingAfterGateAction
+                pendingAfterGateGen = -1
+                pendingAfterGateAction = null
+                if (act != null) main.postDelayed({ if (isTurnActive(gen)) act() }, delayToOpen)
+            }
+        } else {
+            LogBus.add(
+                "인식",
+                if (immediate) "응답음 없음 → 바로 온라인 듣기"
+                else "응답음 실제 재생 끝 → " + FastListenPolicy.GOOGLE_CHIME_TAIL_GUARD_MS + "ms 뒤 온라인 듣기 시작"
+            )
+            if (immediate) {
+                if (!listeningActive) startListening(gen)
+            } else {
+                main.postDelayed({
+                    if (isTurnActive(gen) && !listeningActive) startListening(gen)
+                }, FastListenPolicy.GOOGLE_CHIME_TAIL_GUARD_MS)
+            }
+        }
+    }
 
     private var listenStart = 0L
     private var commandAmbient = -1.0
@@ -930,14 +1038,31 @@ class VoiceService : Service() {
     private fun startWhisperCapture(gen: Int) {
         if (!isTurnActive(gen)) return
         destroyRecognizer()
-        listenStart = SystemClock.elapsedRealtime()
+        fastListenGate = null
+        pendingAfterGateGen = -1
+        pendingAfterGateAction = null
+        launchWhisperCapture(gen, null)
+    }
+
+    /**
+     * v3.6.21-fast-listen: Whisper 녹음 스레드를 띄운다. [gate] 가 있으면 응답음이 우는 동안 마이크만 미리 열어 두고,
+     * 게이트가 열린 시각부터 PCM 을 모은다 (그 전 프레임은 응답음 꼬리로 보고 버린다).
+     *  - gate == null: 응답음·TTS 뒤의 평소 듣기 — 바로 녹음을 모은다 (v3.6.20 그대로).
+     */
+    private fun launchWhisperCapture(gen: Int, gate: FastListenGate?) {
+        if (!isTurnActive(gen)) return
+        // 새 녹음 세대 — 이전 녹음 스레드가 남아 있어도 이 세대가 아니면 스스로 멈춘다
+        whisperGen++
         val myWhisper = whisperGen
+        listenStart = SystemClock.elapsedRealtime()
         listeningActive = true
         showOverlayIfNeeded()
-        setPhase(VoicePhase.RECOGNIZING, "문장을 듣고 있어요")
-        LiveTranscriptBus.updatePartial("듣는 중…", lastRmsLevel, lastDbLevel)
+        if (gate == null) {
+            setPhase(VoicePhase.RECOGNIZING, "문장을 듣고 있어요")
+            LiveTranscriptBus.updatePartial("듣는 중…", lastRmsLevel, lastDbLevel)
+        }
         val ambient = if (commandAmbient > 0.0) commandAmbient else 0.0
-        val t = Thread { runWhisperCapture(gen, myWhisper, ambient) }
+        val t = Thread { runWhisperCapture(gen, myWhisper, ambient, gate) }
         t.name = "jini-whisper-record"
         whisperThread = t
         t.start()
@@ -968,7 +1093,7 @@ class VoiceService : Service() {
      * 녹음 스레드 — AudioRecord 16kHz 모노 PCM16 → CommandEnd 종료 판정 → (즉시 마이크 해제) → 무음 다듬기 → WAV → Whisper 업로드.
      * v3.6.11: 원음이 메모리(pcm)에 확보되면 네트워크 업로드(최대 12초) 전에 AudioRecord 를 release 하고 소유권을 놓는다.
      */
-    private fun runWhisperCapture(gen: Int, myWhisper: Int, ambient: Double) {
+    private fun runWhisperCapture(gen: Int, myWhisper: Int, ambient: Double, gate: FastListenGate?) {
         val pcm = ShortArray(WhisperSttClient.MAX_SAMPLES)
         var total = 0
         var reason = ""
@@ -1062,7 +1187,39 @@ class VoiceService : Service() {
                 val end = CommandEnd()
                 val frame = ShortArray(WHISPER_FRAME_SAMPLES)
                 var lastUiAt = 0L
+                // v3.6.21-fast-listen: 응답음이 우는 동안 미리 연 마이크 — 게이트가 열릴 때까지(응답음 실제 끝 + 꼬리 여유)
+                // 들어오는 PCM 은 응답음 꼬리이므로 버린다. 이 프레임은 VAD·발화 근거·Whisper 입력 어디에도 들어가지 않는다.
+                var warmup = gate != null && !gate.isOpenAt(SystemClock.elapsedRealtime())
+                val warmFrame = if (warmup) ShortArray(WHISPER_WARMUP_FRAME_SAMPLES) else null
+                var discardedMs = 0
+                if (gate != null && !warmup) {
+                    LogBus.add("인식", "게이트가 이미 열려 있어 바로 Whisper 녹음 시작 · 세대=" + lease.generation)
+                }
                 while (isWhisperActive(gen, myWhisper) && total < WhisperSttClient.MAX_SAMPLES) {
+                    if (warmup && gate != null) {
+                        // 워밍업: 20ms 씩 읽어 AudioRecord 버퍼를 비우며 게이트가 열리기를 기다린다
+                        val nw = r.read(warmFrame!!, 0, warmFrame.size)
+                        if (nw <= 0) {
+                            if (MicRecoveryPolicy.isDeadObject(nw)) {
+                                deadObject = true
+                                LogBus.add("마이크", "Whisper 입력 ERROR_DEAD_OBJECT(" + nw + ") — 세대=" + lease.generation + " · 객체를 버리고 다시 듣기(재생성)")
+                                break
+                            }
+                            throw IllegalStateException("Whisper 마이크 " + nw)
+                        }
+                        discardedMs += nw * 1000 / WhisperSttClient.SAMPLE_RATE
+                        if (!gate.isOpenAt(SystemClock.elapsedRealtime())) {
+                            // 아직 응답음 구간 — 그대로 버린다
+                            continue
+                        }
+                        // 게이트가 막 열렸다 — 이 경계 프레임(최대 20ms)도 응답음 꼬리와 겹칠 수 있어 버리고 다음 프레임부터 모은다
+                        warmup = false
+                        LogBus.add(
+                            "인식",
+                            "응답음 꼬리 " + discardedMs + "ms 버림 — 지금부터 Whisper 녹음 시작 · 세대=" + lease.generation
+                        )
+                        continue
+                    }
                     val want = Math.min(frame.size, WhisperSttClient.MAX_SAMPLES - total)
                     val n = r.read(frame, 0, want)
                     if (n <= 0) {
@@ -1141,8 +1298,19 @@ class VoiceService : Service() {
             if (deadObject) {
                 main.post {
                     if (isWhisperActive(gen, myWhisper)) {
-                        listeningActive = false
-                        handleSilence(gen)
+                        val g = gate
+                        if (g != null && !g.isOpenAt(SystemClock.elapsedRealtime()) && pendingAfterGateAction == null) {
+                            // v3.6.21-fast-listen: 응답음이 아직 울리는 중 — 게이트가 열린 뒤로 다시 듣기를 미룬다
+                            pendingAfterGateGen = gen
+                            pendingAfterGateAction = {
+                                listeningActive = false
+                                handleSilence(gen)
+                            }
+                            LogBus.add("인식", "Whisper DEAD_OBJECT — 응답음이 끝난 뒤 다시 듣습니다")
+                        } else {
+                            listeningActive = false
+                            handleSilence(gen)
+                        }
                     }
                 }
                 return
@@ -1251,6 +1419,21 @@ class VoiceService : Service() {
      */
     private fun onWhisperFailed(gen: Int) {
         if (!isTurnActive(gen)) return
+        // v3.6.21-fast-listen: 응답음이 아직 울리거나 꼬리 여유 중이면 게이트가 열린 뒤로 구글 대체를 미룬다 (응답음 누출 방지)
+        val gate = fastListenGate
+        val now = SystemClock.elapsedRealtime()
+        if (gate != null && !gate.isOpenAt(now)) {
+            if (pendingAfterGateAction == null) {
+                pendingAfterGateGen = gen
+                pendingAfterGateAction = {
+                    main.postDelayed({
+                        if (isTurnActive(gen)) onWhisperFailed(gen)
+                    }, Math.max(0L, FastListenPolicy.GOOGLE_CHIME_TAIL_GUARD_MS - FastListenPolicy.WHISPER_CHIME_TAIL_GUARD_MS))
+                }
+                LogBus.add("인식", "Whisper 준비 실패 — 응답음이 끝난 뒤 구글 STT로 대체합니다")
+            }
+            return
+        }
         listeningActive = false
         whisperFallbackInTurn = true
         stopWhisperCapture()
@@ -1324,7 +1507,7 @@ class VoiceService : Service() {
             main.postDelayed({ if (isTurnActive(gen)) handleSilence(gen) }, 400L)
             return
         }
-        LogBus.add("인식", "온라인 듣기 시작 · ko-KR · 마이크 열림 · 시작음 끝 + " + ONLINE_MIC_GUARD_MS + "ms")
+        LogBus.add("인식", "온라인 듣기 시작 · ko-KR · 마이크 열림 · 응답음 끝 + " + FastListenPolicy.GOOGLE_CHIME_TAIL_GUARD_MS + "ms · TTS 안내 끝 + " + ONLINE_MIC_GUARD_MS + "ms")
         armOnlineTimeout(gen)
     }
 
@@ -1580,18 +1763,8 @@ class VoiceService : Service() {
             return
         }
         LogBus.add("대화", "본문 중 호출어 인식(\"" + VoicePrivacy.safe(text) + "\") → 질문 다시 듣기")
-        val cfg = config
-        val chime = WakeChime.normalizeOption(cfg.wakeChime)
-        val chimeVolume = WakeChime.normalizeVolume(cfg.wakeChimeVolume)
-        val played = runCatching { WakeChimePlayer.play(this, chime, chimeVolume) }.getOrDefault(false)
-        setPhase(VoicePhase.RECOGNIZING, "다시 말씀해 주세요")
-        LiveTranscriptBus.updatePartial("다시 말씀해 주세요", lastRmsLevel, lastDbLevel)
-        // v3.6.2-online-stt: 응답음이 끝난 뒤 +120ms 여유 뒤에 마이크를 연다 (응답음 누출 방지)
-        // v3.6.4-whisper-fix: Whisper 경로는 +220ms 여유 (micOpenDelayFor)
-        val waitMs = micOpenDelayFor(chime, played)
-        main.postDelayed({
-            if (isTurnActive(gen)) startListening(gen)
-        }, waitMs)
+        // v3.6.21-fast-listen: 응답음이 실제로 끝나면 최소 꼬리 여유만 두고 바로 다시 듣는다
+        playChimeThenListen(gen, "다시 말씀해 주세요", "다시 말씀해 주세요")
     }
 
     /** v3.5.9-bargein-end: 종료어 판정은 EndCommandMatcher(순수 Kotlin · 단위시험 가능)에 맡긴다 */
@@ -1733,7 +1906,6 @@ class VoiceService : Service() {
     private fun handleBargeIn(gen: Int, keyword: String, detail: String) {
         if (!isTurnActive(gen)) return
         if (phase != VoicePhase.SPEAKING) return
-        val cfg = Settings.get(this)
         stopBargeIn()
         // TTS 즉시 정지 — stopSpeaking 이 완료 콜백을 지워 다음 듣기가 중복으로 열리지 않는다
         try {
@@ -1743,18 +1915,9 @@ class VoiceService : Service() {
         }
         LogBus.add("호출어", "답변 중 중단(\"" + keyword + "\") → 다시 듣기")
         if (detail.isNotEmpty()) LogBus.add("호출어", "중단 근거 · " + detail)
-        // 선택한 호출 응답음(또는 짧은 준비음)을 울린 뒤 바로 다음 문장을 듣는다
-        val chime = WakeChime.normalizeOption(cfg.wakeChime)
-        val chimeVolume = WakeChime.normalizeVolume(cfg.wakeChimeVolume)
-        val played = runCatching { WakeChimePlayer.play(this, chime, chimeVolume) }.getOrDefault(false)
-        setPhase(VoicePhase.RECOGNIZING, "다시 말씀해 주세요")
-        LiveTranscriptBus.updatePartial("다시 말씀해 주세요", lastRmsLevel, lastDbLevel)
-        // v3.6.2-online-stt: 응답음이 끝난 뒤 +120ms 여유 뒤에 마이크를 연다 (응답음 누출 방지)
-        // v3.6.4-whisper-fix: Whisper 경로는 +220ms 여유 (micOpenDelayFor)
-        val waitMs = micOpenDelayFor(chime, played)
-        main.postDelayed({
-            if (isTurnActive(gen)) startListening(gen)
-        }, waitMs)
+        // 선택한 호출 응답음(또는 짧은 준비음)을 울린 뒤 실제 재생이 끝나면 바로 다음 문장을 듣는다
+        // v3.6.21-fast-listen: 응답음이 우는 동안 Whisper 녹음기를 미리 열고 실제 완료 + 60ms 부터 모은다
+        playChimeThenListen(gen, "다시 말씀해 주세요", "다시 말씀해 주세요")
     }
 
     /**

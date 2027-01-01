@@ -5,10 +5,12 @@ import android.media.AudioAttributes
 import android.media.MediaPlayer
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
 import java.io.File
 import java.io.FileOutputStream
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
@@ -28,6 +30,15 @@ import java.util.concurrent.atomic.AtomicInteger
  *  해제는 메인 Looper 에서 한다. 재생이 끝나면 setOnCompletionListener 가 즉시 해제하고,
  *  완료 콜백이 오지 않는 경우를 대비해 길이 + 400ms 뒤 안전 해제도 예약한다.
  *  새 소리를 요청하면 이전 소리는 즉시 멈추고 해제한다.
+ *
+ *  v3.6.21-fast-listen: 실제 재생 완료를 부르는 쪽(VoiceService)에 알려 준다.
+ *   - [play] 의 onComplete 는 메인 스레드에서 정확히 한 번 불린다:
+ *       · OnCompletionListener(실제 재생 완료)  · 재생 준비·시작 실패(소리가 나지 않음)  · 시작 시간 초과(취소)
+ *       · 완료 콜백이 오지 않을 때: 실제 재생 시작 + 실제 WAV 길이 + [FastListenPolicy.COMPLETION_FALLBACK_MARGIN_MS]
+ *     → VoiceService 는 '호출 시각 + 220ms' 같은 어림 지연 대신 이 실제 완료 시각 + 짧은 꼬리 여유(60ms)로 마이크를 연다.
+ *   - [cancel] (대화 종료·새 재생 요청)은 완료로 부르지 않는다 — 부르는 쪽 세대 검사가 이미 그 턴을 버렸다.
+ *   - 재생 시작 감시: play() 뒤 [FastListenPolicy.START_TIMEOUT_MS] 안에 MediaPlayer.start() 가 성공하지 못하면
+ *     재생을 취소하고 오류·완료를 알린다 (마이크가 영영 닫혀 있지 않게).
  */
 object WakeChimePlayer {
     private const val TAG = "WakeChimePlayer"
@@ -46,12 +57,41 @@ object WakeChimePlayer {
     private var releaseTask: Runnable? = null
 
     /**
+     * v3.6.21-fast-listen: 한 번의 재생 요청 상태.
+     *  - [completed] 로 완료 알림을 정확히 한 번만 보낸다 (OnCompletionListener · 완료 대체 타이머 · 실패 · 시작 시간 초과 중 먼저 온 것).
+     *  - [started]/[startedAtMs] 는 MediaPlayer.start() 가 실제로 성공한 순간 — 완료 대체 시각의 기준이다.
+     */
+    private class Request(
+        val gen: Int,
+        val option: String,
+        val volume: Int,
+        val label: String,
+        val durationMs: Int,
+        val onComplete: (() -> Unit)?,
+        val onError: ((String) -> Unit)?
+    ) {
+        val completed = AtomicBoolean(false)
+        @Volatile
+        var started = false
+        @Volatile
+        var startedAtMs = 0L
+    }
+
+    /**
      * 호출 응답음 재생 요청 (어느 스레드에서 불러도 된다 — 보통 메인).
      * @param context  cacheDir 를 얻기 위한 Context (applicationContext 를 보관한다)
+     * @param onComplete v3.6.21-fast-listen: 실제 재생이 끝났거나(또는 소리가 나지 않게 실패·시간 초과했거나) 메인 스레드에서 정확히 한 번.
+     *                   끄기(4번)로 곧바로 false 를 돌려준 경우에는 불리지 않는다 — 부르는 쪽이 바로 듣는다.
      * @param onError  재생 준비·시작에 실패했을 때 메인 스레드에서 받을 오류 문구 (선택 · 설정 미리 듣기 토스트용)
      * @return 재생을 요청했으면 true. 끄기(off)이거나 요청이 무시되면 false.
      */
-    fun play(context: Context, option: String, volume: Int, onError: ((String) -> Unit)? = null): Boolean {
+    fun play(
+        context: Context,
+        option: String,
+        volume: Int,
+        onComplete: (() -> Unit)? = null,
+        onError: ((String) -> Unit)? = null
+    ): Boolean {
         val opt = WakeChime.normalizeOption(option)
         if (opt == WakeChime.OPTION_OFF) {
             cancel()
@@ -61,37 +101,39 @@ object WakeChimePlayer {
         val appContext = context.applicationContext ?: context
         val myGen = generation.incrementAndGet()
         stopAndReleaseCurrent()
-        val duration = WakeChime.durationMs(opt)
-        val label = WakeChime.label(opt)
+        val req = Request(myGen, opt, vol, WakeChime.label(opt), WakeChime.durationMs(opt), onComplete, onError)
         worker.execute {
-            if (generation.get() != myGen) return@execute
+            if (generation.get() != req.gen) return@execute
             val file = ensureWavFile(appContext, opt, vol)
             if (file == null) {
-                fail(myGen, onError, opt, "WAV 파일을 만들지 못했습니다")
+                fail(req, "WAV 파일을 만들지 못했습니다")
                 return@execute
             }
-            main.post { startPlayback(myGen, opt, vol, label, duration, file, onError) }
+            main.post { startPlayback(req, file) }
         }
+        // v3.6.21-fast-listen: 재생 요청이 이 시간 안에 시작되지 않으면 재생을 취소하고 완료로 알린다
+        // (작업 스레드 지연·prepare 멈춤 등으로 마이크가 영영 닫혀 있지 않게)
+        main.postDelayed({
+            if (generation.get() == req.gen && !req.started && !req.completed.get()) {
+                Log.e(TAG, "fail " + req.option + " start timeout")
+                LogBus.add("응답음", "재생 시작 지연 · " + req.label + " · " + FastListenPolicy.START_TIMEOUT_MS + "ms → 재생 취소하고 바로 듣기")
+                notify(req.onError, "재생 시작 지연")
+                completeIfCurrent(req)
+                cancel()
+            }
+        }, FastListenPolicy.START_TIMEOUT_MS)
         return true
     }
 
-    /** 재생 중인 호출 응답음을 즉시 멈추고 해제한다 (대화가 빨리 끝났을 때 · 서비스 종료 때). */
+    /** 재생 중인 호출 응답음을 즉시 멈추고 해제한다 (대화가 빨리 끝났을 때 · 서비스 종료 때). 완료 알림은 하지 않는다. */
     fun cancel() {
         generation.incrementAndGet()
         stopAndReleaseCurrent()
     }
 
     /** 메인 Looper 에서 MediaPlayer 를 만들고 준비해 재생한다 (previewEndSound 와 같은 경로). */
-    private fun startPlayback(
-        myGen: Int,
-        opt: String,
-        vol: Int,
-        label: String,
-        duration: Int,
-        file: File,
-        onError: ((String) -> Unit)?
-    ) {
-        if (generation.get() != myGen) return
+    private fun startPlayback(req: Request, file: File) {
+        if (generation.get() != req.gen) return
         var created: MediaPlayer? = null
         try {
             created = MediaPlayer()
@@ -105,12 +147,12 @@ object WakeChimePlayer {
             created.prepare()
         } catch (t: Throwable) {
             runCatching { created?.release() }
-            fail(myGen, onError, opt, errorText(t))
+            fail(req, errorText(t))
             return
         }
         val mp = created
         val accepted = synchronized(lock) {
-            if (generation.get() != myGen) false else {
+            if (generation.get() != req.gen) false else {
                 player = mp
                 true
             }
@@ -119,31 +161,47 @@ object WakeChimePlayer {
             runCatching { mp.release() }
             return
         }
-        mp.setOnCompletionListener { releaseIfGeneration(myGen) }
+        mp.setOnCompletionListener {
+            LogBus.add("응답음", "재생 완료 · " + req.label + " · " + (SystemClock.elapsedRealtime() - req.startedAtMs) + "ms")
+            completeIfCurrent(req)
+            releaseIfGeneration(req.gen)
+        }
         mp.setOnErrorListener { _, what, extra ->
-            Log.e(TAG, "fail " + opt + " onError what=" + what + " extra=" + extra)
-            LogBus.add("응답음", "재생 실패 · " + label + " · onError(" + what + "/" + extra + ")")
-            notify(onError, "onError(" + what + "/" + extra + ")")
-            main.post { releaseIfGeneration(myGen) }
+            Log.e(TAG, "fail " + req.option + " onError what=" + what + " extra=" + extra)
+            LogBus.add("응답음", "재생 실패 · " + req.label + " · onError(" + what + "/" + extra + ")")
+            notify(req.onError, "onError(" + what + "/" + extra + ")")
+            completeIfCurrent(req)
+            main.post { releaseIfGeneration(req.gen) }
             true
         }
         try {
             mp.start()
         } catch (t: Throwable) {
-            fail(myGen, onError, opt, errorText(t))
+            fail(req, errorText(t))
             return
         }
-        LogBus.add("응답음", "재생 · " + label + " · " + duration + "ms · 볼륨 " + vol + " · MediaPlayer")
-        scheduleRelease(myGen, duration + RELEASE_MARGIN_MS)
+        req.started = true
+        req.startedAtMs = SystemClock.elapsedRealtime()
+        LogBus.add("응답음", "재생 · " + req.label + " · " + req.durationMs + "ms · 볼륨 " + req.volume + " · MediaPlayer")
+        // v3.6.21-fast-listen: 완료 콜백이 오지 않으면 실제 재생 시작 + 실제 WAV 길이 + 짧은 여유를 완료로 본다
+        val fallbackDelay = FastListenPolicy.completionFallbackAt(req.startedAtMs, req.option) - req.startedAtMs
+        main.postDelayed({
+            if (generation.get() == req.gen && !req.completed.get()) {
+                LogBus.add("응답음", "재생 완료 신호 없음 · " + req.label + " · 실제 시작 + " + fallbackDelay + "ms → 완료로 처리")
+                completeIfCurrent(req)
+            }
+        }, fallbackDelay)
+        scheduleRelease(req.gen, req.durationMs + RELEASE_MARGIN_MS)
     }
 
-    /** 실패를 조용히 삼키지 않는다 — logcat("WakeChimePlayer: fail <opt> <err>") + AppLog([응답음]) + 선택 콜백 */
-    private fun fail(myGen: Int, onError: ((String) -> Unit)?, opt: String, err: String) {
-        if (generation.get() != myGen) return
-        Log.e(TAG, "fail " + opt + " " + err)
-        LogBus.add("응답음", "재생 실패 · " + WakeChime.label(opt) + " · " + err)
-        notify(onError, err)
-        main.post { releaseIfGeneration(myGen) }
+    /** 실패를 조용히 삼키지 않는다 — logcat("WakeChimePlayer: fail <opt> <err>") + AppLog([응답음]) + 선택 콜백 + 완료 알림 */
+    private fun fail(req: Request, err: String) {
+        if (generation.get() != req.gen) return
+        Log.e(TAG, "fail " + req.option + " " + err)
+        LogBus.add("응답음", "재생 실패 · " + req.label + " · " + err)
+        notify(req.onError, err)
+        completeIfCurrent(req)
+        main.post { releaseIfGeneration(req.gen) }
     }
 
     private fun notify(onError: ((String) -> Unit)?, err: String) {
@@ -152,6 +210,18 @@ object WakeChimePlayer {
             runCatching { cb(err) }
         } else {
             main.post { runCatching { cb(err) } }
+        }
+    }
+
+    /** v3.6.21-fast-listen: 완료 알림 — 현재 세대이고 한 번도 안 알렸을 때만 정확히 한 번, 메인 스레드에서 */
+    private fun completeIfCurrent(req: Request) {
+        if (generation.get() != req.gen) return
+        if (!req.completed.compareAndSet(false, true)) return
+        val cb = req.onComplete ?: return
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            runCatching { cb() }
+        } else {
+            main.post { runCatching { cb() } }
         }
     }
 
