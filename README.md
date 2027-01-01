@@ -22,6 +22,33 @@
 
 ---
 
+## v3.6.18-empty-stop 변경 (2027-01-01 · `versionCode 71`) — 빈 입력 `전송` = 읽기·대화 즉시 중단 후 호출어 대기 · 버튼 `전송(대기)` · TV 켜진 방 호출어 문턱 자동 강화
+
+> v3.6.17-url-loc(`0675d9cc`) 전체가 그대로 들어 있습니다. 8095/8096 서버 무변경. 앱 이름 · 패키지 ID `com.jini.voice` · 고정 서명(`3cb82c26…8ae0e8`) 그대로라 **덮어쓰기 설치**됩니다. v3.6.16 글자 전송 우선 · v3.6.17 외부 주소 자동 복구·현재 위치 같이 보내기 · 음성 인식 · TV 대응(`NoiseSuppressor` · 저대비 다중 판정 · 높은 바닥 발화 끝) · 배터리 절약 · `MediaPlayer` `.wav` 호출음(`ToneGenerator`/`AudioTrack`/`TONE_PROP_BEEP`/`MODE_STATIC` 0건) · Whisper 힌트 보호 · 마이크 수명주기 · 타이핑 답변 TTS 스위치 · 기존 설정/데이터는 **무변경**입니다. 레이아웃은 `sendTyped` 버튼 글자 변경과 메인 상단 `GPT 사용` 카드 추가만 있고 매니페스트도 그대로입니다.
+
+- **① 빈 입력으로 `전송`을 누르면 즉시 중단하고 호출어 대기로 (`TypedQuestion.kt` · `TypedPriorityPolicy.kt` · `VoiceService.kt`)**
+  - 사용자 보고: "글자 입력하고 전송 버튼 있는데 아무것도 입력하지 않고 전송 버튼 누르면 읽기 멈춤 하고 호출대기 상태로 가는게 좋을듯".
+  - 이제 입력이 비었거나 공백만일 때 **오류 안내(`질문이나 명령을 입력해 주세요.`) 대신** `TypedQuestion.stopAllToStandby()`가 실행됩니다.
+  - **늦은 응답·콜백 무효화** — 질문 회차 `jobToken`을 올리고 낭독 안전 타이머(`guardTimer`)를 해제해, 이전 회차의 늦은 HTTP 응답·낭독 `onDone`·안전 타이머가 화면·낭독·미디어를 다시 건드리지 못합니다. `TypedPriorityPolicy.invalidate`로 음성 세대(`turnGen`·`requestSeq`·`whisperGen`)도 함께 올립니다.
+  - **모두 정지** — 보조 Speaker의 타이핑 낭독, 서비스 Speaker 낭독, 음성 대화(말하기·듣기·생각), 바지인(`지니야`) 감시, Whisper 녹음, 구글 `SpeechRecognizer`, 호출 응답음·종료음, 실시간 오버레이·지연 듣기를 모두 멈춥니다.
+  - **미디어는 정확히 1회 해제** — `VoiceService.stopAllForEmptySend(this)`가 `mediaOwner === TypedQuestion`일 때만 놓아 호출어 대기로 복귀합니다(첨부 처리 등 다른 소유자는 건드리지 않음). 이미 받은 답변은 화면에 남기고, 아직 답을 기다리는 중이면 그 대기 문구만 지웁니다.
+  - **로그 한 줄** — `LogBus`: `빈 전송 → 읽기/대화 중단, 호출어 대기로 복귀`. **상태 문구** — 호출어 대기로 돌아가면 배지 `호출 대기` · `중단하고 호출어 대기 중` (호출어 대기 서비스가 꺼져 있으면 `대기` · `중단했어요 · 호출어 대기 꺼짐`, 다른 기능이 미디어를 쥐고 있으면 `대기` · `중단했어요 · 다른 작업 뒤 호출어 대기`).
+  - **비어 있지 않은 입력의 전송은 완전히 그대로** — 1,500자 제한·설정 안내·`preemptForTypedQuestion`·글자 질문 우선 처리(낭독 끊고 새 질문)가 기존과 동일하게 동작합니다.
+- **② `전송` 버튼 라벨 → `전송(대기)` (`MainActivity.kt` · `activity_main.xml`)**
+  - `sendTyped` 버튼 글자를 `전송`에서 **`전송(대기)`**로 바꿨습니다. 버튼 위치·크기·동작은 그대로이며, 비어 있으면 중단·호출어 대기로 간다는 표시입니다.
+- **③ TV 켜진 시끄러운 방에서 호출어 문턱 자동 강화 (`QuietWakePolicy.kt` · `KwsModelConfig.kt` · `SherpaKwsWakeEngine.kt`)**
+  - **조용한 방(`ambient < 150`)은 100% 그대로** — 호출 감도 `soft`(작은 목소리)의 boost `2.4` · threshold `0.080`, 조용한 방 판정·게이트 수치가 변하지 않습니다.
+  - 배경 5초 학습(`settled`) 뒤 **배경 RMS가 150 이상으로 3초(30프레임) 지속**되면(TV ON 등) `KeywordSpotter` 문턱을 **`0.080 → 0.125`**로 자동 강화합니다(오탐 감소). **135 이하로 5초(50프레임) 지속**되면 `0.080`으로 되돌립니다 — 135~150 사이는 히스테리시스 구간이라 오르내리지 않습니다.
+  - 전환 때 KWS 로그 한 줄: `시끄러운 방(TV) 감지 — 호출어 문턱 0.080 → 0.125 …` / `조용한 방 복귀 — 호출어 문턱 0.125 → 0.080 …`. `standard` 호출 감도는 민감도 슬라이더 식 그대로입니다.
+  - 새 순수 정책: `QuietWakePolicy.noisyRoomStep(noisy, settled, ambient, streak)` → `NoisyRoomState(noisy, streak, switched)`, `KwsModelConfig.thresholdForWakeSensitivity(level, sliderSensitivity, noisyRoom = false)` · `SOFT_NOISY_THRESHOLD = 0.125f`.
+- **④ 메인 상단 `GPT 사용` ON/OFF 스위치 (`MainActivity.kt` · `activity_main.xml`)**
+  - 메인 화면 맨 위(헤더 `지니 · 설정` 아래, 음성 비서 카드 위)에 카드 하나로 **`GPT 사용` 스위치** + 상태(`GPT: 켜짐`/`GPT: 꺼짐`) + 짧은 상태 문구 + `다시 불러오기` 버튼을 추가했습니다.
+  - 설정 화면과 **똑같은 8095 `/voice/ai/config` API**(`JiniClient.fetchGptConfig` · `saveGptConfig`)와 `GptConfigPolicy.simpleUseOn` · `simplePatch` · `compareAfterSave` · `saveBlockedMessage`를 그대로 사용합니다 — 켜고 끄면 바로 저장 후 재조회로 확인, **실패하면 마지막 확인 상태로 스위치 되돌림** + 토스트, 확인 실패면 스위치 잠금 + `다시 불러오기` 표시, 불러오기 전에는 저장 차단.
+  - 메인 화면 `onResume`마다 서버 상태를 다시 읽어 **설정 화면에서 바꾼 값도 메인에 반영**되고, 설정 화면도 열 때 서버에서 읽어 항상 같은 상태를 보여 줍니다.
+- **⑤ 버전 `3.6.18-empty-stop` / `versionCode 71`** — `app/build.gradle.kts` · `VoiceDiagnostic.kt`(APP_VERSION).
+- **검증**: `checks/TypedQuestionTest.kt`(**896 checks · 12부** — 기존 1~11부 721 유지 + v3.6.18 12부 175 checks: 빈 전송 즉시 중단·호출어 대기 복귀·로그 한 줄·서비스 꺼짐 문구 · 서비스/보조 Speaker 낭독 정지·타이머 해제 · 늦은 HTTP 응답·onDone·타이머 무시 · 음성 대화/말하기/듣기/바지인/Whisper/구글 인식/오버레이 정지 · 미디어 정확히 1회 해제·누수 0 · 비어 있지 않은 전송 유지 · 반복 빈 전송 누수 0) · `checks/QuietWakePolicyTest.kt`(**125,153 checks · 7부** — 기존 125,078 유지 + 7부 75 checks: 조용한 방(<150) soft 2.4·0.080·판정 동일, 시끄러운 방(≥150) 30프레임 뒤 0.125 강화, 135 이하 50프레임 뒤 복귀 히스테리시스, 학습 전 0.080, 경계 149.9/150.0) · `VoiceDiagnosticTest`(380, 앱 3.6.18-empty-stop) · `WhisperSttTest`(892) · `MicLifecycleTest`(598) · `OnlineSttTest`(99) · `WakeWordGuardTest`(478) · `EndCommandTest`(298) · `SimpleGptTest`(215) · `ChimeTest`(601) · `Wake114Test`(1,602,827) **ALL PASS(총 1,732,437 checks)** · 로컬 `kotlinc` 컴파일(MainActivity 포함 46파일 + 스텁) 오류 0 · `aapt2` 리소스 컴파일 OK · GitHub Actions `assembleDebug` · `apksigner verify`(고정 서명) · `zipalign` · dex `ToneGenerator`/`AudioTrack`/`TONE_PROP_BEEP`/`MODE_STATIC` 0건.
+- **미검증(실기기)**: 보조폰(S10+)·S23+ 실설치·덮어쓰기, 실제 스피커로 낭독/음성 대화 중 빈 전송 시 즉시 중단·호출어 대기 복귀 체감, 실제 Whisper/구글 인식 녹음 중 빈 전송의 마이크 해제, 버튼에 `전송(대기)`가 보이는지, 실제 TV 켜진 방에서 문턱 0.125 전환·복귀와 오탐 감소 체감(실기기 라이브), 메인 상단 GPT 사용 스위치 실제 터치·8095 적용/실패 롤백·설정 화면과의 동기화, 화면 회전·생명주기. (메인 상단 GPT 스위치는 설정 화면과 같은 `GptConfigPolicy`·`JiniClient` 경로를 쓰며 `SimpleGptTest` 215 checks + 로컬 컴파일로 확인 · JVM 단위시험 11종 · 로컬 컴파일 · aapt2 · GitHub Actions 빌드 · 서명/정렬/dex 검증까지만 확인)
+
 ## v3.6.17-url-loc 변경 (2027-01-01 · `versionCode 70`) — 외부 주소에 내부(LAN) 주소가 복사되던 버그 수정 · 현재 위치 같이 보내기(`client_net` · `client_lat`/`client_lon`)
 
 > v3.6.16-typing-priority(`1ca2a301`) 전체가 그대로 들어 있습니다. 8095/8096 서버 무변경. 앱 이름 · 패키지 ID `com.jini.voice` · 고정 서명(`3cb82c26…8ae0e8`) 그대로라 **덮어쓰기 설치**됩니다. 글자 전송 우선 · 음성 인식 · TV 대응(`NoiseSuppressor` · 저대비 다중 판정 · 높은 바닥 발화 끝) · 배터리 절약 · `MediaPlayer` `.wav` 호출음(`ToneGenerator`/`AudioTrack`/`TONE_PROP_BEEP`/`MODE_STATIC` 0건) · Whisper 힌트 보호 · 마이크 수명주기 · 타이핑 답변 TTS 스위치 · 기존 설정/데이터는 **무변경**입니다. 매니페스트는 `ACCESS_COARSE_LOCATION` **한 줄만** 추가합니다(백그라운드 위치 권한 없음).

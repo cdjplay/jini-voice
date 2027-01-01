@@ -13,6 +13,18 @@ package com.jini.voice
  */
 object TypedPriorityPolicy {
 
+    // ── v3.6.18-empty-stop: 빈 입력으로 전송 버튼을 누르면 읽기·대화를 멈추고 호출어 대기로 복귀 ──
+    /** 빈 전송 중단 때 LogBus 에 남기는 한 줄 */
+    const val EMPTY_SEND_LOG = "빈 전송 → 읽기/대화 중단, 호출어 대기로 복귀"
+    /** 서비스가 호출어 대기로 복귀했을 때의 짧은 상태 문구 (배지: 호출 대기) */
+    const val EMPTY_STOP_STATUS = "중단하고 호출어 대기 중"
+    /** 호출어 대기 서비스가 꺼져 있을 때의 짧은 상태 문구 (배지: 대기) */
+    const val EMPTY_STOP_STATUS_NO_SERVICE = "중단했어요 · 호출어 대기 꺼짐"
+    /** 다른 기능(첨부 처리 등)이 미디어를 쥐고 있어 호출어 대기 복귀를 잠시 기다릴 때 */
+    const val EMPTY_STOP_STATUS_WAIT_MEDIA = "중단했어요 · 다른 작업 뒤 호출어 대기"
+    /** 답변을 기다리는 동안 화면에 띄우는 문구 — 빈 전송으로 중단하면 이 대기 문구만 지운다 */
+    const val WAITING_REPLY = "답변을 기다리고 있어요…"
+
     /** 글자 질문 우선 중단 때 올리는 세대 묶음 */
     data class Generations(val turnGen: Int, val requestSeq: Int, val whisperGen: Int)
 

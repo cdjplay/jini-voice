@@ -52,6 +52,8 @@ object KwsModelConfig {
     const val SOFT_KEYWORD_BOOST = 2.4f
     /** 작은 목소리 모드 문턱값 */
     const val SOFT_THRESHOLD = 0.080f
+    /** v3.6.18: 시끄러운 방(TV ON)에서 작은 목소리 모드가 자동으로 올리는 문턱값 */
+    const val SOFT_NOISY_THRESHOLD = 0.125f
     /** 기존 모드 키워드 가산점 (v3.1~v3.5.4 그대로) */
     const val STANDARD_KEYWORD_BOOST = KEYWORD_BOOST
     /** 기존 모드 기본 문턱값 (민감도 0.75 → 0.125) */
@@ -69,11 +71,13 @@ object KwsModelConfig {
 
     /**
      * 호출 감도 단계 → KeywordSpotter 문턱값.
-     *  - soft(작은 목소리, 기본): 1.14 와 같이 문턱값 0.080 고정 (민감도 슬라이더는 기존 모드에서만 사용)
+     *  - soft(작은 목소리, 기본): 조용한 방(<150)에서는 1.14 와 같이 0.080 고정 (기존 그대로)
+     *    · v3.6.18: 시끄러운 방(TV ON · `noisyRoom=true`)이면 0.125 로 자동 강화(오탐 줄임)
      *  - standard(기존): 민감도 슬라이더 식 그대로 (기본 0.75 → 0.125)
      */
-    fun thresholdForWakeSensitivity(level: String, sliderSensitivity: Float): Float =
-        if (level == WAKE_SENS_STANDARD) thresholdForSensitivity(sliderSensitivity) else SOFT_THRESHOLD
+    fun thresholdForWakeSensitivity(level: String, sliderSensitivity: Float, noisyRoom: Boolean = false): Float =
+        if (level == WAKE_SENS_STANDARD) thresholdForSensitivity(sliderSensitivity)
+        else if (noisyRoom) SOFT_NOISY_THRESHOLD else SOFT_THRESHOLD
 
     /**
      * 민감도 슬라이더(0.10 엄격 ~ 0.90 관대, 기본 0.75) → KeywordSpotter 문턱값(threshold)

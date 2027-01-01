@@ -718,7 +718,9 @@ class SherpaKwsWakeEngine(
                 val sensitivity = cfg.sensitivity
                 // v3.5.5-wake114-eco: 호출 감도 2단 — soft(작은 목소리 · 2.4/0.080, 기본) / standard(기존 · 민감도 슬라이더)
                 val wakeSens = cfg.wakeSensitivity
-                val threshold = KwsModelConfig.thresholdForWakeSensitivity(wakeSens, sensitivity)
+                val standardSens = KwsModelConfig.isStandardWakeSensitivity(wakeSens)
+                // v3.6.18: soft 모드는 시끄러운 방(TV ON)에서 문턱을 자동으로 올린다(0.080 → 0.125 · 히스테리시스)
+                var threshold = KwsModelConfig.thresholdForWakeSensitivity(wakeSens, sensitivity)
                 val boost = KwsModelConfig.boostForWakeSensitivity(wakeSens)
                 val kb = KwsModelManager.ensureKeywords(context, wakeWords, threshold, boost)
                 if (kb.skipped.isNotEmpty()) {
@@ -966,6 +968,9 @@ class SherpaKwsWakeEngine(
                 var lastWakeAt = 0L
                 var lastRejectLogAt = 0L
                 var captureDisabled = false
+                // v3.6.18: 시끄러운 방(TV ON) 전환 상태 — 조용한 방(<150)에서는 항상 false 로 기존 동작 그대로
+                var noisyRoom = false
+                var noisyStreak = 0
 
                 // ── [마이크] 볼륨 헬스 상태 ──
                 val startedAt = SystemClock.elapsedRealtime()
@@ -1147,6 +1152,37 @@ class SherpaKwsWakeEngine(
                     pushFrame(frameRms, framePeak)
                     val ambientNow = currentAmbientRms()
                     val dbNow = relativeDb(frameRms, ambientNow)
+
+                    // ── v3.6.18-empty-stop: 시끄러운 방(TV ON) 자동 호출 문턱 강화 ──
+                    // 조용한 방(배경<150)은 soft 2.4 · 0.080 그대로. 배경 학습 후 150 이상이 3초 지속되면
+                    // 호출어 문턱을 0.125 로 올리고(오탐 줄임), 135 이하로 5초 지속되면 0.080 으로 되돌린다(히스테리시스).
+                    if (!standardSens) {
+                        val step = QuietWakePolicy.noisyRoomStep(noisyRoom, settled, ambientNow, noisyStreak)
+                        noisyStreak = step.streak
+                        if (step.switched) {
+                            noisyRoom = step.noisy
+                            val oldThreshold = threshold
+                            threshold = KwsModelConfig.thresholdForWakeSensitivity(wakeSens, sensitivity, noisyRoom)
+                            val threadsNow = if (eco) ECO_NUM_THREADS else NUM_THREADS
+                            try {
+                                st.release()
+                            } catch (t: Throwable) {
+                                // 무시
+                            }
+                            kws = ensureSpotter(spotterKeyFor(threadsNow), threshold, boost, threadsNow)
+                            st = kws.createStream()
+                            stream = st
+                            resetUtter()
+                            LogBus.add(
+                                "KWS",
+                                (if (noisyRoom) "시끄러운 방(TV) 감지 — 호출어 문턱 " else "조용한 방 복귀 — 호출어 문턱 ") +
+                                    KwsModelConfig.formatThreshold(oldThreshold) + " → " +
+                                    KwsModelConfig.formatThreshold(threshold) +
+                                    " (배경 " + fmt1(ambientNow.toFloat()) + " · " +
+                                    KwsModelConfig.wakeSensitivityLabel(wakeSens) + ")"
+                            )
+                        }
+                    }
 
                     // ── v3.5.5-wake114-eco: StandbyGate — 절전 잠든 프레임은 모델에 보내지 않는다 ──
                     val send = gate.feed(eco, settled, frame, n, ambientBefore)

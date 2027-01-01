@@ -39,6 +39,16 @@ object QuietWakePolicy {
     const val NOISY_INPUT_FLOOR = 6800.0
     /** 시끄러운 방 배경 기준선 배율 (v3.2.1 그대로: ambient × 400) */
     const val NOISY_AMBIENT_SCALE = 400.0
+
+    // ── v3.6.18: 시끄러운 방(TV ON) 자동 호출 문턱 강화 — 조용한 방(<150)은 기존 그대로 ──
+    /** 시끄러운 방으로 볼 배경 RMS — 조용한 방 경계(QUIET_ROOM_RMS)와 같은 150 */
+    const val NOISY_ROOM_ENTER_RMS = QUIET_ROOM_RMS
+    /** 시끄러운 방에서 조용한 방으로 돌아가는 하한 — 135~150 사이는 히스테리시스 구간 */
+    const val NOISY_ROOM_EXIT_RMS = 135.0
+    /** 시끄러운 방 전환까지 연속으로 넘어야 하는 프레임 수 (0.1초 × 30 = 3초) */
+    const val NOISY_ROOM_HOLD_FRAMES = 30
+    /** 조용한 방 복귀까지 연속으로 내려가야 하는 프레임 수 (0.1초 × 50 = 5초) */
+    const val NOISY_ROOM_RELEASE_FRAMES = 50
     /** 정규화 최대 기준 (raw PCM full scale) */
     const val MAX_DIVISOR = 32768.0
     /** v3.5.1: 조용한 방 dB 게이트 완화 최대 폭 (설정값 − 2.0dB, 최소 바닥은 설정 최소값 유지) */
@@ -53,6 +63,35 @@ object QuietWakePolicy {
 
     /** 배경 RMS 가 매우 조용한 방(자동 통과)인가 */
     fun isVeryQuiet(ambient: Double): Boolean = ambient < QUIET_RMS
+
+    /**
+     * v3.6.18: 시끄러운 방(TV ON) 전환 상태 (히스테리시스).
+     *  - quiet(<150)에서는 noisy=false 유지 — 문턱 0.080 동작 100% 그대로.
+     *  - settled 후 배경이 150 이상으로 [NOISY_ROOM_HOLD_FRAMES]프레임 연속이면 noisy=true(더 엄격).
+     *  - noisy 상태에서 배경이 135 이하로 [NOISY_ROOM_RELEASE_FRAMES]프레임 연속 내려가면 다시 quiet.
+     *  - switched=true 이면 이 프레임에서 모드가 바뀌었다(로그 한 줄·문턱 재적용 신호).
+     */
+    data class NoisyRoomState(val noisy: Boolean, val streak: Int, val switched: Boolean)
+
+    fun noisyRoomStep(noisy: Boolean, settled: Boolean, ambient: Double, streak: Int): NoisyRoomState {
+        // 배경 학습 전(5초)에는 항상 조용한 기본값 — 기존 동작과 완전히 같다
+        if (!settled) return NoisyRoomState(false, 0, noisy)
+        val s = if (streak < 0) 0 else streak
+        if (!noisy) {
+            if (ambient >= NOISY_ROOM_ENTER_RMS) {
+                val n = s + 1
+                return if (n >= NOISY_ROOM_HOLD_FRAMES) NoisyRoomState(true, 0, true)
+                else NoisyRoomState(false, n, false)
+            }
+            return NoisyRoomState(false, 0, false)
+        }
+        if (ambient <= NOISY_ROOM_EXIT_RMS) {
+            val n = s + 1
+            return if (n >= NOISY_ROOM_RELEASE_FRAMES) NoisyRoomState(false, 0, true)
+            else NoisyRoomState(true, n, false)
+        }
+        return NoisyRoomState(true, 0, false)
+    }
 
     /**
      * v3.6.1-capture-fix: 캡처(QuietCommand·CommandEnd)용 보수적 배경 추정 — 최근 5초 프레임 RMS 창의 10% 분위.

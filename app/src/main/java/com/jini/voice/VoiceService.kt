@@ -87,6 +87,19 @@ class VoiceService : Service() {
             v?.stopWakeForIdle()
             return true
         }
+        /**
+         * v3.6.18-empty-stop: 빈 입력으로 전송을 누르면 진행 중인 읽기·말하기·듣기·대화를 모두 즉시 중단하고
+         * 글자 질문이 쥔 미디어를 정확히 1회 놓아 호출어 대기로 복귀한다 (메인 스레드에서만 호출).
+         *  - 첨부 처리 등 다른 소유자가 미디어를 쥐고 있으면 그 점유는 건드리지 않는다.
+         *  - 반환 true = 서비스가 상태(호출어 대기 복귀·짧은 안내)까지 처리했다. false = 서비스 없음(호출자가 상태 문구를 정한다).
+         */
+        fun stopAllForEmptySend(owner: Any): Boolean {
+            val v = currentService
+            if (mediaOwner === owner) mediaOwner = null
+            if (v == null) return false
+            v.stopAllForEmptySendInternal()
+            return true
+        }
         const val ACTION_START = "com.jini.voice.action.START"
         const val ACTION_STOP = "com.jini.voice.action.STOP"
         const val ACTION_TALK_NOW = "com.jini.voice.action.TALK_NOW"
@@ -738,6 +751,65 @@ class VoiceService : Service() {
         LiveTranscriptBus.clear()
         if (running) setPhase(VoicePhase.IDLE, "글자 질문 처리 중…")
         if (wasConversation) LogBus.add("대화", "글자 질문 우선 — 진행 중인 음성 대화를 중단합니다")
+    }
+
+    /**
+     * v3.6.18-empty-stop: 빈 입력 전송 중단 (메인 스레드).
+     *  - 글자 낭독(서비스 Speaker) · 음성 대화/낭독/듣기 · 바지인 · Whisper 녹음 · 구글 SpeechRecognizer ·
+     *    호출 응답음 · 종료음 · 오버레이를 모두 멈추고, 세대(turnGen·requestSeq·whisperGen)를 올려
+     *    늦게 도착하는 음성 응답 · Whisper 결과 · TTS 완료 콜백 · 지연 듣기가 아무 일도 하지 못하게 한다.
+     *  - 글자 질문이 쥔 미디어는 companion 이 이미 1회 놓았다(다른 소유자는 그대로 둠).
+     *  - 서비스가 살아 있고 미디어가 비었으면 호출어 대기로 깨끗이 복귀하고 짧은 상태 문구를 남긴다.
+     */
+    private fun stopAllForEmptySendInternal() {
+        val inv = TypedPriorityPolicy.invalidate(turnGen, requestSeq, whisperGen)
+        turnGen = inv.turnGen
+        requestSeq = inv.requestSeq
+        whisperGen = inv.whisperGen
+        conversation = false
+        captureConversation = false
+        listeningActive = false
+        offlineFallbackArmed = false
+        silenceRetries = 0
+        wakeRetries = 0
+        fragmentRetries = 0
+        applyHintDecision(hintState.reset("빈 전송 중단"))
+        stopBargeIn()
+        cancelRecognitionTimeout()
+        cancelWakeRetry()
+        main.removeCallbacks(wakeStableCheck)
+        destroyRecognizer()
+        try {
+            wakeEngine?.stop()
+        } catch (t: Throwable) {
+            // 무시
+        }
+        try {
+            speaker?.stopSpeaking()
+        } catch (t: Throwable) {
+            // 무시
+        }
+        try {
+            speaker?.stopEndSound()
+        } catch (t: Throwable) {
+            // 무시
+        }
+        hideOverlay()
+        LiveTranscriptBus.clear()
+        if (!running) return
+        if (paused) {
+            setPhase(VoicePhase.PAUSED, "일시 중지됨 — 알림의 '다시 듣기'를 누르면 재개")
+            return
+        }
+        if (mediaOwner != null) {
+            // 다른 기능(첨부 처리 등)이 미디어를 쥐고 있으면 호출어 대기는 그 기능이 끝난 뒤 시작된다
+            setPhase(VoicePhase.IDLE, TypedPriorityPolicy.EMPTY_STOP_STATUS_WAIT_MEDIA)
+            return
+        }
+        startWakeOrIdle()
+        if (phase == VoicePhase.WAKEWORD) {
+            setPhase(VoicePhase.WAKEWORD, TypedPriorityPolicy.EMPTY_STOP_STATUS)
+        }
     }
 
     private fun beginConversation() {

@@ -24,7 +24,11 @@ internal object TypedQuestion {
 
     fun send(context: Context, input: String): String? {
         val q = input.trim()
-        if (q.isEmpty()) return "질문이나 명령을 입력해 주세요."
+        // v3.6.18-empty-stop: 빈 입력으로 전송을 누르면 오류 안내 대신 읽기·대화를 즉시 멈추고 호출어 대기로 돌아간다
+        if (q.isEmpty()) {
+            stopAllToStandby()
+            return null
+        }
         if (q.length > 1500) return "한 번에 1,500자까지 입력해 주세요."
         val cfg = Settings.get(context)
         if (cfg.baseUrl.isBlank() || cfg.token.isBlank()) return "설정에서 서버 주소와 인증 정보를 확인해 주세요."
@@ -84,9 +88,34 @@ internal object TypedQuestion {
             return "전송을 시작할 수 없어요."
         }
         AppState.answerQuestion = q
-        AppState.lastReply = "답변을 기다리고 있어요…"
+        AppState.lastReply = TypedPriorityPolicy.WAITING_REPLY
         AppState.notifyScreen()
         return null
+    }
+
+    /**
+     * v3.6.18-empty-stop: 빈 입력 전송 — 진행 중인 글자 낭독(서비스·보조 Speaker) · 대기 중인 HTTP 응답 · 안전 타이머 ·
+     * 음성 대화(낭독·듣기·바지인·Whisper·구글 인식·오버레이)를 모두 즉시 중단하고 호출어 대기로 복귀한다.
+     *  - jobToken 을 올려 이전 회차의 늦은 HTTP 응답과 낭독 onDone 이 화면·낭독·미디어를 다시 건드리지 못한다.
+     *  - 미디어 해제는 VoiceService.stopAllForEmptySend 가 소유자 확인 뒤 정확히 1회 처리한다(다른 소유자는 건드리지 않음).
+     */
+    private fun stopAllToStandby() {
+        jobToken++
+        guardTimer?.let { main.removeCallbacks(it) }
+        guardTimer = null
+        stopFallbackSpeech()
+        busy = false
+        // 아직 답을 기다리는 중이면 그 대기 문구만 치운다 — 이미 받은 답변은 화면에 그대로 둔다
+        if (AppState.lastReply == TypedPriorityPolicy.WAITING_REPLY) {
+            AppState.lastReply = ""
+            AppState.answerQuestion = ""
+        }
+        val handled = VoiceService.stopAllForEmptySend(this)
+        if (!handled) {
+            AppState.update(VoicePhase.IDLE, TypedPriorityPolicy.EMPTY_STOP_STATUS_NO_SERVICE)
+        }
+        LogBus.add("입력", TypedPriorityPolicy.EMPTY_SEND_LOG)
+        AppState.notifyScreen()
     }
 
     /** v3.6.16-typing-priority: 서비스가 없을 때 쓰던 보조 Speaker 의 이전 낭독도 즉시 멈춘다 */
