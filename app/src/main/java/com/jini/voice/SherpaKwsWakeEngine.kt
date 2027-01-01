@@ -197,7 +197,7 @@ class SherpaKwsWakeEngine(
     private var forcedCaptureAmbient: Double = -1.0
 
     @Synchronized
-    private fun ensureSpotter(key: String, threshold: Float, boost: Float, threads: Int): KeywordSpotter {
+    private fun ensureSpotter(key: String, threshold: Float, boost: Float, threads: Int, keywordsFileName: String = KwsModelConfig.wakeFile(threshold, boost)): KeywordSpotter {
         val existing = spotter
         if (existing != null && spotterKey == key) return existing
         if (!KwsModelManager.isReady(context)) {
@@ -235,7 +235,7 @@ class SherpaKwsWakeEngine(
                 provider = "cpu",
             ),
             maxActivePaths = MAX_ACTIVE_PATHS,
-            keywordsFile = KwsModelManager.keywordsPath(context),
+            keywordsFile = java.io.File(KwsModelManager.modelDir(context), keywordsFileName).absolutePath,
             keywordsScore = boost,
             keywordsThreshold = threshold,
             numTrailingBlanks = NUM_TRAILING_BLANKS,
@@ -719,16 +719,28 @@ class SherpaKwsWakeEngine(
                 // v3.5.5-wake114-eco: 호출 감도 2단 — soft(작은 목소리 · 2.4/0.080, 기본) / standard(기존 · 민감도 슬라이더)
                 val wakeSens = cfg.wakeSensitivity
                 val standardSens = KwsModelConfig.isStandardWakeSensitivity(wakeSens)
-                // v3.6.18: soft 모드는 시끄러운 방(TV ON)에서 문턱을 자동으로 올린다(0.080 → 0.125 · 히스테리시스)
+                // v3.6.18: soft 모드는 0.080 → 0.100 → 0.125 자동 전환 · v3.6.28: 큰 소음(0.155 · 보정 2.0) 4단계
                 var threshold = KwsModelConfig.thresholdForWakeSensitivity(wakeSens, sensitivity)
-                val boost = KwsModelConfig.boostForWakeSensitivity(wakeSens)
-                val kb = KwsModelManager.ensureKeywords(context, wakeWords, threshold, boost)
+                var boost = KwsModelConfig.boostForWakeSensitivity(wakeSens)
+                // 기존 감도(standard)는 슬라이더 문턱값과 무관하게 키워드 파일 keywords.txt 하나를 그대로 쓴다 (v3.6.26 동작 보존)
+                fun wakeFileFor(thr: Float, b: Float): String =
+                    if (standardSens) KwsModelConfig.KEYWORDS_FILE else KwsModelConfig.wakeFile(thr, b)
+                val kb = KwsModelManager.ensureKeywords(context, wakeWords, threshold, boost, wakeFileFor(threshold, boost))
+                // Per-keyword #threshold must match the global value on every switch.
+                if (!standardSens) {
+                    for (level in listOf(WakeRoom.MID, WakeRoom.TV, WakeRoom.LOUD)) {
+                        KwsModelManager.ensureKeywords(context, wakeWords, level.threshold, level.boost,
+                            KwsModelConfig.wakeFile(level.threshold, level.boost))
+                    }
+                    LogBus.add("KWS", "4단계 자동 시작 · 조용한 환경 0.080 / 중간 소음 0.100 / TV 수준 0.125 / 큰 소음 0.155(보정 2.0)")
+                }
                 if (kb.skipped.isNotEmpty()) {
                     LogBus.add("KWS", "모델 어휘로 바꿀 수 없어 건너뛴 호출어: " + kb.skipped.joinToString(", "))
                 }
                 fun spotterKeyFor(threads: Int): String =
-                    kb.lines.joinToString("|") + "#" + KwsModelConfig.formatThreshold(threshold) + "#" +
-                        String.format(Locale.US, "%.1f", boost) + "#" + threads
+                    kb.lines.joinToString("|") + "#" + wakeFileFor(threshold, boost) + "#" +
+                        KwsModelConfig.formatThreshold(threshold) + "#" +
+                        KwsModelConfig.formatBoost(boost) + "#" + threads
 
                 val dbGateEnabled = cfg.dbGateEnabled
                 val dbGateDeltaDb = cfg.dbGateDeltaDb
@@ -740,7 +752,7 @@ class SherpaKwsWakeEngine(
                 registerPowerReceiver()
                 plugged = isPlugged()
                 var eco = Settings.ecoActive(ecoMode, plugged)
-                var kws = ensureSpotter(spotterKeyFor(if (eco) ECO_NUM_THREADS else NUM_THREADS), threshold, boost, if (eco) ECO_NUM_THREADS else NUM_THREADS)
+                var kws = ensureSpotter(spotterKeyFor(if (eco) ECO_NUM_THREADS else NUM_THREADS), threshold, boost, if (eco) ECO_NUM_THREADS else NUM_THREADS, wakeFileFor(threshold, boost))
 
                 var st: OnlineStream = kws.createStream()
                 stream = st
@@ -968,9 +980,7 @@ class SherpaKwsWakeEngine(
                 var lastWakeAt = 0L
                 var lastRejectLogAt = 0L
                 var captureDisabled = false
-                // v3.6.18: 시끄러운 방(TV ON) 전환 상태 — 조용한 방(<150)에서는 항상 false 로 기존 동작 그대로
-                var noisyRoom = false
-                var noisyStreak = 0
+                val roomTracker = WakeRoomTracker()
 
                 // ── [마이크] 볼륨 헬스 상태 ──
                 val startedAt = SystemClock.elapsedRealtime()
@@ -1069,7 +1079,7 @@ class SherpaKwsWakeEngine(
                             // 무시
                         }
                         val threads = if (wantedEco) ECO_NUM_THREADS else NUM_THREADS
-                        kws = ensureSpotter(spotterKeyFor(threads), threshold, boost, threads)
+                        kws = ensureSpotter(spotterKeyFor(threads), threshold, boost, threads, wakeFileFor(threshold, boost))
                         st = kws.createStream()
                         stream = st
                         eco = wantedEco
@@ -1153,33 +1163,30 @@ class SherpaKwsWakeEngine(
                     val ambientNow = currentAmbientRms()
                     val dbNow = relativeDb(frameRms, ambientNow)
 
-                    // ── v3.6.18-empty-stop: 시끄러운 방(TV ON) 자동 호출 문턱 강화 ──
-                    // 조용한 방(배경<150)은 soft 2.4 · 0.080 그대로. 배경 학습 후 150 이상이 3초 지속되면
-                    // 호출어 문턱을 0.125 로 올리고(오탐 줄임), 135 이하로 5초 지속되면 0.080 으로 되돌린다(히스테리시스).
                     if (!standardSens) {
-                        val step = QuietWakePolicy.noisyRoomStep(noisyRoom, settled, ambientNow, noisyStreak)
-                        noisyStreak = step.streak
-                        if (step.switched) {
-                            noisyRoom = step.noisy
+                        if (roomTracker.step(settled, ambientNow)) {
                             val oldThreshold = threshold
-                            threshold = KwsModelConfig.thresholdForWakeSensitivity(wakeSens, sensitivity, noisyRoom)
+                            val oldBoost = boost
+                            threshold = roomTracker.room.threshold
+                            boost = roomTracker.room.boost
                             val threadsNow = if (eco) ECO_NUM_THREADS else NUM_THREADS
                             try {
                                 st.release()
                             } catch (t: Throwable) {
                                 // 무시
                             }
-                            kws = ensureSpotter(spotterKeyFor(threadsNow), threshold, boost, threadsNow)
+                            kws = ensureSpotter(spotterKeyFor(threadsNow), threshold, boost, threadsNow, wakeFileFor(threshold, boost))
                             st = kws.createStream()
                             stream = st
                             resetUtter()
                             LogBus.add(
                                 "KWS",
-                                (if (noisyRoom) "시끄러운 방(TV) 감지 — 호출어 문턱 " else "조용한 방 복귀 — 호출어 문턱 ") +
+                                roomTracker.room.label + " · 호출어 문턱 " +
                                     KwsModelConfig.formatThreshold(oldThreshold) + " → " +
                                     KwsModelConfig.formatThreshold(threshold) +
+                                    " · 보정 " + fmt1(oldBoost) + " → " + fmt1(boost) +
                                     " (배경 " + fmt1(ambientNow.toFloat()) + " · " +
-                                    KwsModelConfig.wakeSensitivityLabel(wakeSens) + ")"
+                                    "작은 목소리)"
                             )
                         }
                     }

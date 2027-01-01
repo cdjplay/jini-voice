@@ -565,7 +565,7 @@ class SettingsActivity : AppCompatActivity() {
         tvSensitivity.text = "민감도: " + String.format(Locale.US, "%.2f", sens) +
             (if (rbWakeKws.isChecked) {
                 if (wakeSens == Settings.WAKE_SENS_STANDARD) "  (전용 호출어 문턱값 " + String.format(Locale.US, "%.3f", KwsModelConfig.thresholdForSensitivity(sens)) + ")"
-                else "  (호출 감도: 작은 목소리 · 문턱값 " + String.format(Locale.US, "%.3f", KwsModelConfig.SOFT_THRESHOLD) + " · 가산점 " + String.format(Locale.US, "%.1f", KwsModelConfig.SOFT_KEYWORD_BOOST) + ")"
+                else "  (호출 감도: 작은 목소리 · 자동 4단계 0.080 / 0.100 / 0.125 / 0.155 · 가산점 " + String.format(Locale.US, "%.1f", KwsModelConfig.SOFT_KEYWORD_BOOST) + " · 큰 소음 " + String.format(Locale.US, "%.1f", KwsModelConfig.STANDARD_KEYWORD_BOOST) + ")"
             } else "")
         tvCooldown.text = "쿨다운: " + String.format(Locale.US, "%.1f", 1.0f + sbCooldown.progress * 0.5f) + "초"
         tvTtsRate.text = "TTS 속도: " + String.format(Locale.US, "%.1f", 0.5f + sbTtsRate.progress * 0.1f) + "배"
