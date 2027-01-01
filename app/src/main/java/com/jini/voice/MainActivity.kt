@@ -35,7 +35,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var logView: TextView
     private lateinit var logScroll: ScrollView
 
-    // v3.6.19-gpt-header: 메인 화면 상단 헤더 한 줄 인라인 'GPT' 스위치 — 설정 화면 카드는 없애고 여기 한 곳에만 둔다.
+    // v3.6.20-gpt-label: 히어로 카드 '음성 비서' 제목 옆 인라인 'GPT' 스위치 — 설정 화면 카드는 없애고 여기 한 곳에만 둔다.
     // 서버 연동은 8095 /voice/ai/config 그대로 (JiniClient.fetchGptConfig / saveGptConfig · GptConfigPolicy).
     private lateinit var swGptMain: SwitchCompat
     private var gptBusy = false
@@ -109,7 +109,7 @@ class MainActivity : AppCompatActivity() {
         logView = findViewById(R.id.logView)
         logScroll = findViewById(R.id.logScroll)
 
-        // v3.6.19-gpt-header: 상단 헤더 인라인 GPT 스위치 — 설명·상태줄·다시 불러오기 없이 스위치 하나만 쓴다
+        // v3.6.20-gpt-label: '음성 비서' 옆 인라인 GPT 스위치 — 설명·상태줄·다시 불러오기 없이 스위치 하나만 쓴다
         swGptMain = findViewById(R.id.swGptMain)
         swGptMain.setOnCheckedChangeListener { _, checked ->
             if (suppressGptMainToggle) return@setOnCheckedChangeListener
@@ -178,7 +178,7 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         renderState()
-        // v3.6.19-gpt-header: 화면을 열 때마다 서버의 GPT 사용 상태를 확인한다
+        // v3.6.19-gpt-header: 화면을 열 때마다 서버의 GPT 사용 상태를 확인한다 (v3.6.20-gpt-label: 스위치 위치만 '음성 비서' 옆으로 이동)
         loadGptConfigFromServer(auto = true)
     }
 
@@ -332,8 +332,8 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // ───────────────────────────── v3.6.19-gpt-header: 상단 헤더 인라인 GPT 스위치 (8095 서버) ─────────────────────────────
-    // v3.6.18 카드(설명·상태줄·'다시 불러오기')를 없애고 헤더 한 줄에 'GPT' 라벨 + 스위치만 둔다.
+    // ───────────────────────────── v3.6.20-gpt-label: '음성 비서' 옆 인라인 GPT 스위치 (8095 서버) ─────────────────────────────
+    // v3.6.18 카드(설명·상태줄·'다시 불러오기')를 없애고 '음성 비서' 제목 옆에 'GPT' 라벨 + 스위치만 둔다.
     // 서버 연동은 설정 화면에서 쓰던 것 그대로: JiniClient.fetchGptConfig / saveGptConfig 와
     // GptConfigPolicy.simpleUseOn · simplePatch · compareAfterSave · saveBlockedMessage.
     // 불러오기 전(gptLoaded=false)에는 저장하지 않는다 — 스위치를 되돌리고 짧은 토스트 + 서버 재확인 시도.

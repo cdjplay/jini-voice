@@ -22,6 +22,19 @@
 
 ---
 
+## v3.6.20-gpt-label 변경 (2027-01-01 · `versionCode 73`) — `GPT` 스위치를 `음성 비서` 제목 글자 바로 옆으로 이동
+
+> v3.6.19-gpt-header(`2b07ed7c`) 전체가 그대로 들어 있습니다. 8095/8096 서버 무변경. 앱 이름 · 패키지 ID `com.jini.voice` · 고정 서명(`3cb82c26…8ae0e8`) 그대로라 **덮어쓰기 설치**됩니다. 동작(Kotlin 로직)은 무변경이고 `GPT` 스위치의 **레이아웃 위치만** 옮겼습니다. 설정 화면에는 `GPT` 카드가 없습니다(메인 한 곳에만 존재).
+
+- **① `GPT` 스위치를 `음성 비서` 글자 바로 옆으로 (`activity_main.xml`)**
+  - 사용자 요청: `"그리고 gpt스위치는 음성비서 글자 옆으로 안되는거야?"`.
+  - v3.6.19에서 맨 위 헤더(`지니` … `설정`)에 있던 **`GPT` 라벨 + `SwitchCompat(swGptMain)`** 를 그대로 떼어 내어, 메인 히어로 카드 첫 줄의 **`음성 비서` 제목 바로 오른쪽**에 인라인으로 옮겼습니다. 같은 줄 오른쪽 끝에는 `대기 중` 상태 배지가 그대로 있습니다(사이에 빈 여백 `View` weight 1로 밀어 둠).
+  - `음성 비서` 제목은 `wrap_content`로 바꾸고, `GPT` 라벨은 어두운 히어로 배경(`hero_jini`) 위에서 보이도록 **흰색 15sp bold**, 스위치는 밝은 색(`app:thumbTint`/`app:trackTint` → `res/color/sw_gpt_thumb.xml` · `res/color/sw_gpt_track.xml`)으로 켜짐 = 민트 트랙(`#A3F0DE`) · 꺼짐 = 흰 손잡이 · 불러오기 전 잠금(`enabled=false`) = 흐린 색으로 보이게 했습니다.
+  - 설명 문구·상태줄·`다시 불러오기` 버튼 없음, id `swGptMain` 그대로, Kotlin 로직·문구 무변경. `onResume`마다 `GET /voice/ai/config` → 토글 시 `POST /voice/ai/config` → 재조회 확인 → 실패 롤백의 안전 로직도 v3.6.19 그대로입니다.
+- **② 버전 `3.6.20-gpt-label` / `versionCode 73`** — `app/build.gradle.kts` · `VoiceDiagnostic.kt`(APP_VERSION).
+- **검증**: JVM 단위시험 11종 **ALL PASS(총 1,732,437 checks)** — `VoiceDiagnosticTest` 380(앱 3.6.20-gpt-label) · `WhisperSttTest` 892 · `MicLifecycleTest` 598 · `OnlineSttTest` 99 · `WakeWordGuardTest` 478 · `EndCommandTest` 298 · `SimpleGptTest` 215 · `ChimeTest` 601 · `Wake114Test` 1,602,827 · `QuietWakePolicyTest` 125,153 · `TypedQuestionTest` 896 · 로컬 `kotlinc` 컴파일(MainActivity·SettingsActivity 포함 46파일 + 스텁) 오류 0 · `aapt2` 리소스 컴파일 OK · GitHub Actions `assembleDebug` · `apksigner verify`(고정 서명 3cb82c26…8ae0e8) · `zipalign` · dex `ToneGenerator`/`AudioTrack`/`TONE_PROP_BEEP`/`MODE_STATIC` 0건.
+- **미검증(실기기)**: 보조폰·S23+ 실설치·덮어쓰기, `음성 비서` 옆 `GPT` 라벨 + 스위치가 실제로 어떻게 보이는지(작은 화면·큰 글자 설정·세로/가로 회전), 실제 터치로 8095 적용/실패 롤백/토스트·불러오기 전 탭 시 재확인, 화면 회전·생명주기.
+
 ## v3.6.19-gpt-header 변경 (2027-01-01 · `versionCode 72`) — GPT 스위치를 메인 상단 헤더 한 줄로 옮기고 설정 화면 GPT 카드 제거
 
 > v3.6.18-empty-stop(`29df6593`) 전체가 그대로 들어 있습니다. 8095/8096 서버 무변경. 앱 이름 · 패키지 ID `com.jini.voice` · 고정 서명(`3cb82c26…8ae0e8`) 그대로라 **덮어쓰기 설치**됩니다. 빈 입력 `전송(대기)` 즉시 중단, TV 켜진 방 호출어 문턱 자동 강화, 외부 주소 자동 복구·현재 위치 같이 보내기, 음성 인식, TV 대응, 배터리 절약, `MediaPlayer` `.wav` 호출음(`ToneGenerator`/`AudioTrack`/`TONE_PROP_BEEP`/`MODE_STATIC` 0건), Whisper 힌트 보호, 마이크 수명주기, 타이핑 답변 TTS 스위치, 기존 설정/데이터는 **무변경**입니다. 매니페스트 무변경, 레이아웃은 아래 두 파일만 바뀝니다.

@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- v3.6.20-gpt-label: hero_jini(어두운 보라) 카드 위 '음성 비서' 옆 GPT 스위치 트랙 색 (켜짐 = '말하기' 버튼과 같은 민트 #A3F0DE) -->
+<selector xmlns:android="http://schemas.android.com/apk/res/android">
+    <item android:state_enabled="false" android:color="#33FFFFFF" />
+    <item android:state_checked="true" android:color="#A3F0DE" />
+    <item android:color="#4DFFFFFF" />
+</selector>
