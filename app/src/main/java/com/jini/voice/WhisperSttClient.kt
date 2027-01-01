@@ -25,6 +25,9 @@ import java.util.Locale
  *    구글 SpeechRecognizer(ko-KR) 로 대체하고, 그마저 네트워크 오류면 기존 오프라인 1.14 로 이어 간다.
  *  - v3.6.22-whisper-cooldown: 실패 결과에 HTTP 상태 코드([SttResult.httpCode])와 서버 Retry-After([SttResult.retryAfterMs])를
  *    담는다. VoiceService 는 429 / rate_limited 일 때만 [WhisperCooldownPolicy] 로 10분 쿨다운을 걸어 다음 대화부터 구글 STT 로 바로 듣는다.
+ *  - v3.6.23-stt-timeout-cooldown: 시간 초과 문구가 실제로 걸린 제한과 종류를 적는다 — 연결 단계면 `연결 시간 초과(5000ms)`,
+ *    연결 뒤 응답을 기다리다 걸리면 `응답 시간 초과(12000ms)`. (v3.6.22 까지는 둘 다 `시간 초과(12000ms)` 로 적어,
+ *    실사용 로그의 5초 만의 실패가 12초 제한처럼 보였다.) 타임아웃 값(연결 5초 · 응답 12초)은 그대로다.
  *  - v3.6.4-whisper-fix: 업로드 전에 [hasEnoughSpeech] 로 '진짜 말소리'인지 먼저 본다 — 호출 응답음 꼬리
  *    (1프레임 · 신호 0ms · 0.3초 10KB)나 배경 잡음 조각은 Whisper 로 보내지 않고 조용히 다시 듣는다.
  *  - v3.6.4-whisper-fix: 서버가 무음·환각 판정으로 돌려준 `no_speech: true` · 빈 텍스트는 오류가 아니라
@@ -77,6 +80,8 @@ object WhisperSttClient {
     /** 업로드 제한: 연결 5초 · 응답 12초 (timeoutMs 인자로 응답 제한을 바꾼다) */
     const val DEFAULT_TIMEOUT_MS = 12000
     const val CONNECT_TIMEOUT_MS = 5000
+    /** v3.6.23: 시간 초과 종류 판정 여유 (ms) — 응답 제한(limit)보다 이만큼 이상 먼저 끝나면 연결 단계 제한에 걸린 것으로 본다 */
+    const val TIMEOUT_EARLY_TOLERANCE_MS = 250
     /** Whisper 힌트 최대 글자 수 */
     const val HINT_MAX_CHARS = 160
     /** 무음 다듬기 여백 — 첫·마지막 음절 보호 (250ms = 4,000샘플) */
@@ -700,12 +705,15 @@ object WhisperSttClient {
             if (hint.isNotBlank()) "?hint=" + URLEncoder.encode(hint.trim(), "UTF-8") else ""
         var conn: HttpURLConnection? = null
         val startedAt = System.nanoTime()
+        val connectLimit = Math.min(limit, CONNECT_TIMEOUT_MS)
+        // v3.6.23: 연결이 끝났는지 — 시간 초과가 연결 단계(5000ms)인지 응답 단계(12000ms)인지 가르는 데 쓴다
+        var connected = false
         try {
             val c = URL(endpoint).openConnection() as HttpURLConnection
             conn = c
             c.instanceFollowRedirects = false
             c.requestMethod = "POST"
-            c.connectTimeout = Math.min(limit, CONNECT_TIMEOUT_MS)
+            c.connectTimeout = connectLimit
             c.readTimeout = limit
             c.doOutput = true
             c.setRequestProperty("Authorization", "Bearer " + tk)
@@ -713,6 +721,7 @@ object WhisperSttClient {
             c.setRequestProperty("Accept", "application/json")
             c.setFixedLengthStreamingMode(wavBytes.size)
             c.connect()
+            connected = true
             c.outputStream.use { out ->
                 out.write(wavBytes)
                 out.flush()
@@ -746,7 +755,9 @@ object WhisperSttClient {
             val lat = if (r.latencyMs > 0) r.latencyMs else elapsedMs
             return r.copy(latencyMs = lat, httpCode = code)
         } catch (e: SocketTimeoutException) {
-            return SttResult(false, error = "시간 초과(" + limit + "ms)")
+            // v3.6.23: 실제로 걸린 제한(연결 5000ms / 응답 12000ms)과 종류를 정확히 적는다 (값 자체는 그대로)
+            val elapsedMs = ((System.nanoTime() - startedAt) / 1_000_000L).toInt()
+            return SttResult(false, error = timeoutErrorText(connected, elapsedMs, connectLimit, limit))
         } catch (e: Exception) {
             val detail = (e.message ?: "").ifBlank { e.javaClass.simpleName }
             return SttResult(
@@ -792,6 +803,19 @@ object WhisperSttClient {
     internal fun normalizeBaseUrl(input: String): String {
         if (input.isEmpty()) return ""
         return if (input.startsWith("http://") || input.startsWith("https://")) input else "https://" + input
+    }
+
+    /**
+     * v3.6.23-stt-timeout-cooldown: SocketTimeoutException 이 실제로 어느 제한에 걸렸는지 정확히 적는다.
+     *  - 연결이 끝나지 않았거나([connected] false), 응답 제한([limitMs])보다 [TIMEOUT_EARLY_TOLERANCE_MS] 이상 먼저 끝났다
+     *    → "연결 시간 초과([connectMs]ms)" — 실사용 로그 13:02:53 · 13:03:30 · 13:03:49 (전송 뒤 꼭 5초 = connectTimeout 5000ms)
+     *  - 연결 뒤 응답을 기다리다 걸렸다 → "응답 시간 초과([limitMs]ms)"
+     *  - v3.6.22 까지는 둘 다 "시간 초과(" + limit + "ms)" 로 적어, 5초 만의 실패가 12초 제한처럼 보였다.
+     */
+    fun timeoutErrorText(connected: Boolean, elapsedMs: Int, connectMs: Int, limitMs: Int): String {
+        if (!connected) return "연결 시간 초과(" + connectMs + "ms)"
+        if (elapsedMs + TIMEOUT_EARLY_TOLERANCE_MS < limitMs) return "연결 시간 초과(" + connectMs + "ms)"
+        return "응답 시간 초과(" + limitMs + "ms)"
     }
 
     private fun squash(input: String?): String {

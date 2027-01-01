@@ -923,7 +923,7 @@ class VoiceService : Service() {
         //  (이번 대화의 구글 대체(whisperFallbackInTurn)는 쿨다운이 아니라 이번 대화 사정이므로 로그를 남기지 않는다)
         if (!whisperPath && Settings.whisperStt(this) && !whisperFallbackInTurn) {
             val leftMs = whisperCooldownLeftMs()
-            if (leftMs > 0L) LogBus.add("인식", WhisperCooldownPolicy.skipLog(leftMs))
+            if (leftMs > 0L) LogBus.add("인식", WhisperCooldownPolicy.skipLog(leftMs, Settings.whisperCooldownReason(this)))
         }
         // v3.6.22-whisper-cooldown: 쿨다운이 끝났으면(또는 비정상 값이면) 저장된 종료 시각을 지운다 — 다음 429 때 새로 기록
         if (whisperPath && Settings.whisperCooldownUntil(this) != 0L) Settings.clearWhisperCooldown(this)
@@ -1215,7 +1215,7 @@ class VoiceService : Service() {
                 // 들어오는 PCM 은 응답음 꼬리이므로 버린다. 이 프레임은 VAD·발화 근거·Whisper 입력 어디에도 들어가지 않는다.
                 var warmup = gate != null && !gate.isOpenAt(SystemClock.elapsedRealtime())
                 val warmFrame = if (warmup) ShortArray(WHISPER_WARMUP_FRAME_SAMPLES) else null
-                var discardedMs = 0
+                var discardedSamples = 0
                 if (gate != null && !warmup) {
                     LogBus.add("인식", "게이트가 이미 열려 있어 바로 Whisper 녹음 시작 · 세대=" + lease.generation)
                 }
@@ -1231,17 +1231,37 @@ class VoiceService : Service() {
                             }
                             throw IllegalStateException("Whisper 마이크 " + nw)
                         }
-                        discardedMs += nw * 1000 / WhisperSttClient.SAMPLE_RATE
-                        if (!gate.isOpenAt(SystemClock.elapsedRealtime())) {
+                        val nowWarm = SystemClock.elapsedRealtime()
+                        if (!gate.isOpenAt(nowWarm)) {
                             // 아직 응답음 구간 — 그대로 버린다
+                            discardedSamples += nw
                             continue
                         }
-                        // 게이트가 막 열렸다 — 이 경계 프레임(최대 20ms)도 응답음 꼬리와 겹칠 수 있어 버리고 다음 프레임부터 모은다
+                        // v3.6.23-stt-timeout-cooldown: 게이트가 이 프레임 도중에 열렸다 — 프레임을 통째로 버리지 않고
+                        //  '게이트가 열린 뒤' 부분(샘플 단위)만 남겨 실제 폐기를 '남은 응답음 + 꼬리 여유 60ms' 로 맞춘다
+                        //  (통째로 버리던 v3.6.21 은 꼬리 여유에 최대 20ms 가 더 붙어 첫 음절이 잘릴 수 있었다).
+                        val keep = FastListenPolicy.boundaryKeepSamples(nw, nowWarm, gate.openAtElapsed)
+                        discardedSamples += nw - keep
                         warmup = false
+                        val chimeMs = WakeChime.durationMs(WakeChime.normalizeOption(config.wakeChime))
                         LogBus.add(
                             "인식",
-                            "응답음 꼬리 " + discardedMs + "ms 버림 — 지금부터 Whisper 녹음 시작 · 세대=" + lease.generation
+                            FastListenPolicy.warmupDiscardLog(
+                                discardedSamples * 1000L / WhisperSttClient.SAMPLE_RATE,
+                                chimeMs,
+                                FastListenPolicy.WHISPER_CHIME_TAIL_GUARD_MS,
+                                keep * 1000L / WhisperSttClient.SAMPLE_RATE
+                            ) + " — 지금부터 Whisper 녹음 시작 · 세대=" + lease.generation
                         )
+                        if (keep > 0) {
+                            // 게이트가 열린 뒤의 꼬리 조각 — 버리지 않고 녹음 첫 부분으로 넣는다
+                            System.arraycopy(warmFrame, nw - keep, frame, 0, keep)
+                            System.arraycopy(frame, 0, pcm, total, keep)
+                            total += keep
+                            level.apply(frame, keep)
+                            val pseudoChars = if (end.voicedFrames > 0) 1 else 0
+                            if (end.feed(keep, level.lastRms, level.ambient, pseudoChars, false, level.floorRms)) break
+                        }
                         continue
                     }
                     val want = Math.min(frame.size, WhisperSttClient.MAX_SAMPLES - total)
@@ -1399,10 +1419,16 @@ class VoiceService : Service() {
             // v3.6.22-whisper-cooldown: 429(rate_limited) 때만 다음 대화부터 Whisper 를 건너뛰도록 쿨다운 종료 시각을 저장한다
             //  (빈 발화·짧은 잡음 거르기·시간 초과·연결 실패·404 등은 쿨다운을 걸지 않는다)
             //  서버의 속도 제한은 대화 사정과 무관하므로, 대화가 끊겨 아래 결과 처리를 건너뛰더라도 먼저 기록한다.
-            val cooldownUntil = if (WhisperCooldownPolicy.isRateLimitFailure(result.httpCode, result.error)) {
-                val until = WhisperCooldownPolicy.untilAfterFailure(System.currentTimeMillis(), result.retryAfterMs)
-                Settings.setWhisperCooldownUntil(this, until)
-                until
+            // v3.6.23-stt-timeout-cooldown: 연결 실패·시간 초과가 연속 2회면 3분 쿨다운(429 의 10분은 그대로).
+            //  성공하거나 네트워크 실패가 아닌 결과면 연속 카운터를 0으로 되돌린다.
+            val nowMs = System.currentTimeMillis()
+            val outcome = WhisperCooldownPolicy.afterFailure(
+                result.httpCode, result.error, result.retryAfterMs, Settings.whisperNetFailStreak(this), nowMs
+            )
+            Settings.setWhisperNetFailStreak(this, outcome.streak)
+            val cooldownUntil = if (WhisperCooldownPolicy.startsCooldown(outcome)) {
+                Settings.setWhisperCooldownUntil(this, outcome.cooldownUntilMs, outcome.reason)
+                outcome.cooldownUntilMs
             } else 0L
             // v3.6.10-anti-echo: Whisper 결과가 보낸 힌트의 메아리(부분 문자열/높은 일치율)이고 대비<26dB 면 환각
             //   (실사고 13:54:39: 대비 20.0dB · 200ms 잡음 → 힌트 100자 문장을 그대로 복창)
@@ -1433,7 +1459,11 @@ class VoiceService : Service() {
                     LogBus.add("인식", "Whisper 실패(" + result.error + ") → 구글 STT로 대체")
                     if (cooldownUntil > 0L) {
                         // v3.6.22-whisper-cooldown: 429 → 이 대화는 구글 대체로 이어 가고, 다음 "지니야" 호출부터는 쿨다운 동안 Whisper 를 건너뛴다
-                        LogBus.add("인식", WhisperCooldownPolicy.startLog(Math.max(0L, cooldownUntil - System.currentTimeMillis())))
+                        // v3.6.23-stt-timeout-cooldown: 시간 초과·연결 실패 2회 연속도 3분 쿨다운 (사유별 문구)
+                        LogBus.add("인식", WhisperCooldownPolicy.startLog(Math.max(0L, cooldownUntil - System.currentTimeMillis()), outcome.reason))
+                    } else if (outcome.reason.isEmpty() && WhisperCooldownPolicy.isNetworkFailure(result.httpCode, result.error) && outcome.streak > 0) {
+                        // v3.6.23: 아직 1회째 — 다음에 또 연결 실패면 3분 쿨다운이 걸린다는 것을 로그로 남긴다
+                        LogBus.add("인식", WhisperCooldownPolicy.streakLog(outcome.streak))
                     }
                     onWhisperFailed(gen)
                 }
@@ -1473,8 +1503,12 @@ class VoiceService : Service() {
         listeningActive = false
         whisperFallbackInTurn = true
         stopWhisperCapture()
-        LiveTranscriptBus.updatePartial("다시 말씀해 주세요", lastRmsLevel, lastDbLevel)
-        startSpeechRecognizer(gen)
+        // v3.6.23-stt-timeout-cooldown: Whisper 실패로 같은 턴에서 구글 STT 로 떨어질 때 — 지금 말을 해야 할지 헷갈리지 않게
+        //  '구글 인식으로 전환 중…' 을 짧게 보여 주고, 구글 인식이 실제로 열리면(onReadyForSpeech) 기존 '마이크 준비 중…' 로 돌아간다.
+        val takeoverStatus = OnlineSttPolicy.googlePreparingStatus(true)
+        setPhase(VoicePhase.PREPARING, takeoverStatus)
+        LiveTranscriptBus.updatePartial(takeoverStatus, lastRmsLevel, lastDbLevel)
+        startSpeechRecognizer(gen, 0, takeoverStatus)
     }
 
     /**
@@ -1482,7 +1516,7 @@ class VoiceService : Service() {
      * 시작음·TTS 는 마이크를 열기 전에 이미 끝난 상태다(시작음 누출 방지). QuietCommandAudio PCM 주입은 쓰지 않는다.
      * 결과는 Google STT 가 말이 끝나면 바로 돌려준다 — 1.14 CommandEnd 20초 상한 멈춤이 없다.
      */
-    private fun startSpeechRecognizer(gen: Int, attempt: Int = 0) {
+    private fun startSpeechRecognizer(gen: Int, attempt: Int = 0, preparingStatus: String = OnlineSttPolicy.googlePreparingStatus(false)) {
         if (!isTurnActive(gen)) return
         if (attempt == 0) destroyRecognizer()   // v3.6.3-whisper: Whisper 녹음이 남아 있으면 정리하고 마이크를 넘겨받는다
         // v3.6.11: 마이크 소유권 게이트 — 이전 경로(Whisper · 호출어 대기)의 AudioRecord.release 가 끝난 뒤에만 구글 인식을 시작한다.
@@ -1498,7 +1532,7 @@ class VoiceService : Service() {
                 main.postDelayed({
                     if (isTurnActive(gen)) {
                         listeningActive = false
-                        startSpeechRecognizer(gen, attempt + 1)
+                        startSpeechRecognizer(gen, attempt + 1, preparingStatus)
                     }
                 }, 50L)
                 return
@@ -1509,8 +1543,8 @@ class VoiceService : Service() {
             return
         }
         listenStart = SystemClock.elapsedRealtime()
-        setPhase(VoicePhase.PREPARING, "마이크 준비 중…")
-        LiveTranscriptBus.updatePartial("마이크 준비 중…", lastRmsLevel, lastDbLevel)
+        setPhase(VoicePhase.PREPARING, preparingStatus)
+        LiveTranscriptBus.updatePartial(preparingStatus, lastRmsLevel, lastDbLevel)
         val r = ensureRecognizer()
         if (r == null) {
             LogBus.add("인식", "이 폰에서 음성 인식(SpeechRecognizer)을 쓸 수 없어요. Google 앱과 마이크 권한을 확인해 주세요.")
@@ -1565,7 +1599,15 @@ class VoiceService : Service() {
     private fun onlineListener(gen: Int): RecognitionListener = object : RecognitionListener {
         private fun valid() = isTurnActive(gen) && listeningActive
         override fun onReadyForSpeech(params: Bundle?) {
-            if (valid()) LogBus.add("인식", "온라인 인식 준비 완료 · " + (SystemClock.elapsedRealtime() - listenStart) + "ms")
+            if (valid()) {
+                LogBus.add("인식", "온라인 인식 준비 완료 · " + (SystemClock.elapsedRealtime() - listenStart) + "ms")
+                // v3.6.23-stt-timeout-cooldown: 구글 인식이 실제로 열렸다 — '구글 인식으로 전환 중…' 이 남아 있으면 기존 '마이크 준비 중…' 로 되돌린다
+                if (phase == VoicePhase.PREPARING && AppState.statusText == OnlineSttPolicy.GOOGLE_TAKEOVER_STATUS) {
+                    val baseStatus = OnlineSttPolicy.googlePreparingStatus(false)
+                    setPhase(VoicePhase.PREPARING, baseStatus)
+                    LiveTranscriptBus.updatePartial(baseStatus, lastRmsLevel, lastDbLevel)
+                }
+            }
         }
         override fun onBeginningOfSpeech() {
             if (!valid()) return

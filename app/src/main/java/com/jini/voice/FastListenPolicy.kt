@@ -29,6 +29,18 @@ package com.jini.voice
  *
  *  응답음 꼬리 보호는 기존 필터(WhisperHintPolicy.isHintEcho · WhisperSttClient.evaluateSpeech 의 fadingTail ·
  *  WakeWordGuard.isIncompleteFragment 의 1글자 "아")와 함께 이중으로 남아 있다.
+ *
+ * v3.6.23-stt-timeout-cooldown (실사용 로그 2027-01-01 13:02:44~45 · 외부 주소 재시작 뒤):
+ *  - 로그에 `재생 완료 신호 없음 · 3번 딩동뎅 · 실제 시작 + 710ms → 완료로 처리` 뒤 `응답음 꼬리 800ms 버림` 이 찍혔다.
+ *    ① 800ms 는 완료 뒤에 버린 꼬리가 아니라 **응답음이 우는 동안(620ms) 미리 열어 둔 마이크에서 게이트가 열릴 때까지 버린 전체 시간**
+ *       (620 응답음 + 90 완료대체 여유 + 60 꼬리 여유 + 20 경계 프레임)이다 — 로그 문구를 [warmupDiscardLog] 로 바로잡았다.
+ *    ② 실제 MediaPlayer OnCompletion 은 시작 + 845ms(620ms 짜리 WAV) 에 왔다 — 재생 지연 225ms.
+ *       완료 대체가 시작 + 620 + 90 = 710ms 에 먼저 '완료'로 처리해 버려, 게이트가 실제 재생 종료보다 75ms 먼저 열렸고
+ *       녹음이 응답음 끝보다 ~55ms 빠르게 시작돼 **응답음 꼬리가 녹음에 섞였다** (첫 음절 잘림이 아니라 반대 방향).
+ *       → 완료 대체 시각 = 실제 시작 + WAV 길이 + **실측 재생 지연**([measurePlaybackOverheadMs] · 첫 측정 전엔 [DEFAULT_PLAYBACK_OVERHEAD_MS]) + 90ms.
+ *    ③ 게이트가 열린 경계 프레임을 통째로 버려 꼬리 여유 60ms 에 최대 20ms 가 더 붙던 것을 [boundaryKeepSamples] 로
+ *       게이트 이후 부분(샘플 단위)만 남긴다 — 실제 폐기는 '남은 응답음 + 60ms' 로 맞춰지고, 응답음 에코 차단은 그대로다
+ *       (꼬리 여유 60ms · WhisperHintPolicy.isHintEcho · evaluateSpeech fadingTail 유지).
  */
 object FastListenPolicy {
     /** Whisper 경로: 실제 재생 완료 뒤 버리는 꼬리 여유 (ms) — v3.6.4 의 220ms → 60ms */
@@ -39,6 +51,15 @@ object FastListenPolicy {
 
     /** 재생 완료 콜백이 오지 않을 때: 실제 재생 시작 + WAV 길이 + 이 값(ms)을 완료 시각으로 본다 */
     const val COMPLETION_FALLBACK_MARGIN_MS = 90L
+
+    /**
+     * v3.6.23: 완료 콜백이 아직 한 번도 오지 않았을 때 완료 대체에 쓰는 재생 지연 기본값 (ms).
+     *  실측(2027-01-01 13:02:44 · 3번 딩동뎅 620ms → 완료 845ms)에서 225ms 였다 → 보수적으로 250ms.
+     */
+    const val DEFAULT_PLAYBACK_OVERHEAD_MS = 250L
+
+    /** v3.6.23: 실측 재생 지연으로 인정하는 상한 (ms) — 이보다 큰 값(깨진 측정)은 쓰지 않는다 */
+    const val MAX_PLAYBACK_OVERHEAD_MS = 1000L
 
     /** 재생 요청 뒤 이 시간(ms) 안에 재생이 시작되지 않으면 재생을 취소하고 바로 듣는다 */
     const val START_TIMEOUT_MS = 1000L
@@ -74,15 +95,57 @@ object FastListenPolicy {
         WakeChime.durationMs(WakeChime.normalizeOption(chimeOption)).toLong()
 
     /**
-     * 완료 콜백이 오지 않을 때: 실제 재생 시작 시각 + 실제 WAV 길이 + [COMPLETION_FALLBACK_MARGIN_MS] 를 완료 시각으로 본다.
-     * (호출 시각이 아니라 MediaPlayer.start() 가 실제로 성공한 시각이 기준 — 재생이 늦게 시작되어도 어긋나지 않는다.)
+     * v3.6.23: 완료 콜백이 오지 않을 때: 실제 재생 시작 + WAV 길이 + 재생 지연 + [COMPLETION_FALLBACK_MARGIN_MS] 를 완료 시각으로 본다.
+     *  [playbackOverheadMs] 는 MediaPlayer 실측 재생 지연([measurePlaybackOverheadMs]) — 0(기본값)이면 v3.6.21 그대로
+     *  시작 + WAV 길이 + 90ms. [MAX_PLAYBACK_OVERHEAD_MS] 보다 큰 값은 잘라 쓴다.
      */
-    fun completionFallbackAt(playbackStartAtMs: Long, chimeOption: String): Long =
-        playbackStartAtMs + wavDurationMs(chimeOption) + COMPLETION_FALLBACK_MARGIN_MS
+    fun completionFallbackAt(playbackStartAtMs: Long, chimeOption: String, playbackOverheadMs: Long = 0L): Long =
+        playbackStartAtMs + wavDurationMs(chimeOption) +
+            playbackOverheadMs.coerceIn(0L, MAX_PLAYBACK_OVERHEAD_MS) + COMPLETION_FALLBACK_MARGIN_MS
 
     /** 완료 콜백 대신 실제 재생 시작 시각으로 계산한 PCM 수집 시작 시각 (완료 대체 + 꼬리 여유) */
-    fun listenAtFromFallback(whisperPath: Boolean, playbackStartAtMs: Long, chimeOption: String): Long =
-        listenAtFromCompletion(whisperPath, completionFallbackAt(playbackStartAtMs, chimeOption))
+    fun listenAtFromFallback(
+        whisperPath: Boolean,
+        playbackStartAtMs: Long,
+        chimeOption: String,
+        playbackOverheadMs: Long = 0L
+    ): Long = listenAtFromCompletion(whisperPath, completionFallbackAt(playbackStartAtMs, chimeOption, playbackOverheadMs))
+
+    // ── v3.6.23-stt-timeout-cooldown: 실제 재생 경과 기준 완료 대체 + 경계 프레임 보정 ──
+    /**
+     * MediaPlayer 실제 재생 완료 경과(ms) − WAV 길이 = '재생 지연'. 음수(먼저 끝남)는 0.
+     *  실사용 로그: 딩동뎅 620ms 인데 OnCompletion 이 시작 + 845ms → 225ms.
+     */
+    fun measurePlaybackOverheadMs(chimeMs: Int, completedElapsedMs: Long): Long =
+        Math.max(0L, completedElapsedMs - chimeMs.toLong())
+
+    /**
+     * 완료 대체에 쓸 재생 지연 — 실측값이 없으면(-1 이하) [DEFAULT_PLAYBACK_OVERHEAD_MS], 있으면 0~[MAX_PLAYBACK_OVERHEAD_MS].
+     * 실측값이 있으면 완료 대체가 실제 재생 종료보다 먼저 끼어들어 게이트가 응답음 도중에 열리는 일이 없앤다.
+     */
+    fun playbackOverheadForFallback(measuredMs: Long): Long =
+        if (measuredMs < 0L) DEFAULT_PLAYBACK_OVERHEAD_MS else measuredMs.coerceIn(0L, MAX_PLAYBACK_OVERHEAD_MS)
+
+    /**
+     * v3.6.23: 워밍업(응답음이 우는 동안 미리 연 마이크)에서 게이트가 열린 경계 프레임 중 '게이트가 열린 뒤' 부분의 샘플 수.
+     *  - 프레임을 통째로 버리면 꼬리 여유(60ms)에 최대 20ms 가 더 붙어 첫 음절이 잘릴 수 있다 → 게이트 이후 샘플만 남긴다.
+     *  - [nowElapsed] 가 [gateOpenAtElapsed] 이하(아직 안 열림) → 0 · 게이트가 열린 지 프레임 길이만큼 지났으면 프레임 전체.
+     */
+    fun boundaryKeepSamples(frameSamples: Int, nowElapsed: Long, gateOpenAtElapsed: Long, sampleRate: Int = 16000): Int {
+        if (frameSamples <= 0) return 0
+        val overMs = nowElapsed - gateOpenAtElapsed
+        if (overMs <= 0L) return 0
+        val keep = (overMs * sampleRate / 1000L).toInt()
+        return keep.coerceIn(0, frameSamples)
+    }
+
+    /**
+     * v3.6.23: 워밍업에서 버린 양 로그 — [discardedMs] 에는 응답음 재생 자체([chimeMs])가 포함된다(꼬리만 버린 것이 아니다).
+     *  실사용 로그의 "응답음 꼬리 800ms 버림" 이 완료 뒤 꼬리를 800ms 버린 것처럼 보이지 않게 정확히 적는다.
+     */
+    fun warmupDiscardLog(discardedMs: Long, chimeMs: Int, guardMs: Long, keptBoundaryMs: Long = 0L): String =
+        "응답음 구간 " + discardedMs + "ms 버림 (응답음 " + chimeMs + "ms 재생 포함 · 재생 끝 + " + guardMs + "ms 꼬리 여유" +
+            (if (keptBoundaryMs > 0L) " · 경계 " + keptBoundaryMs + "ms 유지" else "") + ")"
 
     /** 재생 시작 감시 마감 — 이 시각까지 재생이 시작되지 않으면 재생을 취소하고 바로 듣는다 */
     fun startTimeoutAt(playCallAtMs: Long): Long = playCallAtMs + START_TIMEOUT_MS

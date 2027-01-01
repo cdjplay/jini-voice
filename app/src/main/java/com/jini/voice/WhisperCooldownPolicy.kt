@@ -21,6 +21,16 @@ import java.util.Locale
  *  - 시계가 뒤로 가거나 저장 값이 비정상으로 먼 미래(남은 시간 > 30분)면 무시한다([remainingMs]).
  *  - 429 / rate_limited 일 때만 쿨다운을 건다 — 빈 발화 · 짧은 잡음 거르기 · 일시적 연결 끊김(시간 초과 · 연결 실패)·
  *    no_speech · 404/401 등은 건드리지 않는다 ([isRateLimitFailure]).
+ *
+ * v3.6.23-stt-timeout-cooldown: 무료 Groq Whisper 가 아니라 **연결 단계**에서 막힐 때(외부 DuckDNS 주소 · 시간 초과/연결 실패)도
+ *  같은 대화가 매번 5초를 멈추지 않게 한다.
+ *  - 실사용 로그(2027-01-01 13:02:37 재시작 · 외부 주소): `Whisper 실패(시간 초과(12000ms))` 가 13:02:53 · 13:03:30 · 13:03:49
+ *    세 번 연속 — 실제로는 connectTimeout 5000ms 에 걸린 것을 12000ms 로 잘못 적고 있었다(WhisperSttClient.timeoutErrorText 수정).
+ *  - 429 / rate_limited 10분 쿨다운([COOLDOWN_MS])은 그대로 두고,
+ *    **연결 실패·시간 초과**([isNetworkFailure])가 **연속 2회**([NETWORK_FAILURE_THRESHOLD])면 **3분**([NETWORK_COOLDOWN_MS]) 쿨다운을 건다.
+ *  - 빈 발화 · no_speech · 404/401/5xx 같은 HTTP 응답 · 레이트 리밋은 세지 않는다.
+ *  - 성공하거나(또는 네트워크 실패가 아닌 결과) 설정을 OFF→ON 하면 연속 카운터를 0으로 되돌린다.
+ *  - 쿨다운 사유(REASON_RATE_LIMIT / REASON_NETWORK)를 따로 저장해 로그 문구를 구분한다.
  */
 object WhisperCooldownPolicy {
     /** 기본 쿨다운 — 10분 */
@@ -36,6 +46,20 @@ object WhisperCooldownPolicy {
     /** Retry-After 없음/해석 불가 표시 */
     const val NO_RETRY_AFTER_MS = -1L
 
+    // ── v3.6.23-stt-timeout-cooldown: 시간 초과·연결 실패 2회 연속 → 3분 쿨다운 ──
+    /** 시간 초과·연결 실패가 이 횟수만큼 연속이면 쿨다운을 건다 */
+    const val NETWORK_FAILURE_THRESHOLD = 2
+    /** 시간 초과·연결 실패 연속 시 쿨다운 길이 — 3분 (429 의 10분과 별개) */
+    const val NETWORK_COOLDOWN_MS = 180_000L
+    /** 연속 시간 초과·연결 실패 횟수 저장 키 (값: 정수 문자열 · 없으면 0) */
+    const val NET_PREF_KEY = "whisper_net_fail_streak"
+    /** 쿨다운 사유 저장 키 ("rate_limit" · "network" · 없으면 "") */
+    const val REASON_PREF_KEY = "whisper_cooldown_reason"
+    /** 429 / rate_limited 로 인한 10분 쿨다운 사유 */
+    const val REASON_RATE_LIMIT = "rate_limit"
+    /** 시간 초과·연결 실패 연속 2회로 인한 3분 쿨다운 사유 */
+    const val REASON_NETWORK = "network"
+
     /** 오류 문구 안의 '429' — 1429 · 4290 처럼 다른 숫자의 일부는 걸리지 않게 앞뒤가 숫자가 아닌 것만 */
     private val HTTP_429 = Regex("(^|[^0-9])429([^0-9]|$)")
 
@@ -50,6 +74,60 @@ object WhisperCooldownPolicy {
         val e = error.lowercase(Locale.US)
         if (e.contains("rate_limited")) return true
         return HTTP_429.containsMatchIn(e)
+    }
+
+    /**
+     * v3.6.23-stt-timeout-cooldown: Whisper 실패가 **응답을 받지 못한 연결 실패·시간 초과**인가 — 연속 카운터에 세는 대상.
+     *  - httpCode 가 0(HTTP 응답 없음)이고 오류 문구가 "연결 시간 초과(" · "응답 시간 초과(" · "시간 초과("(v3.6.22 이전 문구) · "연결 실패 " 일 때만 true.
+     *  - 429/rate_limited · HTTP 404/401/413/5xx · no_speech · 빈 텍스트 · 빈 응답/JSON 아님 · 토큰/주소 없음 · WAV 비어 있음은 false.
+     *  - 429 는 10분 쿨다운([isRateLimitFailure])이 따로 맡는다.
+     */
+    fun isNetworkFailure(httpCode: Int, error: String): Boolean {
+        if (httpCode != 0) return false
+        val e = error.trim()
+        if (e.isEmpty() || isRateLimitFailure(httpCode, e)) return false
+        return e.startsWith("연결 시간 초과") || e.startsWith("응답 시간 초과") ||
+            e.startsWith("시간 초과") || e.startsWith("연결 실패")
+    }
+
+    /**
+     * 한 번의 Whisper 결과(uploadWav)를 다음 상태로 바꾼 결과.
+     *  - [streak]: 저장할 연속 시간 초과·연결 실패 횟수 (0 = 리셋 · 최대 [NETWORK_FAILURE_THRESHOLD])
+     *  - [cooldownUntilMs]: 이번 결과로 새로 걸 쿨다운 종료 시각 (0 = 새 쿨다운 없음)
+     *  - [reason]: 새 쿨다운의 사유 ([REASON_RATE_LIMIT] · [REASON_NETWORK] · 없으면 "")
+     */
+    data class FailureOutcome(val streak: Int, val cooldownUntilMs: Long, val reason: String)
+
+    /** 이번 결과로 새 쿨다운을 거는가 */
+    fun startsCooldown(outcome: FailureOutcome): Boolean = outcome.cooldownUntilMs > 0L
+
+    /**
+     * v3.6.23-stt-timeout-cooldown: Whisper 결과 하나를 반영한 다음 상태.
+     *  - 429 / rate_limited → 연속 카운터 0 · 10분([COOLDOWN_MS], Retry-After 1~30분) 쿨다운 · 사유 REASON_RATE_LIMIT (v3.6.22 그대로)
+     *  - 연결 실패·시간 초과 → 연속 카운터 +1 · 2회째([NETWORK_FAILURE_THRESHOLD])에 3분([NETWORK_COOLDOWN_MS]) 쿨다운 · 사유 REASON_NETWORK.
+     *    쿨다운을 건 뒤에도 카운터는 2로 남는다 — 성공이나 설정 OFF→ON 전까지는 한 번만 더 실패해도 다시 3분 쿨다운(5초 멈춤을 한 번으로 줄임).
+     *  - 그 밖(성공 · no_speech · 빈 텍스트 · HTTP 404/401/413/5xx · 빈 응답/JSON 아님 · 토큰/주소 없음) → 연속 카운터 0 · 새 쿨다운 없음.
+     */
+    fun afterFailure(
+        httpCode: Int,
+        error: String,
+        retryAfterMs: Long,
+        prevNetStreak: Int,
+        nowMs: Long
+    ): FailureOutcome {
+        if (isRateLimitFailure(httpCode, error)) {
+            return FailureOutcome(0, untilAfterFailure(nowMs, retryAfterMs), REASON_RATE_LIMIT)
+        }
+        if (isNetworkFailure(httpCode, error)) {
+            val prev = if (prevNetStreak < 0) 0 else prevNetStreak
+            val streak = prev + 1
+            return if (streak >= NETWORK_FAILURE_THRESHOLD) {
+                FailureOutcome(NETWORK_FAILURE_THRESHOLD, nowMs + NETWORK_COOLDOWN_MS, REASON_NETWORK)
+            } else {
+                FailureOutcome(streak, 0L, "")
+            }
+        }
+        return FailureOutcome(0, 0L, "")
     }
 
     /**
@@ -119,11 +197,22 @@ object WhisperCooldownPolicy {
     fun usesWhisper(whisperStt: Boolean, fallbackInTurn: Boolean, untilMs: Long, nowMs: Long): Boolean =
         whisperStt && !fallbackInTurn && !isActive(untilMs, nowMs)
 
-    /** 진단 로그 — 쿨다운 때문에 Whisper 를 건너뛰고 구글 STT 로 바로 시작할 때 (한 줄) */
-    fun skipLog(remainingMs: Long): String =
-        "Whisper 속도 제한 쿨다운 중 (남은 약 " + remainingMinutes(remainingMs) + "분) → 구글 STT로 바로 시작"
+    /** 진단 로그 — 쿨다운 때문에 Whisper 를 건너뛰고 구글 STT 로 바로 시작할 때 (한 줄) · [reason] 으로 429/시간 초과 문구를 가른다 */
+    fun skipLog(remainingMs: Long, reason: String = REASON_RATE_LIMIT): String =
+        (if (reason == REASON_NETWORK) "Whisper 시간 초과·연결 실패 쿨다운 중 (남은 약 " else "Whisper 속도 제한 쿨다운 중 (남은 약 ") +
+            remainingMinutes(remainingMs) + "분) → 구글 STT로 바로 시작"
 
-    /** 진단 로그 — 429 를 받아 쿨다운을 시작할 때 (한 줄) */
-    fun startLog(cooldownMs: Long): String =
-        "Whisper 속도 제한(429) — " + remainingMinutes(cooldownMs) + "분 쿨다운 시작 · 다음 호출부터 구글 STT로 바로 듣습니다"
+    /** 진단 로그 — 429 또는 시간 초과·연결 실패 2회 연속으로 쿨다운을 시작할 때 (한 줄) */
+    fun startLog(cooldownMs: Long, reason: String = REASON_RATE_LIMIT): String =
+        if (reason == REASON_NETWORK) {
+            "Whisper 시간 초과·연결 실패 " + NETWORK_FAILURE_THRESHOLD + "회 연속 — " + remainingMinutes(cooldownMs) +
+                "분 쿨다운 시작 · 다음 호출부터 구글 STT로 바로 듣습니다"
+        } else {
+            "Whisper 속도 제한(429) — " + remainingMinutes(cooldownMs) + "분 쿨다운 시작 · 다음 호출부터 구글 STT로 바로 듣습니다"
+        }
+
+    /** 진단 로그 — 시간 초과·연결 실패가 1회 쌓였을 때(아직 쿨다운 전) 다음을 안내 (한 줄) */
+    fun streakLog(streak: Int): String =
+        "Whisper 시간 초과·연결 실패 " + streak + "/" + NETWORK_FAILURE_THRESHOLD + "회 연속 — 한 번 더 실패하면 " +
+            remainingMinutes(NETWORK_COOLDOWN_MS) + "분 쿨다운"
 }

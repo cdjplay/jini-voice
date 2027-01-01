@@ -435,7 +435,11 @@ object Settings {
     fun setWhisperStt(context: Context, value: Boolean) {
         sp(context).edit().putBoolean("whisper_stt", value).apply()
         // v3.6.22-whisper-cooldown: 설정에서 Whisper 를 다시 켜면(끄기 → 켜기) 429 쿨다운을 지워 바로 다시 시도하게 한다
-        if (value) clearWhisperCooldown(context)
+        // v3.6.23-stt-timeout-cooldown: 시간 초과·연결 실패 연속 카운터도 함께 지운다 (끄기 → 켜기 = 수동 재시도)
+        if (value) {
+            clearWhisperCooldown(context)
+            setWhisperNetFailStreak(context, 0)
+        }
     }
 
     // ── v3.6.22-whisper-cooldown: Whisper 429(rate_limited) 쿨다운 종료 시각 (벽시계 epoch ms · 없으면 0) ──
@@ -448,14 +452,38 @@ object Settings {
         (sp(context).getString(WhisperCooldownPolicy.PREF_KEY, "") ?: "").trim().toLongOrNull()?.coerceAtLeast(0L)
             ?: WhisperCooldownPolicy.DEFAULT_UNTIL_MS
 
-    fun setWhisperCooldownUntil(context: Context, untilMs: Long) {
+    fun setWhisperCooldownUntil(context: Context, untilMs: Long, reason: String = WhisperCooldownPolicy.REASON_RATE_LIMIT) {
         if (untilMs <= 0L) clearWhisperCooldown(context)
-        else sp(context).edit().putString(WhisperCooldownPolicy.PREF_KEY, untilMs.toString()).apply()
+        else sp(context).edit()
+            .putString(WhisperCooldownPolicy.PREF_KEY, untilMs.toString())
+            .putString(WhisperCooldownPolicy.REASON_PREF_KEY, reason)
+            .apply()
     }
 
     fun clearWhisperCooldown(context: Context) {
-        sp(context).edit().remove(WhisperCooldownPolicy.PREF_KEY).apply()
+        sp(context).edit()
+            .remove(WhisperCooldownPolicy.PREF_KEY)
+            .remove(WhisperCooldownPolicy.REASON_PREF_KEY)
+            .apply()
     }
+
+    // ── v3.6.23-stt-timeout-cooldown: 시간 초과·연결 실패 연속 횟수 + 쿨다운 사유 (SharedPreferences 유지) ──
+    /**
+     * Whisper 시간 초과·연결 실패가 연속으로 몇 번 났는지. 없음·깨진 값·음수 → 0.
+     * 쿨다운을 건 뒤에도 [WhisperCooldownPolicy.NETWORK_FAILURE_THRESHOLD] 로 남아, 성공하거나 설정을 OFF→ON 하기 전에는
+     * 한 번만 더 실패해도 다시 3분 쿨다운이 걸린다.
+     */
+    fun whisperNetFailStreak(context: Context): Int =
+        (sp(context).getString(WhisperCooldownPolicy.NET_PREF_KEY, "") ?: "").trim().toIntOrNull()?.coerceAtLeast(0) ?: 0
+
+    fun setWhisperNetFailStreak(context: Context, streak: Int) {
+        if (streak <= 0) sp(context).edit().remove(WhisperCooldownPolicy.NET_PREF_KEY).apply()
+        else sp(context).edit().putString(WhisperCooldownPolicy.NET_PREF_KEY, streak.toString()).apply()
+    }
+
+    /** 걸려 있는 쿨다운의 사유 ([WhisperCooldownPolicy.REASON_RATE_LIMIT] · REASON_NETWORK · 없으면 "") */
+    fun whisperCooldownReason(context: Context): String =
+        (sp(context).getString(WhisperCooldownPolicy.REASON_PREF_KEY, "") ?: "").trim()
 
     /**
      * v3.6.15-typing-tts: 타이핑 답변을 TTS 로 읽어 줄지 — 기본 켜짐(true).

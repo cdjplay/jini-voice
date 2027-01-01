@@ -13,6 +13,11 @@ package com.jini.voice
  *     [micOpenDelayMs] · [whisperMicOpenDelayMs] 는 v3.6.20 까지의 고정 지연 기록과 TTS 뒤 여유 계산용으로 남아 있다.)
  *  - 온라인 인식이 네트워크 오류(ERROR_NETWORK · ERROR_NETWORK_TIMEOUT · ERROR_SERVER)로 실패하면
  *    오프라인 모델이 있을 때만 1.14 캡처로 이번 대화를 대신 이어 간다.
+ *
+ * v3.6.23-stt-timeout-cooldown: Whisper 실패로 같은 턴에서 구글 STT 로 떨어질 때의 준비 상태 문구.
+ *  - Whisper가 실패해 구글 SpeechRecognizer 로 넘어가는 동안에는 [GOOGLE_TAKEOVER_STATUS]("구글 인식으로 전환 중…")를
+ *    짧게 보여 주고, 구글 인식이 실제로 열리면(onReadyForSpeech) 기존 [GOOGLE_PREPARING_STATUS]("마이크 준비 중…") 로 돌아간다.
+ *  - 사용자가 "지금 말을 해야 하나?" 하고 헷갈리지 않게 하기 위한 것이고, 일반 구글 경로(처음부터 구글)는 문구가 그대로다.
  */
 object OnlineSttPolicy {
     /** 기본값 — 온라인 음성인식(구글) 사용 */
@@ -30,6 +35,19 @@ object OnlineSttPolicy {
     /** 설정 화면 스위치 이름·설명 (한 줄) */
     const val SWITCH_LABEL = "온라인 음성인식 (권장)"
     const val SWITCH_NOTE = "고유명사·명령어 인식이 더 정확해요 (인터넷 필요)"
+
+    // ── v3.6.23-stt-timeout-cooldown: Whisper 실패 → 구글 STT 전환 상태 문구 ──
+    /** 구글 SpeechRecognizer 를 여는 동안 보여 주는 기존 상태 문구 */
+    const val GOOGLE_PREPARING_STATUS = "마이크 준비 중…"
+    /** Whisper 실패로 같은 턴에서 구글 STT 로 넘어가는 동안 잠시 보여 주는 상태 문구 */
+    const val GOOGLE_TAKEOVER_STATUS = "구글 인식으로 전환 중…"
+
+    /**
+     * v3.6.23: 구글 SpeechRecognizer 준비 중 상태 문구 —
+     * Whisper 실패로 떨어지는 경우([fromWhisperFailure] true)만 "구글 인식으로 전환 중…", 그 외는 기존 "마이크 준비 중…".
+     */
+    fun googlePreparingStatus(fromWhisperFailure: Boolean): String =
+        if (fromWhisperFailure) GOOGLE_TAKEOVER_STATUS else GOOGLE_PREPARING_STATUS
 
     /** 본문 인식을 온라인 SpeechRecognizer(구글)로 할지 — 설정값 그대로 */
     fun useOnlineStt(onlineStt: Boolean): Boolean = onlineStt

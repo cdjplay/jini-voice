@@ -22,6 +22,30 @@
 
 ---
 
+## v3.6.23-stt-timeout-cooldown 변경 (2027-01-01 · `versionCode 76`) — Whisper 시간 초과·연결 실패 2회 연속 3분 쿨다운 · 응답음 꼬리 버림 보정 · 구글 전환 문구
+
+> v3.6.22-whisper-cooldown(`f6639317`) 전체가 그대로 들어 있습니다. 8095/8096 서버 무변경. 앱 이름 · 패키지 ID `com.jini.voice` · 고정 서명(`3cb82c26…8ae0e8`) 그대로라 **덮어쓰기 설치**됩니다. 레이아웃·리소스·매니페스트 무변경, 429 10분 쿨다운 · 빠른 첫 듣기(`FastListenPolicy` · 응답음 실제 재생 완료 뒤 Whisper 60ms/구글 100ms · 끄기 0ms 즉시 · 응답음이 우는 동안 마이크 미리 열기) · GPT 스위치 위치(v3.6.20) · 빈 입력 중단(v3.6.18) · TV 문턱 강화(v3.6.18) · URL 자동 복구·위치 전송(v3.6.17) · Whisper 힌트 보호(`isHintEcho`) · `evaluateSpeech`(꼬리·저대비 다중 판정·짧은 발화) · 1글자 `"아"` 조각 차단 · `MediaPlayer` `.wav` 호출음(`ToneGenerator`/`AudioTrack`/`TONE_PROP_BEEP`/`MODE_STATIC` 0건) · 마이크 수명주기 그대로입니다.
+
+- **① 문제 (실사용 로그 2027-01-01 13:02:37 서비스 재시작 · 외부 DuckDNS 주소)**
+  - 429 10분 쿨다운은 정상 동작(`12:45:01` 429 → 이후 구글 STT 직행)했지만, 재시작 뒤 **외부 주소** 상태에서 `Whisper 실패(시간 초과(12000ms)) → 구글 STT로 대체` 가 세 번 연속(전송 `13:02:48`→실패 `13:02:53` · `13:03:25`→`13:03:30` · `13:03:44`→`13:03:49`) 났습니다.
+  - 세 번 모두 **전송 뒤 꼭 5초** — 실제로는 `connectTimeout = min(12000, 5000) = 5000ms` 에 걸린 **연결 시간 초과**인데, v3.6.22 는 `SocketTimeoutException` 을 모두 `시간 초과(12000ms)`(응답 제한 값)로 적었습니다. 시간 초과·연결 실패는 429 쿨다운 대상이 아니라서 매 호출마다 녹음 2.3초 + 전송 대기 5초 = 7초씩 멈춘 뒤 구글 STT 로 넘어갔습니다.
+  - 같은 로그의 `응답음 꼬리 800ms 버림` 은 **완료 뒤에 꼬리를 800ms 버린 것이 아니었습니다** — 응답음이 우는 동안(3번 딩동뎅 620ms) 미리 열어 둔 마이크에서 게이트가 열릴 때까지 버린 전체 시간(응답음 620 + 완료대체 여유 90 + 꼬리 여유 60 + 경계 프레임 20)이었고, 실제로는 반대로 MediaPlayer `OnCompletion` 이 시작 + 845ms 에 왔는데 완료 대체(710ms)가 먼저 '완료'로 처리해 게이트가 응답음이 아직 울리는 중에 열렸습니다(녹음이 응답음 끝보다 약 55ms 빨리 시작 → 응답음 꼬리가 녹음에 섞임).
+- **② 시간 초과·연결 실패 2회 연속 → 3분 쿨다운 (`WhisperCooldownPolicy.kt` · `WhisperSttClient.kt` · `Settings.kt` · `VoiceService.kt`)**
+  - 429 / rate_limited **10분 쿨다운은 그대로** 두고, **연결 실패·시간 초과**(빈 발화 · `no_speech` · 404/401/413/5xx · 빈 응답 · 토큰/주소 없음 제외)가 **연속 2회**(`NETWORK_FAILURE_THRESHOLD = 2`) 나면 **3분(180,000ms) 쿨다운**(`NETWORK_COOLDOWN_MS`)을 겁니다. 그동안 다음 "지니야" 호출부터는 Whisper 녹음·전송 없이 구글 STT 로 바로 듣습니다(v3.6.22 와 같은 경로).
+  - 연속 카운터(`whisper_net_fail_streak`)와 쿨다운 사유(`whisper_cooldown_reason` = `rate_limit` / `network`)를 SharedPreferences 에 남겨 **서비스가 재시작해도 유지**합니다. **성공하거나**(또는 네트워크 실패가 아닌 결과) **설정에서 Whisper 를 끄기 → 켜기** 하면 연속 카운터 · 쿨다운 · 사유를 모두 초기화합니다.
+  - 쿨다운을 건 뒤에도 카운터는 2로 남습니다 — 성공하기 전에는 한 번만 더 실패해도 다시 3분 쿨다운이라, 연결이 계속 안 될 때 5초 멈춤이 호출마다가 아니라 3분에 한 번으로 줄어듭니다. 3분이 지나면 다음 대화부터 자동으로 Whisper 를 다시 시도합니다.
+  - 로그: `[인식] Whisper 실패(연결 시간 초과(5000ms)) → 구글 STT로 대체` · 1회째 `[인식] Whisper 시간 초과·연결 실패 1/2회 연속 — 한 번 더 실패하면 3분 쿨다운` · 2회째 `[인식] Whisper 시간 초과·연결 실패 2회 연속 — 3분 쿨다운 시작 · 다음 호출부터 구글 STT로 바로 듣습니다` · 쿨다운 중 `[인식] Whisper 시간 초과·연결 실패 쿨다운 중 (남은 약 3분) → 구글 STT로 바로 시작`. 429 문구(`Whisper 속도 제한(429) — 10분 쿨다운 시작 …`)는 그대로입니다.
+  - `WhisperSttClient.timeoutErrorText(connected, elapsedMs, connectMs, limitMs)`: 연결이 끝나지 않았거나 응답 제한보다 250ms 이상 먼저 끝나면 **`연결 시간 초과(5000ms)`**, 연결 뒤 응답을 기다리다 걸리면 **`응답 시간 초과(12000ms)`**. 제한 값 자체(연결 5초 · 응답 12초)는 늘리지 않았습니다.
+- **③ 응답음 꼬리 버림 보정 (`FastListenPolicy.kt` · `WakeChimePlayer.kt` · `VoiceService.kt`)**
+  - **완료 대체가 실제 재생 경과를 따르게**: `WakeChimePlayer` 가 `OnCompletion` 이 올 때마다 재생 지연(`실제 경과 − WAV 길이`, 실측 225ms)을 기억해 완료 대체 시각 = 실제 시작 + WAV 길이 + **재생 지연** + 90ms 로 계산합니다(실측 전 기본 250ms `DEFAULT_PLAYBACK_OVERHEAD_MS` · 상한 1000ms `MAX_PLAYBACK_OVERHEAD_MS`). `OnCompletion` 이 정상으로 오면 예전처럼 먼저 도착해 달라지는 것이 없고, 콜백이 오지 않을 때만 쓰이던 대체가 응답음 도중에 끼어들지 않습니다.
+  - **경계 프레임 과잉 폐기 제거**: 워밍업(20ms 프레임)에서 게이트가 열린 프레임을 통째로 버리던 것을 `boundaryKeepSamples()` 로 **게이트가 열린 뒤 부분(샘플 단위)** 만 남깁니다. 실제 폐기는 '남은 응답음 + 꼬리 여유 60ms' 로 맞춰지고(최대 20ms 덜 버림 → 첫 음절 보호), 꼬리 여유 60ms · `isHintEcho` · `evaluateSpeech` 의 `fadingTail` 차단은 그대로입니다.
+  - 버린 양 로그를 정확히: `[인식] 응답음 구간 800ms 버림 (응답음 620ms 재생 포함 · 재생 끝 + 60ms 꼬리 여유 · 경계 10ms 유지) — 지금부터 Whisper 녹음 시작 · 세대=2`.
+- **④ 구글 STT 전환 안내 문구 (`OnlineSttPolicy.kt` · `VoiceService.kt`)**
+  - Whisper 실패로 같은 턴에서 구글 STT 로 떨어지는 동안 상태를 **`구글 인식으로 전환 중…`** 으로 보여 주고, 구글 인식이 실제로 열리면(`onReadyForSpeech`) 기존 **`마이크 준비 중…`** 로 돌아갑니다. 일반 구글 경로(처음부터 구글)는 문구가 그대로입니다.
+- **⑤ 버전 `3.6.23-stt-timeout-cooldown` / `versionCode 76`** — `app/build.gradle.kts` · `VoiceDiagnostic.kt`(APP_VERSION).
+- **검증**: JVM 단위시험 11종 **ALL PASS(총 1,732,922 checks)** — `WhisperSttTest` 1,131(v3.6.23 17부 126 checks: 시간 초과 문구 종류 판정 · 연결 실패/시간 초과 판정과 제외 대상 · 연속 1회 미쿨다운 → 2회 3분 쿨다운 · 성공 시 리셋 · 429 10분 유지 · `no_speech` 미카운트 · 로그 문구 · 실제 `uploadWav` 응답 시간 초과/연결 실패/연결 시간 초과 왕복 · 실사용 로그 시나리오) · `TypedQuestionTest` 977(14부 53 checks: 실제 `Settings.kt` 연속 카운터·쿨다운 사유 저장 · 새 Context 유지 · 끄기→켜기 초기화 · 다른 설정 독립) · `ChimeTest` 755(9부 62 checks: 실측 재생 지연 · 완료 대체 250/1000ms 경계 · 경계 프레임 유지 경계 · 로그 문구) · `OnlineSttTest` 110(5부 11 checks: 전환 문구) · `VoiceDiagnosticTest` 380(앱 3.6.23-stt-timeout-cooldown) · `MicLifecycleTest` 598 · `WakeWordGuardTest` 478 · `EndCommandTest` 298 · `SimpleGptTest` 215 · `Wake114Test` 1,602,827 · `QuietWakePolicyTest` 125,153 · 로컬 `kotlinc` 컴파일(47파일 + 스텁) 오류 0(경고 26 = v3.6.22와 동일) · `aapt2` 리소스 컴파일 OK · GitHub Actions `assembleDebug` · `apksigner verify`(고정 서명 3cb82c26…8ae0e8) · `zipalign` · dex `ToneGenerator`/`AudioTrack`/`TONE_PROP_BEEP`/`MODE_STATIC` 0건.
+- **미검증(실기기)**: 보조폰·S23+ 실설치·덮어쓰기, 외부 DuckDNS 주소에서 실제 연결 시간 초과 2회 → 3분 쿨다운 체감(단위시험은 정책 계산과 로컬 시간 초과/연결 실패 왕복만), 실제 `MediaPlayer` `OnCompletion` 지연 실측과 완료 대체, 경계 프레임 유지(최대 20ms)가 첫 음절에 주는 체감 차이, 전환 문구 표시, 화면 회전·생명주기.
+
 ## v3.6.22-whisper-cooldown 변경 (2027-01-01 · `versionCode 75`) — Whisper 429(무료 한도) 10분 쿨다운: 다음 호출부터 구글 STT 로 바로 듣기
 
 > v3.6.21-fast-listen(`5e4864de`) 전체가 그대로 들어 있습니다. 8095/8096 서버 무변경. 앱 이름 · 패키지 ID `com.jini.voice` · 고정 서명(`3cb82c26…8ae0e8`) 그대로라 **덮어쓰기 설치**됩니다. 레이아웃·리소스·매니페스트 무변경, 빠른 첫 듣기(`FastListenPolicy` · 응답음 실제 재생 완료 뒤 Whisper 60ms/구글 100ms · 끄기 0ms 즉시 · 응답음이 우는 동안 마이크 미리 열기) · GPT 스위치 위치(v3.6.20) · 빈 입력 중단(v3.6.18) · TV 문턱 강화(v3.6.18) · URL 자동 복구·위치 전송(v3.6.17) · Whisper 힌트 보호(`isHintEcho`) · `evaluateSpeech`(꼬리·저대비 다중 판정·짧은 발화) · 1글자 `"아"` 조각 차단 · `MediaPlayer` `.wav` 호출음(`ToneGenerator`/`AudioTrack`/`TONE_PROP_BEEP`/`MODE_STATIC` 0건) · 마이크 수명주기 그대로입니다.

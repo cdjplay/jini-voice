@@ -39,6 +39,13 @@ import java.util.concurrent.atomic.AtomicInteger
  *   - [cancel] (대화 종료·새 재생 요청)은 완료로 부르지 않는다 — 부르는 쪽 세대 검사가 이미 그 턴을 버렸다.
  *   - 재생 시작 감시: play() 뒤 [FastListenPolicy.START_TIMEOUT_MS] 안에 MediaPlayer.start() 가 성공하지 못하면
  *     재생을 취소하고 오류·완료를 알린다 (마이크가 영영 닫혀 있지 않게).
+ *
+ *  v3.6.23-stt-timeout-cooldown: 완료 대체가 실제 재생 종료보다 먼저 끼어들지 않게 한다.
+ *   - 실사용 로그(2027-01-01 13:02:44): 3번 딩동뎅 WAV 620ms 인데 OnCompletion 은 실제 시작 + 845ms 에 왔다 — 재생 지연 225ms.
+ *     고정 여유 90ms 만 더한 완료 대체(710ms)가 먼저 '완료'로 처리해, 게이트가 응답음이 아직 울리는 중(845ms)에 열렸다.
+ *   - 이제 OnCompletion 이 올 때마다 재생 지연(실제 경과 − WAV 길이)을 기억해(measuredOverheadMs) 완료 대체 시각에 더한다.
+ *     실측 전에는 [FastListenPolicy.DEFAULT_PLAYBACK_OVERHEAD_MS] 250ms · 상한 [FastListenPolicy.MAX_PLAYBACK_OVERHEAD_MS] 1000ms.
+ *     (OnCompletion 이 정상으로 오는 경우에는 먼저 도착하므로 예전과 달라지는 것이 없다)
  */
 object WakeChimePlayer {
     private const val TAG = "WakeChimePlayer"
@@ -55,6 +62,10 @@ object WakeChimePlayer {
 
     private var player: MediaPlayer? = null
     private var releaseTask: Runnable? = null
+
+    /** v3.6.23-stt-timeout-cooldown: 마지막으로 실측한 MediaPlayer 재생 지연(완료 경과 − WAV 길이 · ms) — 아직 없으면 -1 */
+    @Volatile
+    private var measuredOverheadMs: Long = -1L
 
     /**
      * v3.6.21-fast-listen: 한 번의 재생 요청 상태.
@@ -162,7 +173,10 @@ object WakeChimePlayer {
             return
         }
         mp.setOnCompletionListener {
-            LogBus.add("응답음", "재생 완료 · " + req.label + " · " + (SystemClock.elapsedRealtime() - req.startedAtMs) + "ms")
+            val elapsedMs = SystemClock.elapsedRealtime() - req.startedAtMs
+            LogBus.add("응답음", "재생 완료 · " + req.label + " · " + elapsedMs + "ms")
+            // v3.6.23-stt-timeout-cooldown: 실제 재생 경과 − WAV 길이 = 재생 지연을 기억한다 (완료 대체가 실제 종료보다 먼저 끼어들지 않게)
+            measuredOverheadMs = FastListenPolicy.measurePlaybackOverheadMs(req.durationMs, elapsedMs)
             completeIfCurrent(req)
             releaseIfGeneration(req.gen)
         }
@@ -184,7 +198,13 @@ object WakeChimePlayer {
         req.startedAtMs = SystemClock.elapsedRealtime()
         LogBus.add("응답음", "재생 · " + req.label + " · " + req.durationMs + "ms · 볼륨 " + req.volume + " · MediaPlayer")
         // v3.6.21-fast-listen: 완료 콜백이 오지 않으면 실제 재생 시작 + 실제 WAV 길이 + 짧은 여유를 완료로 본다
-        val fallbackDelay = FastListenPolicy.completionFallbackAt(req.startedAtMs, req.option) - req.startedAtMs
+        // v3.6.23-stt-timeout-cooldown: 실측 재생 지연(OnCompletion 경과 − WAV 길이)을 더해 — 완료 대체가 실제 재생 종료보다 먼저
+        //  '완료'로 처리해 응답음 꼬리가 녹음(인식)에 섞이던 것을 막는다 (실측 전 기본값 250ms · 상한 1000ms).
+        val fallbackDelay = FastListenPolicy.completionFallbackAt(
+            req.startedAtMs,
+            req.option,
+            FastListenPolicy.playbackOverheadForFallback(measuredOverheadMs)
+        ) - req.startedAtMs
         main.postDelayed({
             if (generation.get() == req.gen && !req.completed.get()) {
                 LogBus.add("응답음", "재생 완료 신호 없음 · " + req.label + " · 실제 시작 + " + fallbackDelay + "ms → 완료로 처리")
