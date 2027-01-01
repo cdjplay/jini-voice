@@ -65,19 +65,23 @@ object KwsModelConfig {
 
     /**
      * v3.6.28: 단계별 호출어 파일 이름 — threshold 와 boost 를 모두 반영해 서로 덮어쓰지 않게 한다.
-     *  - 기본(작은 목소리 0.080 · 2.4): 기존 keywords.txt
-     *  - 작은 목소리 0.100 / 0.125: keywords-soft-0.100.txt / keywords-soft-0.125.txt
+     * v3.6.29: TV 수준도 보정 2.0(STANDARD_KEYWORD_BOOST)으로 통일 — 키워드 파일은 keywords-tv-0.125-b2.0.txt 로 분리한다
+     *          (soft 기본 0.080/2.4 가 쓰는 keywords.txt 와 겹치지 않게).
+     *  - 기본(작은 목소리 0.080 · 2.4): keywords.txt
+     *  - 작은 목소리 0.100: keywords-soft-0.100.txt
+     *  - TV 수준 0.125 · 보정 2.0: keywords-tv-0.125-b2.0.txt
      *  - 큰 소음 0.155 · 보정 2.0: keywords-loud-0.155-b2.0.txt
-     *  - 기존 감도(2.0) 기본 0.125: keywords.txt (v3.6.26 그대로)
+     *  - 기존 감도(standard)는 문턱값과 무관하게 keywords.txt 고정 (엔진 wakeFileFor 가 직접 KEYWORDS_FILE 을 준다)
      *  - 그 밖의 조합: keywords-b<boost>-<threshold>.txt (충돌 방지)
      */
     fun wakeFile(threshold: Float, boost: Float): String = when {
         boost == SOFT_KEYWORD_BOOST ->
             if (threshold == SOFT_THRESHOLD) KEYWORDS_FILE
             else "keywords-soft-" + formatThreshold(threshold) + ".txt"
+        boost == STANDARD_KEYWORD_BOOST && threshold == SOFT_NOISY_THRESHOLD ->
+            "keywords-tv-" + formatThreshold(threshold) + "-b" + formatBoost(boost) + ".txt"
         boost == STANDARD_KEYWORD_BOOST && threshold == SOFT_LOUD_THRESHOLD ->
             "keywords-loud-" + formatThreshold(threshold) + "-b" + formatBoost(boost) + ".txt"
-        boost == STANDARD_KEYWORD_BOOST && threshold == STANDARD_DEFAULT_THRESHOLD -> KEYWORDS_FILE
         else -> "keywords-b" + formatBoost(boost) + "-" + formatThreshold(threshold) + ".txt"
     }
 
@@ -120,35 +124,66 @@ object KwsModelConfig {
 }
 
 // v3.6.28: 4단계 자동 전환 — 단계마다 문턱값과 가산점(boost)을 함께 바꾼다.
+// v3.6.29-wake-tight: TV 수준 boost 2.4 → 2.0 통일 (큰 소음과 같은 STANDARD_KEYWORD_BOOST) · 전환 히스테리시스 강화.
 // Each frame represents 100 ms. A direct jump does not require two hold periods.
 enum class WakeRoom(val label: String, val threshold: Float, val boost: Float) {
     QUIET("조용한 환경", KwsModelConfig.SOFT_THRESHOLD, KwsModelConfig.SOFT_KEYWORD_BOOST),
     MID("중간 소음", KwsModelConfig.SOFT_MID_THRESHOLD, KwsModelConfig.SOFT_KEYWORD_BOOST),
-    TV("TV 수준", KwsModelConfig.SOFT_NOISY_THRESHOLD, KwsModelConfig.SOFT_KEYWORD_BOOST),
+    TV("TV 수준", KwsModelConfig.SOFT_NOISY_THRESHOLD, KwsModelConfig.STANDARD_KEYWORD_BOOST),
     LOUD("큰 소음", KwsModelConfig.SOFT_LOUD_THRESHOLD, KwsModelConfig.STANDARD_KEYWORD_BOOST)
 }
 
+/**
+ * v3.6.29-wake-tight 방 전환 추적기.
+ *  - 진입(상승) 경계: MID ≥130.0 · TV ≥150.0 · LOUD ≥250.0
+ *  - 유지(하강) 경계 — 그 방에 머무는 동안에만 적용: MID >122.0 · TV >140.0 · LOUD >230.0
+ *      · v3.6.28 은 MID 유지 조건이 `room != QUIET && rms > 125` 라서 LOUD/TV 에서 배경이 125~130 으로 내려가면
+ *        먼저 MID 로 한 번 내려섰다가 다시 QUIET 으로 내려가 재로드(3.9초)를 두 번 했다(실로그 08:05:08 → 08:05:19).
+ *      · 이제 하강 유지 경계는 "지금 그 방일 때"만 쓰므로 LOUD/TV → 130 미만은 곧바로 QUIET 직행(재로드 1회 절약).
+ *      · 하강 여유를 MID 122 / TV 140 / LOUD 230 으로 넓혀 경계 근처 잡음으로 인한 왕복 전환을 줄인다.
+ *  - 유지 프레임: 상승 30프레임(3초) · 하강 60프레임(6초 · v3.6.28 50프레임에서 강화) · 크게 변하면 한 번에 이동.
+ *  - TV/큰 소음 잠금(lockedNoisy): TV 또는 LOUD 방에 머무는 동안에는 순간 배경이 150 미만으로 내려가도
+ *    조용한 방 완화를 열지 않는다(QuietWakePolicy roomLockedNoisy).
+ */
 class WakeRoomTracker {
+    companion object {
+        /** 진입(상승) 경계 — v3.6.28 그대로 */
+        const val MID_ENTER_RMS = 130.0
+        const val TV_ENTER_RMS = 150.0
+        const val LOUD_ENTER_RMS = 250.0
+        /** 유지(하강) 경계 — 자기 방에 머무는 동안만 적용 (v3.6.29: 여유 확대 122 · 140 · 230) */
+        const val MID_EXIT_RMS = 122.0
+        const val TV_EXIT_RMS = 140.0
+        const val LOUD_EXIT_RMS = 230.0
+        /** 상승 유지 프레임 (0.1초 × 30 = 3초) — v3.6.28 그대로 */
+        const val ASCENT_HOLD_FRAMES = 30
+        /** 하강 유지 프레임 (0.1초 × 60 = 6초 · v3.6.28 은 50 = 5초) */
+        const val DESCENT_HOLD_FRAMES = 60
+    }
+
     var room = WakeRoom.QUIET
         private set
     private var pending = room
     private var count = 0
 
+    /** v3.6.29: 이 방에 머무는 동안 조용한 방 완화·자동 통과를 닫아야 하는가 (TV · LOUD) */
+    val lockedNoisy: Boolean get() = room == WakeRoom.TV || room == WakeRoom.LOUD
+
     fun step(settled: Boolean, rms: Double): Boolean {
         val target = when {
             !settled -> WakeRoom.QUIET
-            rms >= 250.0 -> WakeRoom.LOUD
-            room == WakeRoom.LOUD && rms > 235.0 -> WakeRoom.LOUD
-            rms >= 150.0 -> WakeRoom.TV
-            room == WakeRoom.TV && rms > 145.0 -> WakeRoom.TV
-            rms >= 130.0 -> WakeRoom.MID
-            room != WakeRoom.QUIET && rms > 125.0 -> WakeRoom.MID
+            rms >= LOUD_ENTER_RMS -> WakeRoom.LOUD
+            room == WakeRoom.LOUD && rms > LOUD_EXIT_RMS -> WakeRoom.LOUD
+            rms >= TV_ENTER_RMS -> WakeRoom.TV
+            room == WakeRoom.TV && rms > TV_EXIT_RMS -> WakeRoom.TV
+            rms >= MID_ENTER_RMS -> WakeRoom.MID
+            room == WakeRoom.MID && rms > MID_EXIT_RMS -> WakeRoom.MID
             else -> WakeRoom.QUIET
         }
         if (target != pending || target == room) count = 0
         pending = target
         if (target == room) return false
-        val hold = if (target > room) 30 else 50
+        val hold = if (target > room) ASCENT_HOLD_FRAMES else DESCENT_HOLD_FRAMES
         if (settled && ++count < hold) return false
         room = target
         count = 0

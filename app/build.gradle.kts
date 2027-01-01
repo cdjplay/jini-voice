@@ -49,8 +49,8 @@ android {
         applicationId = "com.jini.voice"
         minSdk = 26
         targetSdk = 34
-        versionCode = 81
-        versionName = "3.6.28-wake-loud"
+        versionCode = 82
+        versionName = "3.6.29-wake-tight"
 
         // 갤럭시 S10+(arm64) + 구형 32비트 기기까지 커버하되 APK 용량은 줄입니다.
         ndk {

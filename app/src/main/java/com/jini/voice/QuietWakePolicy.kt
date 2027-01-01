@@ -16,7 +16,14 @@ package com.jini.voice
  *      2) 발화 프레임에만 최대 [QUIET_BOOST_MAX](4배) 소프트 게인 + 피크 클리핑 방지 상한.
  *      3) 최소 발화 RMS(adaptiveMinRms: 100+2·amb → 80+amb) · dB 게이트(설정값 − [QUIET_DB_RELIEF]dB) ·
  *         피크 하한(max(60, amb×2), 최대 400) 을 f 만큼 완만하게 낮춘다.
- *  - 5초 배경 학습 전(settled=false)과 매우 조용한 방(amb < 50) 자동 통과는 기존 그대로.
+ *  - 5초 배경 학습 전(settled=false)은 기존 그대로.
+ *
+ * v3.6.29-wake-tight (2027-01-02 실로그 08:21:51 · 08:20:31):
+ *  1) 매우 조용한 방(amb < 50) 자동 통과에 물리 바닥을 둔다 — 발화 RMS ≥ 280 이고 피크 ≥ 900 이어야 통과한다.
+ *     실로그 08:21:51: 발화=229 · 피크=790 · 배경=43 이 "조용한 방 자동 통과" 로 통과해 구글 STT 무음 오류 7 이 3연속 났다.
+ *  2) TV/큰 소음 잠금(roomLockedNoisy) — 현재 방이 TV 또는 LOUD 이면 순간 배경이 150 미만(또는 50 미만)으로
+ *     내려가도 조용한 방 완화(dB −2.0dB · 게임 ≤4배 · 정규화 바닥 낮춤)와 자동 통과를 절대 열지 않는다.
+ *     실로그 08:20:28 TV 수준 전환 3초 뒤 08:20:31 배경=124 로 내려가자 +4.5dB 완화가 열린 것을 막는다.
  */
 object QuietWakePolicy {
     /** 최근 5초 배경 추적 창 (0.1초 프레임 50개) */
@@ -57,6 +64,12 @@ object QuietWakePolicy {
     const val MIN_SPEECH_FLOOR_RMS = 12.0
     /** 조용한 방 발화 판정: 배경 RMS × 1.8 이상 (v3.2.1 quietSpeech 그대로) */
     const val SPEECH_OVER_AMBIENT = 1.8
+
+    // ── v3.6.29-wake-tight: 매우 조용한 방(amb < 50) 물리 바닥 — 자동 통과 구멍 차단 ──
+    /** 매우 조용한 방 자동 통과에도 요구하는 최소 발화 RMS (08:21:51 실로그 발화=229 차단 · 실제 작은 호출은 이보다 훨씬 큼) */
+    const val VERY_QUIET_MIN_UTTER_RMS = 280.0
+    /** 매우 조용한 방 자동 통과에도 요구하는 최소 피크 (08:21:51 실로그 피크=790 차단) */
+    const val VERY_QUIET_MIN_PEAK = 900
 
     /** 배경 RMS 가 조용한 방 구간(정책 완화 적용)인가 */
     fun isQuietZone(ambient: Double): Boolean = ambient < QUIET_ROOM_RMS
@@ -117,6 +130,16 @@ object QuietWakePolicy {
         return (QUIET_ROOM_RMS - ambient) / (QUIET_ROOM_RMS - QUIET_FULL_RMS)
     }
 
+    /**
+     * v3.6.29: 실제로 적용하는 완화 계수.
+     *  - 배경 5초 학습 전(settled=false)이거나 TV/큰 소음 잠금(roomLockedNoisy=true)이면 0.0 — 완화 없음.
+     *  - 잠금 상태에서는 순간 배경이 150 미만으로 내려가도 dB 완화·소프트 게인·정규화 바닥 낮춤을 모두 닫는다.
+     */
+    fun effectiveQuietFactor(ambient: Double, settled: Boolean, roomLockedNoisy: Boolean = false): Double {
+        if (!settled || roomLockedNoisy) return 0.0
+        return quietFactor(ambient)
+    }
+
     /** v3.5.0 최소 발화 RMS (100 + 2×amb) */
     fun baseMinRms(ambient: Double): Int = 100 + 2 * ambient.toInt()
 
@@ -128,9 +151,9 @@ object QuietWakePolicy {
      *  amb 100 → 179, 127 → 207, 140 → 300, 150 이상 → 100+2·amb (v3.5.0 그대로)
      *  settled=false(배경 5초 학습 전)는 v3.5.0 값(100+2·amb) 그대로.
      */
-    fun adaptiveMinRms(ambient: Double, settled: Boolean = true): Int {
+    fun adaptiveMinRms(ambient: Double, settled: Boolean = true, roomLockedNoisy: Boolean = false): Int {
         val base = baseMinRms(ambient)
-        val f = if (settled) quietFactor(ambient) else 0.0
+        val f = effectiveQuietFactor(ambient, settled, roomLockedNoisy)
         if (f <= 0.0) return base
         val quiet = quietMinRms(ambient)
         return Math.round(base + (quiet - base) * f).toInt()
@@ -160,10 +183,10 @@ object QuietWakePolicy {
         if (!settled) 180
         else Math.max(60, (ambient * 2.0).toInt()).coerceAtMost(MIN_PEAK)
 
-    /** 배경 RMS 에 따른 최소 피크 하한 — 완화 계수만큼 보간 */
-    fun peakFloor(ambient: Double, settled: Boolean): Int {
+    /** 배경 RMS 에 따른 최소 피크 하한 — 완화 계수만큼 보간 (v3.6.29: 잠금이면 완화 없음) */
+    fun peakFloor(ambient: Double, settled: Boolean, roomLockedNoisy: Boolean = false): Int {
         val base = basePeakFloor(ambient, settled)
-        val f = if (settled) quietFactor(ambient) else 0.0
+        val f = effectiveQuietFactor(ambient, settled, roomLockedNoisy)
         if (f <= 0.0) return base
         val quiet = quietPeakFloor(ambient, settled)
         return Math.round(base + (quiet - base) * f).toInt()
@@ -175,8 +198,8 @@ object QuietWakePolicy {
      *  - v3.5.1 조용한 방: max(6800, framePeak) — 배경 기준선을 f 만큼 덜어 낸다.
      *    (배경 100 인 방에서도 작은 발화가 6800 기준으로 정규화되어 모델에 들어간다)
      */
-    fun inputDivisor(ambientBefore: Double, framePeak: Int, settled: Boolean): Double {
-        val f = if (settled) quietFactor(ambientBefore) else 0.0
+    fun inputDivisor(ambientBefore: Double, framePeak: Int, settled: Boolean, roomLockedNoisy: Boolean = false): Double {
+        val f = effectiveQuietFactor(ambientBefore, settled, roomLockedNoisy)
         val noiseScale = ambientBefore.toInt() * NOISY_AMBIENT_SCALE * (1.0 - f)
         val raw = maxOf(NOISY_INPUT_FLOOR, framePeak.toDouble(), noiseScale)
         return raw.coerceAtMost(MAX_DIVISOR)
@@ -188,8 +211,8 @@ object QuietWakePolicy {
      *  - 정규화 RMS 가 QUIET_NORMALIZE_RMS(0.09) 가 되는 배수 (1.0 ~ 1+3×f 배)
      *  - 시끄러운 방·학습 전·조용한 배경 프레임은 1.0 (증폭 없음)
      */
-    fun targetGain(ambientBefore: Double, frameRms: Double, divisor: Double, settled: Boolean): Double {
-        if (!settled) return 1.0
+    fun targetGain(ambientBefore: Double, frameRms: Double, divisor: Double, settled: Boolean, roomLockedNoisy: Boolean = false): Double {
+        if (!settled || roomLockedNoisy) return 1.0
         val f = quietFactor(ambientBefore)
         if (f <= 0.0) return 1.0
         if (frameRms < Math.max(MIN_SPEECH_FLOOR_RMS, ambientBefore * SPEECH_OVER_AMBIENT)) return 1.0
@@ -210,22 +233,34 @@ object QuietWakePolicy {
 
     /** 호출 판정 결과 */
     data class GateDecision(
+        /** 완화 계수가 실제로 열렸는가 (f > 0) — 엔진 로그 "조용한 방 완화" 표시용 */
         val quietZone: Boolean,
+        /** 매우 조용한 방(amb < 50)인가 — 물리 바닥(발화 ≥280 · 피크 ≥900) 적용 대상 */
         val veryQuiet: Boolean,
         val factor: Double,
         val minRms: Int,
         val effectiveDeltaDb: Float,
+        /** 최종 피크 하한 — veryQuiet 이면 900 이상 */
         val peakFloor: Int,
         val levelOk: Boolean,
         val peakOk: Boolean,
-        val pass: Boolean
+        val pass: Boolean,
+        /** v3.6.29: TV/큰 소음 잠금 상태로 판정했는가 */
+        val roomLockedNoisy: Boolean = false,
+        /** v3.6.29: 매우 조용한 방 자동 통과가 실제로 통과했는가 (잠금 아님 + 물리 바닥 충족) */
+        val quietAutoPass: Boolean = false,
+        /** v3.6.29: 매우 조용한 방 물리 바닥 충족 여부 (veryQuiet 이 아니면 항상 true) */
+        val floorOk: Boolean = true,
+        /** v3.6.29: 배경은 조용한 구간(<150)인데 잠금 때문에 완화가 닫혔는가 — 로그·시험용 */
+        val lockBlockedRelief: Boolean = false
     )
 
     /**
      * 호출 후보 판정.
      *  - 시끄러운 방(amb ≥ 150)은 v3.5.0 과 동일: dB 게이트 설정값 그대로 · adaptiveMinRms=100+2amb · MIN_PEAK=400
      *  - 조용한 방(amb < 150): 완화 계수만큼 dB 게이트·최소 발화 RMS·피크 하한을 낮춘다.
-     *  - 매우 조용한 방(amb < 50): dB 게이트 자동 통과 (v3.2.1~ 그대로)
+     *  - 매우 조용한 방(amb < 50): dB 게이트 없이 자동 통과하되 v3.6.29 물리 바닥(발화 ≥280 · 피크 ≥900)을 요구한다.
+     *  - roomLockedNoisy=true (v3.6.29 TV/큰 소음 잠금): 완화 계수 0 · 자동 통과 없음 — 순간 배경이 내려가도 완화가 열리지 않는다.
      */
     fun decide(
         utterRms: Double,
@@ -235,19 +270,30 @@ object QuietWakePolicy {
         userDeltaDb: Float,
         minDeltaDb: Float,
         settled: Boolean,
-        cooldownOk: Boolean
+        cooldownOk: Boolean,
+        roomLockedNoisy: Boolean = false
     ): GateDecision {
-        val quietZone = isQuietZone(amb)
+        val rawQuietZone = isQuietZone(amb)
         val veryQuiet = isVeryQuiet(amb)
-        val f = if (settled) quietFactor(amb) else 0.0
-        val minRms = adaptiveMinRms(amb, settled)
+        val f = effectiveQuietFactor(amb, settled, roomLockedNoisy)
+        val minRms = adaptiveMinRms(amb, settled, roomLockedNoisy)
         val effectiveDelta = if (f > 0.0) quietDbGateDelta(userDeltaDb, minDeltaDb, f) else userDeltaDb
         val deltaDb = relativeDb(utterRms, amb)
-        val levelOk = !dbGateEnabled || veryQuiet || (utterRms >= minRms.toDouble() && deltaDb >= effectiveDelta)
-        val pFloor = peakFloor(amb, settled)
+        // v3.6.29: 매우 조용한 방 물리 바닥 — amb < 50 이면 자동 통과라도 발화 ≥280 · 피크 ≥900 이어야 한다
+        val floorOk = !veryQuiet || (utterRms >= VERY_QUIET_MIN_UTTER_RMS && peak >= VERY_QUIET_MIN_PEAK)
+        val quietAutoPass = veryQuiet && !roomLockedNoisy && floorOk
+        val levelOk = when {
+            quietAutoPass -> true
+            veryQuiet -> utterRms >= VERY_QUIET_MIN_UTTER_RMS &&
+                (!roomLockedNoisy || !dbGateEnabled || deltaDb >= effectiveDelta)
+            !dbGateEnabled -> true
+            else -> utterRms >= minRms.toDouble() && deltaDb >= effectiveDelta
+        }
+        val baseFloor = peakFloor(amb, settled, roomLockedNoisy)
+        val pFloor = if (veryQuiet) maxOf(baseFloor, VERY_QUIET_MIN_PEAK) else baseFloor
         val peakOk = peak >= pFloor
         return GateDecision(
-            quietZone = quietZone,
+            quietZone = f > 0.0,
             veryQuiet = veryQuiet,
             factor = f,
             minRms = minRms,
@@ -255,7 +301,11 @@ object QuietWakePolicy {
             peakFloor = pFloor,
             levelOk = levelOk,
             peakOk = peakOk,
-            pass = cooldownOk && levelOk && peakOk
+            pass = cooldownOk && levelOk && peakOk,
+            roomLockedNoisy = roomLockedNoisy,
+            quietAutoPass = quietAutoPass,
+            floorOk = floorOk,
+            lockBlockedRelief = roomLockedNoisy && rawQuietZone
         )
     }
 }

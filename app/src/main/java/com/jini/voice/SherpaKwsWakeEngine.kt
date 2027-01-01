@@ -50,6 +50,9 @@ import kotlin.math.sqrt
  *        무음 2초 · 신호 후 무음 · 9초 결과 없음) + ShortResult. 한국어 모델(약 132MB)이 있을 때만 쓰고,
  *        없으면 기존 SpeechRecognizer 대화 경로를 그대로 쓴다.
  *  - 무음 입력 재연결과 5초 단위 마이크 진단을 유지한다.
+ *  - v3.6.29-wake-tight: TV 수준 boost 2.4 → 2.0 통일(keywords-tv-0.125-b2.0.txt) ·
+ *      TV/큰 소음 잠금(roomLockedNoisy) 중에는 순간 배경이 150 미만으로 내려가도 조용한 방 완화·자동 통과를 닫는다 ·
+ *      매우 조용한 방(배경<50) 자동 통과에 물리 바닥(발화 ≥280 · 피크 ≥900) · 하강 유지 6초 · 전환 재로드 지연 로그.
  *  - 마이크 레벨/상태는 LiveTranscriptBus 로도 발행 (실시간 자막·음량 오버레이)
  *  - 부팅 10초 대기 · WakeLock · 서비스 생명주기는 기존 VoiceService 그대로.
  */
@@ -732,7 +735,7 @@ class SherpaKwsWakeEngine(
                         KwsModelManager.ensureKeywords(context, wakeWords, level.threshold, level.boost,
                             KwsModelConfig.wakeFile(level.threshold, level.boost))
                     }
-                    LogBus.add("KWS", "4단계 자동 시작 · 조용한 환경 0.080 / 중간 소음 0.100 / TV 수준 0.125 / 큰 소음 0.155(보정 2.0)")
+                    LogBus.add("KWS", "4단계 자동 시작 · 조용한 환경 0.080 / 중간 소음 0.100 / TV 수준 0.125(보정 2.0) / 큰 소음 0.155(보정 2.0) · 전환 유지 상승 " + fmt1(WakeRoomTracker.ASCENT_HOLD_FRAMES / 10f) + "초/하강 " + fmt1(WakeRoomTracker.DESCENT_HOLD_FRAMES / 10f) + "초 · TV·큰 소음 잠금")
                 }
                 if (kb.skipped.isNotEmpty()) {
                     LogBus.add("KWS", "모델 어휘로 바꿀 수 없어 건너뛴 호출어: " + kb.skipped.joinToString(", "))
@@ -894,7 +897,10 @@ class SherpaKwsWakeEngine(
                         }) +
                         " · 조용한 방(배경<" + QUIET_ROOM_RMS.toInt() + ") 완화 v3.5.1: 정규화 " +
                         QuietWakePolicy.QUIET_INPUT_FLOOR.toInt() + " · 게인 ≤" + fmt1(QuietWakePolicy.QUIET_BOOST_MAX.toFloat()) +
-                        "배 · dB -" + fmt1(QuietWakePolicy.QUIET_DB_RELIEF.toFloat()) + "dB"
+                        "배 · dB -" + fmt1(QuietWakePolicy.QUIET_DB_RELIEF.toFloat()) + "dB" +
+                        " · 매우 조용한 방(배경<" + QuietWakePolicy.QUIET_RMS.toInt() + ") 물리 바닥 ≥" +
+                        QuietWakePolicy.VERY_QUIET_MIN_UTTER_RMS.toInt() + "·피크≥" + QuietWakePolicy.VERY_QUIET_MIN_PEAK +
+                        " · TV/큰 소음 잠금(완화·자동 통과 닫힘)"
                 )
                 LogBus.add(
                     "KWS",
@@ -1150,8 +1156,10 @@ class SherpaKwsWakeEngine(
                     // v3.5.1: 조용한 방(배경<150)에서만 입력 정규화 기준을 낮추고 발화 프레임에 소프트 게인(≤4배)을 적용.
                     // 시끄러운 방·배경 학습 전(5초)은 v3.5.0 수식 그대로(QuietWakePolicy).
                     val settled = rmsWindowCount >= AMBIENT_WINDOW_FRAMES
-                    val divisor = QuietWakePolicy.inputDivisor(ambientBefore, framePeak, settled)
-                    val targetGain = QuietWakePolicy.targetGain(ambientBefore, frameRms, divisor, settled)
+                    // v3.6.29: TV/큰 소음 잠금 — TV·LOUD 방에 머무는 동안 배경이 순간 내려가도 완화·소프트 게인·정규화 바닥 낮춤을 닫는다
+                    val roomLockedNoisy = roomTracker.lockedNoisy
+                    val divisor = QuietWakePolicy.inputDivisor(ambientBefore, framePeak, settled, roomLockedNoisy)
+                    val targetGain = QuietWakePolicy.targetGain(ambientBefore, frameRms, divisor, settled, roomLockedNoisy)
                     quietGain = QuietWakePolicy.smoothGain(quietGain, targetGain)
                     val safeGain = QuietWakePolicy.safeGain(quietGain, divisor, framePeak)
                     for (i in 0 until n) {
@@ -1164,12 +1172,23 @@ class SherpaKwsWakeEngine(
                     val dbNow = relativeDb(frameRms, ambientNow)
 
                     if (!standardSens) {
+                        val wasRoom = roomTracker.room
+                        val lockedBefore = roomTracker.lockedNoisy
                         if (roomTracker.step(settled, ambientNow)) {
                             val oldThreshold = threshold
                             val oldBoost = boost
                             threshold = roomTracker.room.threshold
                             boost = roomTracker.room.boost
+                            val lockedAfter = roomTracker.lockedNoisy
                             val threadsNow = if (eco) ECO_NUM_THREADS else NUM_THREADS
+                            val reloadAt = SystemClock.elapsedRealtime()
+                            // v3.6.29: 전환 중 3.9초 모델 재로드로 호출어 듣기가 멈추는 구간을 로그로 남긴다
+                            LogBus.add(
+                                "KWS",
+                                "호출어 전환 재로드 시작 — " + wasRoom.label + " → " + roomTracker.room.label +
+                                    " · 재로드 동안 호출어 듣기 잠시 중단 (이전 문턱 " +
+                                    KwsModelConfig.formatThreshold(oldThreshold) + " · 보정 " + fmt1(oldBoost) + ")"
+                            )
                             try {
                                 st.release()
                             } catch (t: Throwable) {
@@ -1178,6 +1197,7 @@ class SherpaKwsWakeEngine(
                             kws = ensureSpotter(spotterKeyFor(threadsNow), threshold, boost, threadsNow, wakeFileFor(threshold, boost))
                             st = kws.createStream()
                             stream = st
+                            val reloadMs = SystemClock.elapsedRealtime() - reloadAt
                             resetUtter()
                             LogBus.add(
                                 "KWS",
@@ -1186,7 +1206,11 @@ class SherpaKwsWakeEngine(
                                     KwsModelConfig.formatThreshold(threshold) +
                                     " · 보정 " + fmt1(oldBoost) + " → " + fmt1(boost) +
                                     " (배경 " + fmt1(ambientNow.toFloat()) + " · " +
-                                    "작은 목소리)"
+                                    "작은 목소리)" +
+                                    " · 모델 재로드 " + fmt1(reloadMs / 1000f) + "초 · 듣기 중단 " + reloadMs + "ms" +
+                                    (if (lockedAfter && !lockedBefore) " · TV/큰 소음 잠금 시작(조용한 방 완화·자동 통과 닫힘)"
+                                    else if (!lockedAfter && lockedBefore) " · TV/큰 소음 잠금 해제"
+                                    else if (lockedAfter) " · TV/큰 소음 잠금 유지" else "")
                             )
                         }
                     }
@@ -1233,13 +1257,15 @@ class SherpaKwsWakeEngine(
                                 userDeltaDb = dbGateDeltaDb,
                                 minDeltaDb = Settings.MIN_DB_GATE_DELTA_DB,
                                 settled = rmsWindowCount >= AMBIENT_WINDOW_FRAMES,
-                                cooldownOk = cooldownOk
+                                cooldownOk = cooldownOk,
+                                roomLockedNoisy = roomTracker.lockedNoisy
                             )
-                            val quietRoom = decision.veryQuiet
+                            val quietRoom = decision.quietAutoPass
                             val quietZone = decision.quietZone
                             val minRms = decision.minRms
                             val effectiveDeltaDb = decision.effectiveDeltaDb
                             val peakOk = decision.peakOk
+                            val lockTag = if (decision.roomLockedNoisy) " · TV/큰 소음 잠금" else ""
 
                             if (decision.pass) {
                                 lastWakeAt = now
@@ -1253,10 +1279,13 @@ class SherpaKwsWakeEngine(
                                         String.format(Locale.US, "%+.1f", deltaDb) + "dB (배경=" +
                                         String.format(Locale.US, "%.0f", amb) + " · 피크=" + peak + ")" +
                                         (if (!dbGateEnabled) " · dB 게이트 꺼짐"
-                                        else if (quietRoom) " · 조용한 방 자동 통과"
+                                        else if (quietRoom) " · 조용한 방 자동 통과(물리 바닥 ≥" +
+                                            QuietWakePolicy.VERY_QUIET_MIN_UTTER_RMS.toInt() + "·피크≥" +
+                                            QuietWakePolicy.VERY_QUIET_MIN_PEAK + ")"
                                         else if (quietZone) " · 조용한 방 완화(+" + fmt1(effectiveDeltaDb) +
                                             "dB · 최소 발화 " + minRms + " · 피크≥" + decision.peakFloor + ")"
                                         else "") +
+                                        lockTag + (if (decision.lockBlockedRelief) " (조용한 방 완화 닫힘)" else "") +
                                         " · threshold " + KwsModelConfig.formatThreshold(threshold) +
                                         " · boost " + fmt1(boost) + " · 호출 감도 " + KwsModelConfig.wakeSensitivityLabel(wakeSens) +
                                         (if (eco) " · 절전 1스레드" else "")
@@ -1338,12 +1367,17 @@ class SherpaKwsWakeEngine(
                                 val why = when {
                                     !cooldownOk -> "쿨다운 (남은 " +
                                         String.format(Locale.US, "%.1f", (cooldownMs - (now - lastWakeAt)) / 1000.0) + "초)"
-                                    !peakOk -> "소리 너무 작음 (피크=" + peak + " < " + decision.peakFloor + ")"
+                                    decision.veryQuiet && !decision.floorOk ->
+                                        "매우 조용한 방 물리 바닥 미달 (발화=" +
+                                        String.format(Locale.US, "%.0f", utterRms) + "·피크=" + peak + " < 기준 발화≥" +
+                                        QuietWakePolicy.VERY_QUIET_MIN_UTTER_RMS.toInt() + "·피크≥" + QuietWakePolicy.VERY_QUIET_MIN_PEAK +
+                                        ", 배경=" + String.format(Locale.US, "%.0f", amb) + ")"
+                                    !peakOk -> "소리 너무 작음 (피크=" + peak + " < " + decision.peakFloor + ")" + lockTag
                                     utterRms < minRms.toDouble() -> "발화 부족 (발화=" +
                                         String.format(Locale.US, "%.0f", utterRms) + " < " + minRms + ", " +
-                                        String.format(Locale.US, "%+.1f", deltaDb) + "dB)"
+                                        String.format(Locale.US, "%+.1f", deltaDb) + "dB)" + lockTag
                                     else -> "배경 대비 음량 부족 (" + String.format(Locale.US, "%+.1f", deltaDb) +
-                                        "dB < +" + fmt1(effectiveDeltaDb) + "dB, 배경=" + String.format(Locale.US, "%.0f", amb) + ")"
+                                        "dB < +" + fmt1(effectiveDeltaDb) + "dB, 배경=" + String.format(Locale.US, "%.0f", amb) + ")" + lockTag
                                 }
                                 if (now - lastRejectLogAt >= 1000L) {
                                     lastRejectLogAt = now
