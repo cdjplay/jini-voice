@@ -202,13 +202,15 @@ class VoiceService : Service() {
     private var bargeIn: BargeInListener? = null
     private var bargeInUnavailableLogged = false
 
-    // ── v3.6.25-local-notify: 8095 HOTFIX9.5 인메모리 알림 대기열 폴러 · 낭독 대기열 ──
+    // ── v3.6.25-local-notify / v3.6.26-notify-ack: 8095 알림 대기열 폴러 · 낭독 대기열 · 읽음 확인(ACK) ──
     /** 서비스 실행 중 백그라운드에서 7초마다 /voice/notify/poll 을 확인하는 폴러 (onDestroy 에서 중지 · 누수 0) */
     private var notifyPoller: LocalNotifyPoller? = null
     /** 대화·녹음·STT·응답 중에 받은 알림은 여기 보관했다가 호출어 대기(idle)로 돌아오면 순서대로 낭독한다 (메인 스레드 전용) */
     private val pendingNotifyAlerts = LocalNotifyQueue()
     /** 지금 서버 알림을 낭독 중인가 (메인 스레드 전용) */
     private var notifyAnnouncing = false
+    /** v3.6.26-notify-ack: 지금 낭독 중인 알림 (played · failed ACK 에 attempt 를 함께 싣기 위해 보관, 메인 스레드 전용) */
+    private var notifyCurrentAlert: LocalNotifyAlert? = null
     private var notifyGen = 0
     private var notifyDoneRunnable: Runnable? = null
     /** v3.6.2-online-stt: 온라인 인식 네트워크 오류 → 오프라인 1.14 캡처로 넘기는 중 (엔진의 강제 호출을 한 번만 받는다) */
@@ -311,10 +313,10 @@ class VoiceService : Service() {
         turnGen++
         applyHintDecision(hintState.reset("서비스 종료"))
         running = false
-        // v3.6.25-local-notify: 알림 폴러 중지 · 낭독 대기열 정리 (누수 0)
-        stopNotifyPolling()
-        cancelNotifyAnnouncement()
+        // v3.6.25-local-notify / v3.6.26-notify-ack: 진행 중 낭독은 failed(cancelled) ACK 를 먼저 보내고 폴러 중지 · 대기열 정리 (누수 0)
+        cancelNotifyAnnouncement(LocalNotifyPoller.ACK_REASON_CANCELLED)
         pendingNotifyAlerts.clear()
+        stopNotifyPolling()
         foregroundStarted = false
         captureConversation = false
         unregisterMicCallback()
@@ -453,7 +455,7 @@ class VoiceService : Service() {
             // 무시
         }
         destroyRecognizer()
-        cancelNotifyAnnouncement()
+        cancelNotifyAnnouncement(LocalNotifyPoller.ACK_REASON_CANCELLED)
         pendingNotifyAlerts.clear()
         stopNotifyPolling()
         speaker?.stopSpeaking()
@@ -485,7 +487,7 @@ class VoiceService : Service() {
                 // 무시
             }
             destroyRecognizer()
-            cancelNotifyAnnouncement()
+            cancelNotifyAnnouncement(LocalNotifyPoller.ACK_REASON_CANCELLED)
             speaker?.stopSpeaking()
             speaker?.stopEndSound()
             LogBus.add("서비스", "일시 중지")
@@ -593,10 +595,12 @@ class VoiceService : Service() {
             setPhase(VoicePhase.PAUSED, "일시 중지됨 — 알림의 '다시 듣기'를 누르면 재개")
             return
         }
-        // v3.6.25-local-notify: 호출어 대기(idle)로 돌아오면 보관해 둔 서버 알림을 먼저 지니 목소리로 낭독한다
+        // v3.6.25-local-notify / v3.6.26-notify-ack: 호출어 대기(idle)로 돌아오면 보관해 둔 서버 알림을 먼저 지니 목소리로 낭독한다
         if (notifyAnnouncing) return
         var pendingAlert = pendingNotifyAlerts.takeIfIdle(true)
-        while (pendingAlert != null && pendingAlert.text.isBlank()) pendingAlert = pendingNotifyAlerts.takeIfIdle(true)
+        while (pendingAlert != null &&
+            (pendingAlert.text.isBlank() || notifyPoller?.isPlayed(pendingAlert.id) == true)
+        ) pendingAlert = pendingNotifyAlerts.takeIfIdle(true)
         if (pendingAlert != null) {
             announceNotify(pendingAlert)
             return
@@ -668,7 +672,7 @@ class VoiceService : Service() {
         main.postDelayed(wakeStableCheck, 10000L)
     }
 
-    // ───────────────────────────── v3.6.25-local-notify: 8095 HOTFIX9.5 알림 수신·낭독 ─────────────────────────────
+    // ───────────────────────────── v3.6.25-local-notify / v3.6.26-notify-ack: 8095 알림 수신·낭독·읽음 확인 ─────────────────────────────
 
     /** 서비스 실행 중 백그라운드 폴러 시작 (handleStart 의 running=true 직후 · 이미 있으면 아무 일도 하지 않음) */
     private fun startNotifyPolling() {
@@ -698,27 +702,55 @@ class VoiceService : Service() {
         }
     }
 
-    /** 폴러 → 메인: 새 알림을 대기열에 넣고, 호출어 대기(idle)이며 대화·마이크 사용 중이 아니면 바로 낭독한다 */
-    private fun handleNotifyAlert(alert: LocalNotifyAlert) {
-        if (!pendingNotifyAlerts.offer(alert)) return
-        if (running && !paused && !conversation && mediaOwner == null && !notifyAnnouncing &&
+    /** 지금 바로 낭독을 시작해도 되는 호출어 대기(idle) 상태인가 */
+    private fun isNotifyIdleNow(): Boolean =
+        running && !paused && !conversation && mediaOwner == null && !notifyAnnouncing &&
             (phase == VoicePhase.WAKEWORD || phase == VoicePhase.IDLE)
-        ) {
+
+    /**
+     * 폴러 → 메인: 새 알림을 대기열에 넣고, 호출어 대기(idle)이며 대화·마이크 사용 중이 아니면 바로 낭독한다.
+     *  - 대화·녹음·STT·응답·다른 낭독 중에는 끼어들지 않고 deferred(busy_conversation) ACK 를 보낸다.
+     *  - 서버 재전송으로 같은 id 의 attempt 가 올라오면(아직 played 전) 새로 넣지 않고 대기 항목/현재 낭독의 attempt 만 갱신한다.
+     */
+    private fun handleNotifyAlert(alert: LocalNotifyAlert) {
+        val poller = notifyPoller
+        if (poller?.isPlayed(alert.id) == true) return
+        if (notifyAnnouncing) {
+            val cur = notifyCurrentAlert
+            if (cur != null && cur.id == alert.id) {
+                if (alert.attempt > cur.attempt) notifyCurrentAlert = alert
+                return
+            }
+        }
+        pendingNotifyAlerts.offer(alert)
+        if (isNotifyIdleNow()) {
             startWakeOrIdle()
+        } else {
+            poller?.ackDeferred(alert, LocalNotifyPoller.ACK_REASON_BUSY)
         }
     }
 
-    /** 진행 중인 알림 낭독 예약을 취소한다 (낭독을 멈추는 호출자는 speaker.stopSpeaking 도 함께 한다) */
-    private fun cancelNotifyAnnouncement() {
+    /**
+     * 진행 중인 알림 낭독 예약을 취소한다 (낭독을 멈추는 호출자는 speaker.stopSpeaking 도 함께 한다).
+     *  - v3.6.26-notify-ack: 낭독이 끝나기 전에 취소됐고 사유(reason)가 있으면 failed ACK 를 보낸다 — 서버가 attempt 를 올려 재전송한다.
+     */
+    private fun cancelNotifyAnnouncement(reason: String? = null) {
+        val wasActive = notifyAnnouncing
+        val cur = notifyCurrentAlert
         notifyGen++
         notifyAnnouncing = false
+        notifyCurrentAlert = null
         notifyDoneRunnable?.let { main.removeCallbacks(it) }
         notifyDoneRunnable = null
+        if (wasActive && cur != null && reason != null) {
+            notifyPoller?.ackFailed(cur, reason)
+        }
     }
 
     /**
      * 서버 알림 1건을 지니 목소리(TTS)로 낭독한다 (메인 스레드 · 호출어 대기 idle 일 때만).
      *  - 호출어(KWS) 엔진을 먼저 내려 마이크가 자기 TTS 를 호출어로 오인하지 않게 한다 (기존 speak·에코 보호 경로).
+     *  - v3.6.26-notify-ack: 시작 시 speaking · 실제 재생 완료 시 played · 실패/중단 시 failed ACK 를 보낸다.
      *  - 낭독 완료 + 꼬리 여유(postCueGuardMs) 뒤 startWakeOrIdle 로 돌아가 호출어 대기를 다시 연다 (대기 알림이 더 있으면 다음 낭독).
      */
     private fun announceNotify(alert: LocalNotifyAlert) {
@@ -729,21 +761,39 @@ class VoiceService : Service() {
         hideOverlay()
         cancelNotifyAnnouncement()
         val sp = speaker
-        if (sp == null) return
+        val poller = notifyPoller
+        if (sp == null) {
+            // TTS 엔진 객체가 없으면 재생 자체가 불가 — failed ACK 후 다음 알림/호출어 대기로
+            poller?.ackFailed(alert, LocalNotifyPoller.ACK_REASON_NO_SPEAKER)
+            if (running && !paused && !conversation && mediaOwner == null) startWakeOrIdle()
+            return
+        }
         notifyGen++
         val gen = notifyGen
         notifyAnnouncing = true
+        notifyCurrentAlert = alert
         LogBus.add("알림", LocalNotifyPoller.announceLog(alert))
         setPhase(VoicePhase.SPEAKING, LocalNotifyPoller.announceStatus(text))
+        // v3.6.26-notify-ack: 재생 시작 speaking ACK (선택 · 서버 재전송 유예 30초)
+        poller?.ackSpeaking(alert)
         val done = Runnable {
             notifyDoneRunnable = null
             if (gen != notifyGen || !notifyAnnouncing) return@Runnable
             notifyAnnouncing = false
+            notifyCurrentAlert = null
             if (!running || paused || conversation || mediaOwner != null) return@Runnable
             startWakeOrIdle()
         }
-        sp.speak(text, cfg.ttsRate) {
-            if (gen != notifyGen || !notifyAnnouncing) return@speak
+        sp.speakResult(text, cfg.ttsRate) { ok, reason ->
+            if (gen != notifyGen || !notifyAnnouncing) return@speakResult
+            val cur = notifyCurrentAlert ?: alert
+            if (ok) {
+                // 실제 재생 완료 — played ACK + 완료 집합 기록 + lastAckedId/lastSeenId 전진
+                poller?.ackPlayed(cur)
+            } else {
+                // TTS 실패 · 오류 · 타임아웃 — failed(reason) ACK → 서버가 attempt 를 올려 재전송
+                poller?.ackFailed(cur, reason)
+            }
             notifyDoneRunnable?.let { main.removeCallbacks(it) }
             notifyDoneRunnable = done
             main.postDelayed(done, postCueGuardMs())
@@ -866,7 +916,7 @@ class VoiceService : Service() {
         cancelWakeRetry()
         main.removeCallbacks(wakeStableCheck)
         destroyRecognizer()
-        cancelNotifyAnnouncement()
+        cancelNotifyAnnouncement(LocalNotifyPoller.ACK_REASON_INTERRUPTED)
         try {
             speaker?.stopSpeaking()
         } catch (t: Throwable) {
@@ -909,7 +959,7 @@ class VoiceService : Service() {
         cancelWakeRetry()
         main.removeCallbacks(wakeStableCheck)
         destroyRecognizer()
-        cancelNotifyAnnouncement()
+        cancelNotifyAnnouncement(LocalNotifyPoller.ACK_REASON_INTERRUPTED)
         try {
             wakeEngine?.stop()
         } catch (t: Throwable) {
@@ -972,7 +1022,7 @@ class VoiceService : Service() {
         // v3.1-kws: '지금 바로 말하기'로 시작한 경우에도 오버레이를 준비한다
         showOverlayIfNeeded()
         destroyRecognizer()
-        cancelNotifyAnnouncement()
+        cancelNotifyAnnouncement(LocalNotifyPoller.ACK_REASON_INTERRUPTED)
         speaker?.stopSpeaking()
         speaker?.stopEndSound()
         // v3.6.21-fast-listen: 호출 응답음이 실제로 끝나면 최소 꼬리 여유만 두고 바로 듣는다 (Whisper 는 우는 동안 마이크 미리 열기)

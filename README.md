@@ -22,6 +22,27 @@
 
 ---
 
+## v3.6.26-notify-ack 변경 (2027-01-01 · `versionCode 79`) — 8095 알림 읽음 확인(ACK) · attempt 재전송 대응 · 구서버 404 하위 호환
+
+> v3.6.25-local-notify(`c56ea1e0`) 전체가 그대로 들어 있습니다. 8095/8096 서버 무변경. 앱 이름 · 패키지 ID `com.jini.voice` · 고정 서명(`3cb82c26…8ae0e8`) 그대로라 **덮어쓰기 설치**됩니다. v3.6.25 기능(7초 폴링 · 대화 중 끼어들지 않기 · 404 백오프 · 구글 STT 기본 · Whisper 선택 · 429/네트워크 쿨다운 · 빠른 첫 듣기)은 그대로이며 매니페스트·레이아웃·리소스 무변경입니다.
+
+- **① 목적** — `8095 HOTFIX9.6`(`JINI_NOTIFY_R2`)이 알림을 지니앱에 내려보낸 뒤 **실제로 낭독이 끝났는지(ACK)** 를 확인하고, 실패하면 **최대 2회(attempt 1→2→3) 재전송**합니다. 지니앱이 그 왕복에 맞춰 중복 없이 한 번만 읽고, 실패는 정확한 사유로 알려 다시 받습니다.
+- **② `LocalNotifyPoller.kt` (Android 의존 0 · JVM 시험 가능)**
+  - **`attempt` 파싱** — `GET /voice/notify/poll?since=<id>` 응답의 각 alert 에서 `id · event · text · ts · attempt`(없으면 1 · 비정상 값 1)를 읽습니다. `LocalNotifyAlert.attempt` 추가(기본 1 · 기존 호출 호환).
+  - **중복 낭독 방지** — 이미 `played` 로 기록한 id(`ackedPlayedIds`)는 **다시 읽지 않습니다**(서버가 재전송으로 내려오면 `played` ACK 만 다시 보냄). 같은 id · 같은 `attempt` 는 한 번만 처리하고, 서버가 `attempt` 를 올려 보내면(1→2→3) 아직 `played` 가 아니므로 **다시 재생**합니다.
+  - **`POST /voice/notify/ack`** — 같은 Bearer 토큰 · 연결/응답 3초 타임아웃 · **백그라운드 데몬 스레드 1개(`jini-notify-ack`, UI 블로킹 없음 · `stop()` 에서 정리)** 로 보냅니다. 본문은 `{"id","attempt","status","reason"?}` — `deferred`(`busy_conversation`, 대화 중 보류) · `speaking`(재생 시작) · `played`(실제 재생 완료) · `failed`(`tts_timeout` · `tts_error` · `tts_start_failed` · `tts_exception` · `tts_unavailable` · `no_tts_engine` · `interrupted` · `cancelled` · `no_speaker`).
+  - **`since`(lastSeenId) 관리** — `lastSeenId` 는 **`played` 완료된 연속 id** 에서만 전진합니다(중간이 비면 점프하지 않음 · `lastAckedId` 도 함께 전진). 재전송 대기 중인 id 는 `attempt` 추적으로 계속 받아 서버가 `id <= since` 로 재전송해도 놓치지 않습니다.
+  - **구서버(`HOTFIX9.5`, `/voice/notify/ack` 404) 하위 호환** — ACK 가 404 를 돌려주면 로그 1줄만 남기고 **10분간 ACK 를 조용히 생략**하며, 지금까지 전달한 id 까지 `since` 를 전진시켜 **v3.6.25 와 똑같이 정상 낭독**합니다. 10분 뒤 다시 ACK 를 시도해 2xx 면 신서버 규칙으로 복귀합니다.
+  - `LocalNotifyQueue`: 같은 id 는 새로 넣지 않되 **`attempt` 가 올라온 재전송은 최신 attempt 로 갱신**합니다.
+- **③ `VoiceService.kt` · `Speaker.kt` 연동**
+  - 폴러 → 메인: 새 알림을 대기열에 넣고, 호출어 대기(idle)가 아니면(대화·녹음·STT·응답·다른 낭독 중) **`deferred(busy_conversation)` ACK** 를 보내고 보관했다가 idle 복귀 즉시 낭독합니다(대화 중 끼어들지 않음 유지).
+  - 낭독 시작 시 `speaking` → **`Speaker.speakResult`** 로 실제 재생 결과를 받아 성공(`onDone`)이면 `played`, 실패(엔진 없음 · 시작 실패 · 예외 · 오류 콜백 · 타임아웃)면 `failed(reason)` ACK 를 보냅니다. 기존 `Speaker.speak(text, rate, onDone)` 시그니처·동작은 그대로입니다.
+  - 낭독 도중 새 대화 · 글자 질문 우선 · 빈 전송 중단으로 중단되면 `failed(interrupted)`, 일시 중지 · 서비스 종료면 `failed(cancelled)` → 서버가 attempt 를 올려 다시 보내면 그때 재생합니다. 이미 `played` 인 id 는 대기열에서 건너뜁니다.
+  - 낭독 로그는 attempt 1 이면 기존과 동일(`서버 알림 낭독 · id=… · event=… · text=…`), 재전송이면 `· attempt=N` 이 붙습니다.
+- **④ 버전 `3.6.26-notify-ack` / `versionCode 79`** — `app/build.gradle.kts` · `VoiceDiagnostic.kt`(APP_VERSION).
+- **검증**: JVM 단위시험 13종 **ALL PASS(총 1,733,391 checks)** — 신규 `LocalNotifyAckTest` 232(상수·`ackUrl`·ACK JSON·로그 · HOTFIX9.6 `attempt` 파싱 · deferred/speaking/played/failed 전송·토큰·3000ms · attempt 1→2→3 재전송 허용·같은 attempt 무시·played 뒤 재전송은 played ACK 만 · played 중복 방지·서버 재시작 초기화 · 404 구서버 10분 백오프·since 전진·복구 · localhost 실제 HTTP 왕복·실제 404 · 비동기 ACK UI 비블로킹·스레드 누수 0 · queue attempt 갱신·종합 시나리오) · `LocalNotifyPollerTest` 197(v3.6.25 181 + played 커서 16) · 기존 11종 전체 통과(WhisperSttTest 1,131 · MicLifecycleTest 598 · OnlineSttTest 110 · WakeWordGuardTest 478 · EndCommandTest 298 · SimpleGptTest 215 · ChimeTest 755 · VoiceDiagnosticTest 380 · Wake114Test 1,602,827 · QuietWakePolicyTest 125,153 · TypedQuestionTest 1,017) · 로컬 `kotlinc` 컴파일(48파일 + 스텁) 오류 0(경고 26 = v3.6.25와 동일) · `aapt2` 리소스 컴파일 OK · GitHub Actions `assembleDebug` · `apksigner verify`(고정 서명 3cb82c26…8ae0e8) · `zipalign` · dex `ToneGenerator`/`AudioTrack`/`TONE_PROP_BEEP`/`MODE_STATIC` 0건.
+- **미검증(실기기)**: 보조폰·S23+ 덮어쓰기 설치, `8095 HOTFIX9.6` 실연동 ACK 왕복(played 확인 · failed → attempt 2/3 재전송 낭독), 대화 중 deferred 뒤 대화 종료 후 낭독, 실제 TTS 완료 콜백 시점, 화면 회전·생명주기.
+
 ## v3.6.25-local-notify 변경 (2027-01-01 · `versionCode 78`) — 8095 HOTFIX9.5 로컬 알림 대기열 수신 · 지니 목소리 즉시 낭독
 
 > v3.6.24-google-stt-default(`427de948`) 전체가 그대로 들어 있습니다. 8095/8096 서버 무변경. 앱 이름 · 패키지 ID `com.jini.voice` · 고정 서명(`3cb82c26…8ae0e8`) 그대로라 **덮어쓰기 설치**됩니다. v3.6.24 기능(구글 온라인 STT 기본 · Whisper 선택 · 1회 마이그레이션 · 429 10분/네트워크 3분 쿨다운 · 빠른 첫 듣기)은 한 줄도 바꾸지 않았습니다. 매니페스트·레이아웃·리소스 무변경.

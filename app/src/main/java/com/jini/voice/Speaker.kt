@@ -16,6 +16,16 @@ import java.util.concurrent.atomic.AtomicInteger
  * 모든 콜백은 메인 스레드에서 호출된다.
  */
 class Speaker(private val context: Context) {
+    companion object {
+        /** v3.6.26-notify-ack: [speakResult] 실패 사유 (서버 ACK failed 의 reason) */
+        const val REASON_TTS_UNAVAILABLE = "tts_unavailable"
+        const val REASON_NO_TTS_ENGINE = "no_tts_engine"
+        const val REASON_START_FAILED = "tts_start_failed"
+        const val REASON_EXCEPTION = "tts_exception"
+        const val REASON_TIMEOUT = "tts_timeout"
+        const val REASON_ERROR = "tts_error"
+    }
+
     private val main = Handler(Looper.getMainLooper())
     private val counter = AtomicInteger(0)
 
@@ -29,6 +39,8 @@ class Speaker(private val context: Context) {
 
     private var currentUtteranceId: String? = null
     private var currentOnDone: (() -> Unit)? = null
+    /** v3.6.26-notify-ack: 재생 결과(성공 여부 · 실패 사유)를 함께 받는 콜백 (speakResult 전용) */
+    private var currentOnResult: ((Boolean, String) -> Unit)? = null
     private var currentTimeout: Runnable? = null
     /** v3.6.16-typing-priority: TTS 못 쓸 때의 지연 완료 — stopSpeaking 이 즉시 취소한다 */
     private var delayedDoneTask: Runnable? = null
@@ -68,16 +80,16 @@ class Speaker(private val context: Context) {
                     override fun onStart(utteranceId: String?) {}
 
                     override fun onDone(utteranceId: String?) {
-                        main.post { finishUtterance(utteranceId) }
+                        main.post { finishUtterance(utteranceId, true, "") }
                     }
 
                     @Suppress("DEPRECATION")
                     override fun onError(utteranceId: String?) {
-                        main.post { finishUtterance(utteranceId) }
+                        main.post { finishUtterance(utteranceId, false, REASON_ERROR) }
                     }
 
                     override fun onError(utteranceId: String?, errorCode: Int) {
-                        main.post { finishUtterance(utteranceId) }
+                        main.post { finishUtterance(utteranceId, false, REASON_ERROR) }
                     }
                 })
             } catch (t: Throwable) {
@@ -93,25 +105,34 @@ class Speaker(private val context: Context) {
         pending?.invoke()
     }
 
-    /** text 를 rate 배속으로 읽고, 다 읽으면 onDone() 을 부른다. */
+    /** text 를 rate 배속으로 읽고, 다 읽으면 onDone() 을 부른다. (v3.6.26: 내부적으로 [speakResult] 사용 — 동작 동일) */
     fun speak(text: String, rate: Float, onDone: () -> Unit) {
+        speakResult(text, rate) { _, _ -> onDone() }
+    }
+
+    /**
+     * v3.6.26-notify-ack: [speak] 와 같지만 실제 재생 결과를 함께 알린다.
+     *  - 성공(onDone): onResult(true, "")
+     *  - 실패(엔진 없음 · 시작 실패 · 예외 · 오류 콜백 · 타임아웃): onResult(false, 사유) — 어느 경우든 정확히 한 번 부른다.
+     */
+    fun speakResult(text: String, rate: Float, onResult: (Boolean, String) -> Unit) {
         val clean = text.trim()
         if (clean.isEmpty()) {
-            main.post(onDone)
+            main.post { onResult(true, "") }
             return
         }
         init()
         if (ttsFailed) {
-            delayedDone(clean, onDone)
+            delayedDone(clean, onResult, false, REASON_TTS_UNAVAILABLE)
             return
         }
         if (!ttsReady) {
-            pendingOnInit = { speak(clean, rate, onDone) }
+            pendingOnInit = { speakResult(clean, rate, onResult) }
             return
         }
         val engine = tts
         if (engine == null) {
-            delayedDone(clean, onDone)
+            delayedDone(clean, onResult, false, REASON_NO_TTS_ENGINE)
             return
         }
 
@@ -119,54 +140,56 @@ class Speaker(private val context: Context) {
         currentTimeout?.let { main.removeCallbacks(it) }
         currentTimeout = null
         currentOnDone = null
+        currentOnResult = null
         currentUtteranceId = null
         delayedDoneTask?.let { main.removeCallbacks(it) }
         delayedDoneTask = null
 
         val id = "utt-" + counter.incrementAndGet()
         currentUtteranceId = id
-        currentOnDone = onDone
+        currentOnResult = onResult
         try {
             engine.setSpeechRate(rate.coerceIn(0.5f, 1.5f))
             val params = Bundle()
             params.putInt(TextToSpeech.Engine.KEY_PARAM_STREAM, AudioManager.STREAM_MUSIC)
             val result = engine.speak(clean, TextToSpeech.QUEUE_FLUSH, params, id)
             if (result != TextToSpeech.SUCCESS) {
-                finishUtterance(id)
+                finishUtterance(id, false, REASON_START_FAILED)
                 return
             }
         } catch (t: Throwable) {
             LogBus.add("TTS", "말하기 실패: " + (t.message ?: t.javaClass.simpleName))
-            finishUtterance(id)
+            finishUtterance(id, false, REASON_EXCEPTION)
             return
         }
         val timeoutMs = Math.min(90000L, 8000L + clean.length * 350L)
-        val timeout = Runnable { finishUtterance(id) }
+        val timeout = Runnable { finishUtterance(id, false, REASON_TIMEOUT) }
         currentTimeout = timeout
         main.postDelayed(timeout, timeoutMs)
     }
 
     /** TTS 를 못 쓸 때: 글자 길이만큼 기다린 뒤 다음 단계로 넘어가게 한다. */
-    private fun delayedDone(text: String, onDone: () -> Unit) {
+    private fun delayedDone(text: String, onResult: (Boolean, String) -> Unit, ok: Boolean, reason: String) {
         val ms = Math.min(20000L, 1200L + text.length * 110L)
         delayedDoneTask?.let { main.removeCallbacks(it) }
         val task = Runnable {
             delayedDoneTask = null
-            onDone()
+            onResult(ok, reason)
         }
         delayedDoneTask = task
         main.postDelayed(task, ms)
     }
 
-    private fun finishUtterance(id: String?) {
+    private fun finishUtterance(id: String?, ok: Boolean, reason: String) {
         val cur = currentUtteranceId ?: return
         if (id != null && id != cur) return
         currentUtteranceId = null
         currentTimeout?.let { main.removeCallbacks(it) }
         currentTimeout = null
-        val cb = currentOnDone
+        val cb = currentOnResult ?: currentOnDone?.let { done -> { _: Boolean, _: String -> done() } }
+        currentOnResult = null
         currentOnDone = null
-        cb?.invoke()
+        cb?.invoke(ok, reason)
     }
 
     fun stopSpeaking() {
@@ -175,6 +198,7 @@ class Speaker(private val context: Context) {
         currentTimeout?.let { main.removeCallbacks(it) }
         currentTimeout = null
         currentOnDone = null
+        currentOnResult = null
         delayedDoneTask?.let { main.removeCallbacks(it) }
         delayedDoneTask = null
         try {
@@ -252,6 +276,7 @@ class Speaker(private val context: Context) {
         }
     }
 
+    // v3.6.26-notify-ack: currentOnDone 은 speak() 호환용으로 남겨 둔다 (speakResult 사용 시 currentOnResult 로 전달)
     fun shutdown() {
         stopSpeaking()
         stopEndSound()
