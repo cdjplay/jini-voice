@@ -22,6 +22,26 @@
 
 ---
 
+## v3.6.25-local-notify 변경 (2027-01-01 · `versionCode 78`) — 8095 HOTFIX9.5 로컬 알림 대기열 수신 · 지니 목소리 즉시 낭독
+
+> v3.6.24-google-stt-default(`427de948`) 전체가 그대로 들어 있습니다. 8095/8096 서버 무변경. 앱 이름 · 패키지 ID `com.jini.voice` · 고정 서명(`3cb82c26…8ae0e8`) 그대로라 **덮어쓰기 설치**됩니다. v3.6.24 기능(구글 온라인 STT 기본 · Whisper 선택 · 1회 마이그레이션 · 429 10분/네트워크 3분 쿨다운 · 빠른 첫 듣기)은 한 줄도 바꾸지 않았습니다. 매니페스트·레이아웃·리소스 무변경.
+
+- **① 목적** — TV 가 꺼져 있을 때 `8095 HOTFIX9.5` 가 MacroDroid 웹훅 대신 인메모리 대기열(`GET /voice/notify/poll?since=<id>`)에 세탁/건조 완료·3분 재알림 문구를 넣어 두면, 지니앱이 상시 대기 중에 이 알림을 받아 **지니 목소리(TTS)로 바로 낭독**합니다.
+- **② 신규 `LocalNotifyPoller.kt`** (Android 의존 0 · JVM 시험 가능)
+  - `GET <base_url>/voice/notify/poll` · `Authorization: Bearer <token>` · 연결 3초 · 응답 4초.
+  - 앱/서비스 시작 뒤 **첫 폴링은 `?since=` 없이** 호출해 서버의 현재 `latest_id` 만 기억(옛 알림 재낭독 방지). 이후 **7초 간격**으로 `?since=<lastId>` 호출 — `id > lastId` 인 새 알림만 오름차순으로 대기열에 넣고 `lastId` 를 갱신합니다(중복 id 무시).
+  - `404`(HOTFIX9.4 이하 · 미지원)는 **로그 1회만** 남기고 **60초 백오프**, 그 밖의 네트워크/HTTP 오류는 조용히 무시(크래시·마이크 방해·로그 도배 없음).
+  - 서버 재시작으로 `latest_id < lastId` 가 되면 `lastId = latest_id` 로 자동 재동기화해 이후 새 알림을 놓치지 않습니다.
+  - `LocalNotifyQueue`: 대화·녹음·STT·응답 중에는 보관만 하고 호출어 대기(idle)일 때만 꺼냅니다.
+- **③ `VoiceService.kt` 연동**
+  - 서비스 시작(`running=true`) 직후 백그라운드 데몬 스레드(`jini-local-notify`)로 폴링 시작 · `stopEverything`/`onDestroy` 에서 즉시 중지(누수 0).
+  - 새 알림이 오면: **활성 마이크 녹음/STT/대화 응답 중에는 절대 끼어들지 않고** 대기열에 보관했다가, 호출어 대기(idle)로 돌아오는 즉시 기존 `Speaker.speak` 경로로 지니 목소리 낭독 + 화면·로그 `[알림] 서버 알림 낭독 · id=… · event=… · text=…` · 상태 문구 `서버 알림 낭독 중… · <문구>`.
+  - 낭독 전 호출어(KWS) 엔진을 내리고(`stopWakeForIdle`) 낭독 완료 + 기존 꼬리 여유(`postCueGuardMs` 220/120ms) 뒤 호출어 대기를 다시 엽니다 — KWS 마이크가 자기 TTS 를 호출어로 오인하지 않습니다. 낭독 중에는 `startWakeEngine` 을 막고, 빈 문구는 건너뜁니다.
+  - 글자 질문 우선·일시 중지·빈 전송 중단·새 대화 시작 때 진행 중 낭독 예약을 취소하고, 대기 알림은 호출어 대기 복귀 때 순서대로 낭독합니다.
+- **④ 버전 `3.6.25-local-notify` / `versionCode 78`** — `app/build.gradle.kts` · `VoiceDiagnostic.kt`(APP_VERSION).
+- **검증**: JVM 단위시험 12종 **ALL PASS(총 1,733,143 checks)** — 신규 `LocalNotifyPollerTest` 181(초기 since 없음 동기화 · 새 알림 오름차순 · 중복 id 무시 · 서버 재시작 재동기화 · 404 로그 1회/60초 백오프 · 네트워크 예외/HTTP 오류 무해 · HOTFIX9.5 실제 JSON 파싱 · localhost 실제 HTTP 왕복/Bearer/404/연결 거부 · idle 대기 후 낭독 · 폴러 스레드 start/stop 누수 0) · 기존 11종 전체 통과(WhisperSttTest 1,131 · MicLifecycleTest 598 · OnlineSttTest 110 · WakeWordGuardTest 478 · EndCommandTest 298 · SimpleGptTest 215 · ChimeTest 755 · VoiceDiagnosticTest 380 · Wake114Test 1,602,827 · QuietWakePolicyTest 125,153 · TypedQuestionTest 1,017) · 로컬 `kotlinc` 컴파일(48파일 + 스텁) 오류 0(경고 26 = v3.6.24와 동일) · `aapt2` 리소스 컴파일 OK · GitHub Actions `assembleDebug` · `apksigner verify`(고정 서명 3cb82c26…8ae0e8) · `zipalign` · dex `ToneGenerator`/`AudioTrack`/`TONE_PROP_BEEP`/`MODE_STATIC` 0건.
+- **미검증(실기기)**: 보조폰·S23+ 덮어쓰기 설치, `8095 HOTFIX9.5` 실연동 낭독 체감(세탁/건조 완료·3분 재알림), TV 꺼진 상태에서 실제 수신·지니 목소리 낭독·호출어 대기 복귀, 대화 중 알림 도착 시 끼어들지 않고 대화 종료 뒤 낭독되는지, 화면 회전·생명주기.
+
 ## v3.6.24-google-stt-default 변경 (2027-01-01 · `versionCode 77`) — 구글 온라인 STT 기본 우선(Whisper 는 설정에서 켜는 선택) · 업그레이드 1회 자동 전환
 
 > v3.6.23-stt-timeout-cooldown(`02ba0ca6`) 전체가 그대로 들어 있습니다. 8095/8096 서버 무변경. 앱 이름 · 패키지 ID `com.jini.voice` · 고정 서명(`3cb82c26…8ae0e8`) 그대로라 **덮어쓰기 설치**됩니다. v3.6.23 기능(429 10분 쿨다운 · 연결 실패·시간 초과 2회 연속 3분 쿨다운 · 응답음 꼬리 보정 · `구글 인식으로 전환 중…`)은 한 줄도 바꾸지 않았습니다. 매니페스트 무변경.
