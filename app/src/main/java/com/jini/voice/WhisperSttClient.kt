@@ -23,6 +23,8 @@ import java.util.Locale
  *    (13:54:38 에 Whisper 가 100자 답변을 그대로 복창한 실사고). [buildHint] 는 기존 함수 시험용으로만 남긴다.
  *  - 실패(구서버 HTTP 404 · 429 · 시간 초과 · 연결 실패 · 빈 응답 · ok=false)면 VoiceService 가
  *    구글 SpeechRecognizer(ko-KR) 로 대체하고, 그마저 네트워크 오류면 기존 오프라인 1.14 로 이어 간다.
+ *  - v3.6.22-whisper-cooldown: 실패 결과에 HTTP 상태 코드([SttResult.httpCode])와 서버 Retry-After([SttResult.retryAfterMs])를
+ *    담는다. VoiceService 는 429 / rate_limited 일 때만 [WhisperCooldownPolicy] 로 10분 쿨다운을 걸어 다음 대화부터 구글 STT 로 바로 듣는다.
  *  - v3.6.4-whisper-fix: 업로드 전에 [hasEnoughSpeech] 로 '진짜 말소리'인지 먼저 본다 — 호출 응답음 꼬리
  *    (1프레임 · 신호 0ms · 0.3초 10KB)나 배경 잡음 조각은 Whisper 로 보내지 않고 조용히 다시 듣는다.
  *  - v3.6.4-whisper-fix: 서버가 무음·환각 판정으로 돌려준 `no_speech: true` · 빈 텍스트는 오류가 아니라
@@ -56,7 +58,11 @@ data class SttResult(
     val latencyMs: Int = 0,
     val error: String = "",
     /** v3.6.4-whisper-fix: 서버가 무음·잡음 환각으로 판정 (no_speech: true) — 절대 askJini 로 보내지 않는다 */
-    val noSpeech: Boolean = false
+    val noSpeech: Boolean = false,
+    /** v3.6.22-whisper-cooldown: HTTP 상태 코드 (응답을 받지 못한 실패는 0) — 429 판정용 */
+    val httpCode: Int = 0,
+    /** v3.6.22-whisper-cooldown: 서버 Retry-After(ms) — 헤더가 없거나 해석할 수 없으면 -1 */
+    val retryAfterMs: Long = -1L
 )
 
 object WhisperSttClient {
@@ -722,6 +728,8 @@ object WhisperSttClient {
                 val jsonOk = parsed.error != "JSON 아님" && parsed.error != "빈 응답"
                 val reason = if (jsonOk) parsed.error else raw.trim().take(80)
                 val lat = if (parsed.latencyMs > 0) parsed.latencyMs else elapsedMs
+                // v3.6.22-whisper-cooldown: 429 판정용 상태 코드 + 서버 Retry-After(있으면) — 쿨다운 길이에 쓴다
+                val retryAfter = WhisperCooldownPolicy.parseRetryAfterMs(c.getHeaderField("Retry-After"), System.currentTimeMillis())
                 return SttResult(
                     ok = false,
                     text = parsed.text,
@@ -729,12 +737,14 @@ object WhisperSttClient {
                     model = parsed.model,
                     latencyMs = lat,
                     error = "HTTP " + code + (if (reason.isNotEmpty()) " " + reason else ""),
-                    noSpeech = parsed.noSpeech
+                    noSpeech = parsed.noSpeech,
+                    httpCode = code,
+                    retryAfterMs = retryAfter
                 )
             }
             val r = parseSttResponse(raw)
             val lat = if (r.latencyMs > 0) r.latencyMs else elapsedMs
-            return r.copy(latencyMs = lat)
+            return r.copy(latencyMs = lat, httpCode = code)
         } catch (e: SocketTimeoutException) {
             return SttResult(false, error = "시간 초과(" + limit + "ms)")
         } catch (e: Exception) {

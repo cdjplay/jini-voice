@@ -49,8 +49,8 @@ android {
         applicationId = "com.jini.voice"
         minSdk = 26
         targetSdk = 34
-        versionCode = 74
-        versionName = "3.6.21-fast-listen"
+        versionCode = 75
+        versionName = "3.6.22-whisper-cooldown"
 
         // 갤럭시 S10+(arm64) + 구형 32비트 기기까지 커버하되 APK 용량은 줄입니다.
         ndk {

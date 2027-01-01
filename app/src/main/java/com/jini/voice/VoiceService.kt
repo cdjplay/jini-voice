@@ -216,6 +216,8 @@ class VoiceService : Service() {
     private var whisperHint: String = ""
     /** 이번 대화에서 Whisper 가 실패해 구글 SpeechRecognizer 로 대체했는지 (같은 대화의 다음 듣기도 구글) */
     private var whisperFallbackInTurn = false
+    // v3.6.22-whisper-cooldown: 429(rate_limited) 쿨다운 종료 시각은 Settings.whisperCooldownUntil 에 저장한다
+    // (서비스만 메모리에 두지 않고 SharedPreferences 에 남겨, 빠르게 재시작해도 다시 429 를 받지 않는다).
     /** Whisper 녹음 세대 — stop/재시작할 때마다 올라가서 이전 녹음 스레드를 취소한다 */
     private var whisperGen = 0
     private var whisperThread: Thread? = null
@@ -868,8 +870,22 @@ class VoiceService : Service() {
         playChimeThenListen(gen, "듣기 준비 중…", "문장을 듣고 있어요")
     }
 
-    /** v3.6.4-whisper-fix: 이번 듣기가 Whisper 경로인가 (설정 켜짐 + 이번 대화에서 구글로 대체되지 않았을 때) */
-    private fun usesWhisperCapture(): Boolean = Settings.whisperStt(this) && !whisperFallbackInTurn
+    /**
+     * v3.6.4-whisper-fix: 이번 듣기가 Whisper 경로인가 (설정 켜짐 + 이번 대화에서 구글로 대체되지 않았을 때)
+     * v3.6.22-whisper-cooldown: 429(rate_limited) 쿨다운 중이면 false — 첫 듣기부터 응답음 뒤 구글 STT 로 바로 듣는다.
+     *   쿨다운이 끝나면(만료) 다음 듣기부터 자동으로 Whisper 를 다시 시도한다.
+     */
+    private fun usesWhisperCapture(): Boolean =
+        WhisperCooldownPolicy.usesWhisper(
+            Settings.whisperStt(this),
+            whisperFallbackInTurn,
+            Settings.whisperCooldownUntil(this),
+            System.currentTimeMillis()
+        )
+
+    /** v3.6.22-whisper-cooldown: 지금 Whisper 429 쿨다운 중인가 (만료·비정상 값은 정책이 0으로 본다) */
+    private fun whisperCooldownLeftMs(): Long =
+        WhisperCooldownPolicy.remainingMs(Settings.whisperCooldownUntil(this), System.currentTimeMillis())
 
     /** v3.6.4-whisper-fix: TTS 안내 뒤 마이크를 다시 열기까지 여유 — Whisper 경로면 220ms */
     private fun postCueGuardMs(): Long = if (usesWhisperCapture()) WHISPER_MIC_GUARD_MS else ONLINE_MIC_GUARD_MS
@@ -903,6 +919,14 @@ class VoiceService : Service() {
         val chime = WakeChime.normalizeOption(cfg.wakeChime)
         val chimeVolume = WakeChime.normalizeVolume(cfg.wakeChimeVolume)
         val whisperPath = usesWhisperCapture()
+        // v3.6.22-whisper-cooldown: 429 쿨다운 때문에 Whisper 를 건너뛰는 첫 듣기 — 한 줄로 남긴다
+        //  (이번 대화의 구글 대체(whisperFallbackInTurn)는 쿨다운이 아니라 이번 대화 사정이므로 로그를 남기지 않는다)
+        if (!whisperPath && Settings.whisperStt(this) && !whisperFallbackInTurn) {
+            val leftMs = whisperCooldownLeftMs()
+            if (leftMs > 0L) LogBus.add("인식", WhisperCooldownPolicy.skipLog(leftMs))
+        }
+        // v3.6.22-whisper-cooldown: 쿨다운이 끝났으면(또는 비정상 값이면) 저장된 종료 시각을 지운다 — 다음 429 때 새로 기록
+        if (whisperPath && Settings.whisperCooldownUntil(this) != 0L) Settings.clearWhisperCooldown(this)
         val gate = if (whisperPath) FastListenGate() else null
         val token = ChimeListenToken(gen, whisperPath, gate, preparingStatus, listeningStatus)
         fastListenGate = gate
@@ -1372,6 +1396,14 @@ class VoiceService : Service() {
             main.post { if (isWhisperActive(gen, myWhisper)) setPhase(VoicePhase.RECOGNIZING, "Whisper 인식 중…") }
             val cfg = Settings.get(this)
             val result = WhisperSttClient.uploadWav(cfg.baseUrl, cfg.token, wav, hint, WHISPER_TIMEOUT_MS)
+            // v3.6.22-whisper-cooldown: 429(rate_limited) 때만 다음 대화부터 Whisper 를 건너뛰도록 쿨다운 종료 시각을 저장한다
+            //  (빈 발화·짧은 잡음 거르기·시간 초과·연결 실패·404 등은 쿨다운을 걸지 않는다)
+            //  서버의 속도 제한은 대화 사정과 무관하므로, 대화가 끊겨 아래 결과 처리를 건너뛰더라도 먼저 기록한다.
+            val cooldownUntil = if (WhisperCooldownPolicy.isRateLimitFailure(result.httpCode, result.error)) {
+                val until = WhisperCooldownPolicy.untilAfterFailure(System.currentTimeMillis(), result.retryAfterMs)
+                Settings.setWhisperCooldownUntil(this, until)
+                until
+            } else 0L
             // v3.6.10-anti-echo: Whisper 결과가 보낸 힌트의 메아리(부분 문자열/높은 일치율)이고 대비<26dB 면 환각
             //   (실사고 13:54:39: 대비 20.0dB · 200ms 잡음 → 힌트 100자 문장을 그대로 복창)
             val hintEcho = result.ok && !result.noSpeech && result.text.isNotBlank() &&
@@ -1399,6 +1431,10 @@ class VoiceService : Service() {
                     handleSilence(gen)
                 } else {
                     LogBus.add("인식", "Whisper 실패(" + result.error + ") → 구글 STT로 대체")
+                    if (cooldownUntil > 0L) {
+                        // v3.6.22-whisper-cooldown: 429 → 이 대화는 구글 대체로 이어 가고, 다음 "지니야" 호출부터는 쿨다운 동안 Whisper 를 건너뛴다
+                        LogBus.add("인식", WhisperCooldownPolicy.startLog(Math.max(0L, cooldownUntil - System.currentTimeMillis())))
+                    }
                     onWhisperFailed(gen)
                 }
             }

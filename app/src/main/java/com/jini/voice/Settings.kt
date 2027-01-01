@@ -434,6 +434,27 @@ object Settings {
 
     fun setWhisperStt(context: Context, value: Boolean) {
         sp(context).edit().putBoolean("whisper_stt", value).apply()
+        // v3.6.22-whisper-cooldown: 설정에서 Whisper 를 다시 켜면(끄기 → 켜기) 429 쿨다운을 지워 바로 다시 시도하게 한다
+        if (value) clearWhisperCooldown(context)
+    }
+
+    // ── v3.6.22-whisper-cooldown: Whisper 429(rate_limited) 쿨다운 종료 시각 (벽시계 epoch ms · 없으면 0) ──
+    /**
+     * Whisper 429 쿨다운이 끝나는 시각(벽시계 ms). 없거나 0이면 쿨다운 아님.
+     * 문자열로 저장한다(없음·깨진 값·음수는 0으로 읽는다). 빠른 서비스 재시작에도 다시 429 를 받지 않게 남긴다.
+     * 만료·비정상 미래 값(30분 초과) 판정은 [WhisperCooldownPolicy.remainingMs] 가 한다.
+     */
+    fun whisperCooldownUntil(context: Context): Long =
+        (sp(context).getString(WhisperCooldownPolicy.PREF_KEY, "") ?: "").trim().toLongOrNull()?.coerceAtLeast(0L)
+            ?: WhisperCooldownPolicy.DEFAULT_UNTIL_MS
+
+    fun setWhisperCooldownUntil(context: Context, untilMs: Long) {
+        if (untilMs <= 0L) clearWhisperCooldown(context)
+        else sp(context).edit().putString(WhisperCooldownPolicy.PREF_KEY, untilMs.toString()).apply()
+    }
+
+    fun clearWhisperCooldown(context: Context) {
+        sp(context).edit().remove(WhisperCooldownPolicy.PREF_KEY).apply()
     }
 
     /**

@@ -22,6 +22,24 @@
 
 ---
 
+## v3.6.22-whisper-cooldown 변경 (2027-01-01 · `versionCode 75`) — Whisper 429(무료 한도) 10분 쿨다운: 다음 호출부터 구글 STT 로 바로 듣기
+
+> v3.6.21-fast-listen(`5e4864de`) 전체가 그대로 들어 있습니다. 8095/8096 서버 무변경. 앱 이름 · 패키지 ID `com.jini.voice` · 고정 서명(`3cb82c26…8ae0e8`) 그대로라 **덮어쓰기 설치**됩니다. 레이아웃·리소스·매니페스트 무변경, 빠른 첫 듣기(`FastListenPolicy` · 응답음 실제 재생 완료 뒤 Whisper 60ms/구글 100ms · 끄기 0ms 즉시 · 응답음이 우는 동안 마이크 미리 열기) · GPT 스위치 위치(v3.6.20) · 빈 입력 중단(v3.6.18) · TV 문턱 강화(v3.6.18) · URL 자동 복구·위치 전송(v3.6.17) · Whisper 힌트 보호(`isHintEcho`) · `evaluateSpeech`(꼬리·저대비 다중 판정·짧은 발화) · 1글자 `"아"` 조각 차단 · `MediaPlayer` `.wav` 호출음(`ToneGenerator`/`AudioTrack`/`TONE_PROP_BEEP`/`MODE_STATIC` 0건) · 마이크 수명주기 그대로입니다.
+
+- **① 문제 (v3.6.20/v3.6.21)**
+  - 무료 Groq Whisper(`/voice/stt`)가 **`HTTP 429 rate_limited`** 를 돌려주면 그 대화에서만 `whisperFallbackInTurn = true` 로 구글 STT 로 대체했습니다.
+  - 그런데 다음 `"지니야"` 호출에서 `beginConversation()` 이 `whisperFallbackInTurn = false` 로 되돌려 → **또 Whisper 로 5~8초 녹음·업로드 → 또 429 → 그제야 구글 STT("마이크 준비 중…")**. 사용자에게는 "문장을 듣고 있어요" 상태로 5~8초 멈춘 것처럼 보였습니다.
+- **② 429 10분 쿨다운 (`WhisperCooldownPolicy.kt` 신규 · `WhisperSttClient.kt` · `Settings.kt` · `VoiceService.kt`)**
+  - `/voice/stt` 실패 결과에 HTTP 상태 코드(`SttResult.httpCode`)와 서버 `Retry-After`(`SttResult.retryAfterMs`)를 담습니다(`HTTP 429 rate_limited` · `groq_http_429` · `rate_limited`).
+  - **429 / rate_limited 일 때만** 쿨다운: `whisperCooldownUntilMs = now + 10분(600,000ms)`. 서버가 `Retry-After`(초 또는 HTTP-date)를 주면 **1분 ~ 30분** 안으로 다듬어 씁니다. 빈 발화 · 짧은 잡음 거르기 · 시간 초과 · 연결 끊김 · 404/401/413/5xx · `no_speech` · 빈 텍스트는 쿨다운을 걸지 않습니다.
+  - 쿨다운 중에는 `usesWhisperCapture()` 가 false → **첫 듣기부터** 응답음 뒤 구글 STT 로 바로 듣습니다(v3.6.21 빠른 첫 듣기 그대로: 응답음 실제 재생 완료 + 100ms, 응답음 끄기·재생 실패면 0ms). 5~8초 Whisper 시도가 사라집니다.
+  - 로그 한 줄: `[인식] Whisper 속도 제한 쿨다운 중 (남은 약 N분) → 구글 STT로 바로 시작` · 429 를 받은 순간 `[인식] Whisper 속도 제한(429) — 10분 쿨다운 시작 · 다음 호출부터 구글 STT로 바로 듣습니다`.
+  - 쿨다운은 SharedPreferences(`whisper_cooldown_until_ms`)에 남겨 **서비스가 빠르게 재시작해도** 곧바로 다시 429 를 받지 않습니다. 만료되면(`now >= until`) 다음 대화부터 자동으로 Whisper 재시도. **30분 넘게 남은 값은 비정상(시계 되돌림·깨진 값)으로 보고 무시**합니다.
+  - 설정에서 Whisper 를 **끄면 → 다시 켜면** 쿨다운을 지워 바로 수동 재시도할 수 있습니다.
+- **③ 버전 `3.6.22-whisper-cooldown` / `versionCode 75`** — `app/build.gradle.kts` · `VoiceDiagnostic.kt`(APP_VERSION).
+- **검증**: JVM 단위시험 11종 **ALL PASS(총 1,732,670 checks)** — `WhisperSttTest` 1,005(v3.6.22 16부 113 checks: 429/rate_limited 판정 · 비429 미적용 · 10분 쿨다운 · Retry-After 초/HTTP-date 파싱과 1~30분 다듬기 · 실제 `uploadWav` 429+Retry-After 왕복 · 쿨다운 중 건너뛰기 · 만료 뒤 재시도 · 30분 초과 미래 값·시계 되돌림 무시 · 로그 문구) · `TypedQuestionTest` 924(13부 28 checks: 실제 `Settings.kt` 쿨다운 저장·새 Context 유지 · 끄기→켜기 해제 · clear/0/음수 · 만료·비정상 값 · 다른 설정 독립) · `VoiceDiagnosticTest` 380(앱 3.6.22-whisper-cooldown) · `ChimeTest` 693 · `MicLifecycleTest` 598 · `OnlineSttTest` 99 · `WakeWordGuardTest` 478 · `EndCommandTest` 298 · `SimpleGptTest` 215 · `Wake114Test` 1,602,827 · `QuietWakePolicyTest` 125,153 · 로컬 `kotlinc` 컴파일(47파일 + 스텁) 오류 0(경고 26 = v3.6.21과 동일) · `aapt2` 리소스 컴파일 OK · GitHub Actions `assembleDebug` · `apksigner verify`(고정 서명 3cb82c26…8ae0e8) · `zipalign` · dex `ToneGenerator`/`AudioTrack`/`TONE_PROP_BEEP`/`MODE_STATIC` 0건.
+- **미검증(실기기)**: 보조폰·S23+ 실설치·덮어쓰기, 실제 Groq 429 발생 시 10분 쿨다운 동작(단위시험은 정책 계산·로컬 HTTP 429 왕복만), 쿨다운 중 구글 STT 로 바로 들리는 체감, 서비스 재시작 뒤 유지, 설정 끄기→켜기 뒤 바로 Whisper 재시도, 화면 회전·생명주기.
+
 ## v3.6.21-fast-listen 변경 (2027-01-01 · `versionCode 74`) — 호출 응답음 직후 첫 질문을 바로 듣는 '빠른 첫 듣기'
 
 > v3.6.20-gpt-label(`65b5a881`) 전체가 그대로 들어 있습니다. 8095/8096 서버 무변경. 앱 이름 · 패키지 ID `com.jini.voice` · 고정 서명(`3cb82c26…8ae0e8`) 그대로라 **덮어쓰기 설치**됩니다. 레이아웃·리소스·매니페스트 무변경, Whisper 힌트 보호(`isHintEcho`) · `evaluateSpeech`(꼬리·저대비 다중 판정·짧은 발화) · 1글자 `"아"` 조각 차단 · `MediaPlayer` `.wav` 호출음(`ToneGenerator`/`AudioTrack`/`TONE_PROP_BEEP`/`MODE_STATIC` 0건) · 마이크 수명주기 그대로입니다.
