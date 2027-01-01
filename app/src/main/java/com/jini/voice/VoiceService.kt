@@ -1542,7 +1542,9 @@ class VoiceService : Service() {
         val session = Settings.sessionId(this)
         executor?.execute {
             val request = if (SchedulePanel.isSchedule(text)) text else runCatching { AnswerGuide.request(text) }.getOrDefault(text)
-            val reply = JiniClient.ask(cfg.baseUrl, cfg.token, request, session, cfg.detailedDiagnostics)
+            // v3.6.17-url-loc: 설정이 켜져 있고 위치 권한이 있으면 마지막 위치를 함께(없으면 null → 생략)
+            val loc = runCatching { ClientLocation.lastKnownIfAllowed(this) }.getOrNull()
+            val reply = JiniClient.ask(cfg.baseUrl, cfg.token, request, session, cfg.detailedDiagnostics, loc?.first, loc?.second)
             val presentation = runCatching { AnswerGuide.answer(text,reply.text) }
                 .getOrElse { arrayOf(reply.text,reply.text) }
             main.post {

@@ -106,6 +106,22 @@
                 android:text="현재 사용: 확인 중…"
                 android:textColor="@color/text_main"
                 android:textSize="14sp" />
+
+            <!-- v3.6.17-url-loc: 현재 위치 같이 보내기 (기본 꺼짐 · 켤 때만 위치 권한 요청) -->
+            <androidx.appcompat.widget.SwitchCompat
+                android:id="@+id/swShareLocation"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="12dp"
+                android:text="현재 위치 같이 보내기"
+                android:textSize="16sp" />
+
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="켜면 밖에서도 내 위치 기준으로 날씨·길찾기해요"
+                android:textColor="@color/text_muted"
+                android:textSize="12sp" />
         </LinearLayout>
         <!-- v3.5.5-wake114-eco: 1.14 호출부(호출 감도 2단 · 배터리 절약 모드) -->
 <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="14dp"  android:orientation="vertical" android:gravity="center_vertical" android:padding="16dp" android:background="@drawable/surface_jini">

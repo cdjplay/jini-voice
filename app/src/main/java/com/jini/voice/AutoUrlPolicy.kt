@@ -1,5 +1,7 @@
 package com.jini.voice
 
+import java.util.Locale
+
 /**
  * v3.5.5-wake114-eco: 자동 주소 전환(내부 LAN ↔ 외부 DuckDNS) 순수 정책 (Android 의존 없음 · JVM 단위시험 가능).
  *
@@ -80,6 +82,66 @@ object AutoUrlPolicy {
         }
     }
 
+    // ── v3.6.17-url-loc: 사설 LAN 주소 판별 · 외부 주소 자동 복구 ──
+    /**
+     * v3.6.17-url-loc: 집·사무실 안에서만 통하는 사설 LAN 주소인가.
+     *  - 192.168.x.x · 10.x.x.x · 172.16~31.x.x · 127.x.x.x (루프백)
+     *  - localhost · *.local 호스트 · ::1
+     * 스킴(http:// 등) · 사용자정보 · 포트 · 경로가 붙어 있어도 호스트만 뽑아서 판별한다.
+     * (예전 버그로 '외부 주소'에 사설 LAN 주소가 복사된 것을 찾아내는 데 쓴다)
+     */
+    fun isPrivateLanUrl(url: String?): Boolean {
+        val h = hostOf(url ?: return false)
+        if (h.isEmpty()) return false
+        val host = h.lowercase(Locale.US).trimEnd('.')
+        if (host == "localhost" || host.endsWith(".localhost") || host.endsWith(".local")) return true
+        if (host == "::1" || host == "[::1]") return true
+        val parts = host.split('.')
+        if (parts.size != 4) return false
+        val o = IntArray(4)
+        for (i in 0 until 4) {
+            val p = parts[i]
+            if (p.isEmpty() || p.length > 3) return false
+            if (!p.all { it in '0'..'9' }) return false
+            val n = p.toIntOrNull() ?: return false
+            if (n !in 0..255) return false
+            o[i] = n
+        }
+        return when (o[0]) {
+            10 -> true
+            127 -> true
+            192 -> o[1] == 168
+            172 -> o[1] in 16..31
+            else -> false
+        }
+    }
+
+    /** v3.6.17-url-loc: URL 문자열에서 호스트만 뽑는다 (스킴 · 사용자정보 · 포트 · 경로 제거 · IPv6 대괄호 유지) */
+    fun hostOf(rawUrl: String): String {
+        var s = rawUrl.trim()
+        if (s.isEmpty()) return ""
+        val scheme = s.indexOf("://")
+        if (scheme >= 0) s = s.substring(scheme + 3)
+        val at = s.indexOf('@')
+        if (at >= 0) s = s.substring(at + 1)
+        var end = s.length
+        for (i in s.indices) {
+            val c = s[i]
+            if (c == '/' || c == '?' || c == '#') {
+                end = i
+                break
+            }
+        }
+        s = s.substring(0, end)
+        if (s.startsWith("[")) {
+            val close = s.indexOf(']')
+            return if (close >= 0) s.substring(0, close + 1) else s
+        }
+        val colon = s.indexOf(':')
+        if (colon >= 0) s = s.substring(0, colon)
+        return s.trim()
+    }
+
     // ── v3.5.8-unified-url: 통합 '서버 주소' 저장 정책 ──
     /**
      * v3.5.8-unified-url: 외부 주소 결정 (저장값 우선 · 업그레이드 이전).
@@ -87,12 +149,22 @@ object AutoUrlPolicy {
      * 2) 외부 주소가 없거나 비어 있으면: 예전 '8095 주소'(base_url)를 사용자가 기본값이 아닌 값으로 직접 바꿔 두었을 때
      *    그 값을 외부 주소로 이어받는다(덮어쓰지 않음).
      * 3) 아니면 기본 외부 주소.
+     *
+     * v3.6.17-url-loc: 사설 LAN 주소(192.168.x.x · 10.x.x.x · 172.16~31.x.x · localhost · 127.x.x.x · .local)는
+     * 외부 주소로 쓰지 않는다.
+     * 1) 저장된 외부 주소가 사설 LAN 주소면(예전 버그가 내부 주소를 복사해 둔 상태) 기본 외부 주소로 자동 복구한다.
+     *    정상적인 공개 HTTPS/도메인 사용자 값은 그대로 둔다.
+     * 2) 외부 주소가 없으면 예전 base_url 을 이어받되, 그것도 사설 LAN 주소면 이어받지 않고 기본 외부 주소로 간다.
+     * 3) 그 밖에는 기본 외부 주소.
      */
     fun resolveExternalUrl(rawExternal: String?, rawBaseUrl: String?): String {
         val ext = rawExternal?.trim().orEmpty()
-        if (ext.isNotEmpty()) return ext
+        if (ext.isNotEmpty()) {
+            if (isPrivateLanUrl(ext)) return DEFAULT_EXTERNAL_URL
+            return ext
+        }
         val base = rawBaseUrl?.trim().orEmpty()
-        if (base.isNotEmpty() && normalize(base) != normalize(DEFAULT_EXTERNAL_URL)) return base
+        if (base.isNotEmpty() && !isPrivateLanUrl(base) && normalize(base) != normalize(DEFAULT_EXTERNAL_URL)) return base
         return DEFAULT_EXTERNAL_URL
     }
 

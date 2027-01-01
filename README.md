@@ -22,6 +22,25 @@
 
 ---
 
+## v3.6.17-url-loc 변경 (2027-01-01 · `versionCode 70`) — 외부 주소에 내부(LAN) 주소가 복사되던 버그 수정 · 현재 위치 같이 보내기(`client_net` · `client_lat`/`client_lon`)
+
+> v3.6.16-typing-priority(`1ca2a301`) 전체가 그대로 들어 있습니다. 8095/8096 서버 무변경. 앱 이름 · 패키지 ID `com.jini.voice` · 고정 서명(`3cb82c26…8ae0e8`) 그대로라 **덮어쓰기 설치**됩니다. 글자 전송 우선 · 음성 인식 · TV 대응(`NoiseSuppressor` · 저대비 다중 판정 · 높은 바닥 발화 끝) · 배터리 절약 · `MediaPlayer` `.wav` 호출음(`ToneGenerator`/`AudioTrack`/`TONE_PROP_BEEP`/`MODE_STATIC` 0건) · Whisper 힌트 보호 · 마이크 수명주기 · 타이핑 답변 TTS 스위치 · 기존 설정/데이터는 **무변경**입니다. 매니페스트는 `ACCESS_COARSE_LOCATION` **한 줄만** 추가합니다(백그라운드 위치 권한 없음).
+
+- **① 외부 주소에 내부 주소가 복사되는 버그 수정 (`AutoUrlPolicy.kt` · `Settings.kt`)**
+  - 사용자 보고: "앱 외부주소가 내부주소랑 같이 들어가 있네 다음 업데이트에 수정해줘". 원인은 `AutoUrlPolicy.resolveExternalUrl` 이 예전 `base_url` 을 외부 주소로 이어받을 때 기본값(`https://myhome8095.duckdns.org`)과 다른지만 확인했기 때문입니다. 예전 `base_url` 에 LAN 주소(`http://192.168.75.130:8095`)가 들어 있으면 그것을 **외부 주소**로 복사해 버렸습니다.
+  - **`AutoUrlPolicy.isPrivateLanUrl(url)` 신규** — 호스트만 뽑아(`hostOf`: 스킴 · 사용자정보 · 포트 · 경로 제거) `192.168.x.x` · `10.x.x.x` · `172.16~31.x.x` · `127.x.x.x`(루프백) · `localhost`/`*.localhost` · `*.local` · `::1` 이면 사설 LAN 주소로 봅니다. `10.0.0.5.evil.com` · `192.168.1.1@evil.com` · 공개 도메인은 사설이 아닙니다.
+  - **`resolveExternalUrl(rawExternal, rawBaseUrl)`** — 저장된 외부 주소가 사설 LAN 주소면(예전 버그로 내부 주소가 복사된 상태) **자동으로 기본 외부 주소(`https://myhome8095.duckdns.org`)로 복구**합니다. 외부 주소가 비어 있을 때 예전 `base_url` 을 이어받되, 그것도 사설 LAN 이면 이어받지 않고 기본 외부 주소로 갑니다. 정상적인 공개 HTTPS/도메인 사용자 값은 그대로 보존합니다.
+  - **`Settings.kt`** — `externalUrl()` 이 위 규칙으로 읽는 즉시 복구해 설정 화면 **'외부 주소 (밖)'** 칸에 복구된 주소가 보입니다. `setExternalUrl()` · `saveUnifiedUrlSettings()` 는 사설 LAN 주소를 기본 외부 주소로 복구해 저장하고, `syncUnifiedUrl()`(설정 화면을 닫을 때)이 복구값을 `external_url` · `base_url` 에 저장해 예전 버그 상태를 자동으로 치유합니다.
+- **② 현재 위치 같이 보내기 — `client_net` · 선택 `client_lat`/`client_lon` (`ClientInfoPolicy.kt` 신규 · `ClientLocation.kt` 신규 · `JiniClient.kt` · `VoiceService.kt` · `TypedQuestion.kt`)**
+  - **`client_net` 은 항상** `/voice` POST 본문에 들어갑니다 — 실제로 고른 주소가 사설 LAN 이면 `"internal"`, 그 밖(외부 도메인 · 공인 주소)이면 `"external"`. 음성 질문과 글자 질문이 같은 `JiniClient.ask` 를 쓰므로 둘 다 해당합니다(예약 `/voice/schedule` 도 같은 본문).
+  - **`client_lat` · `client_lon` 은 설정이 켜져 있고 위치 권한이 있을 때만** 붙습니다. `ClientLocation.lastKnownIfAllowed()` 가 `LocationManager.getLastKnownLocation` 중 가장 최근 값(30분 넘게 오래된 값은 제외)을 백그라운드 요청 스레드에서 읽습니다 — GPS 를 새로 켜거나 기다리지 않습니다(블로킹 없음). 위치는 **소수 3자리(~110m)** 로 반올림해 보내고, 값이 없거나 권한이 없으면 **키 자체를 넣지 않고 조용히 생략**하며 요청은 그대로 진행합니다.
+  - **설정 스위치 `현재 위치 같이 보내기`** — 설정 화면 **'서버 주소'** 카드 아래(`swShareLocation`)에 추가, 안내 문구 **"켜면 밖에서도 내 위치 기준으로 날씨·길찾기해요"**. **기본 꺼짐**이라 앱을 켤 때 권한 창이 뜨지 않습니다. 스위치를 켤 때 위치 권한이 없으면 스위치를 잠시 되돌리고 `ACCESS_COARSE_LOCATION`(대략 위치)만 요청합니다 — 허용하면 켜짐을 저장, 거절하면 "위치 권한이 없으면 위치를 보내지 않아요." 안내와 함께 꺼짐 유지. 끄면 저장값 `false`.
+  - **`ClientInfoPolicy.kt`** (Android 의존 0 · JVM 시험 가능) — `clientNet` · `shouldAttachLocation(enabled, permissionGranted)` · `roundedCoord`(범위 · NaN · 무한대 · 한쪽만 있는 경우 null) · `buildVoicePayload(text, sessionId, chosenBaseUrl, lat, lon)`.
+  - **`AndroidManifest.xml`** — `ACCESS_COARSE_LOCATION` 한 줄 추가(백그라운드 위치 권한 없음).
+- **③ 버전 `3.6.17-url-loc` / `versionCode 70`** — `app/build.gradle.kts` · `VoiceDiagnostic.kt`(APP_VERSION).
+- **검증**: `checks/SimpleGptTest.kt`(**215 checks · 6부** — 기존 1~5부 유지 + v3.6.17 6부 92 checks: `isPrivateLanUrl` 31종 · `resolveExternalUrl` 예전 LAN `base_url` 이어받기 금지/저장된 LAN 외부 주소 자동 복구/공개 사용자 값 보존 · `client_net` internal/external · 위치 첨부 조건 · 3자리 반올림 · 범위/NaN 검사 · `/voice` payload 키·직렬화) · `checks/TypedQuestionTest.kt`(**721 checks · 11부** — 기존 679 checks 유지 + 11부 42 checks: 실제 `Settings` 위치 공유 기본 OFF·저장/유지/독립 · 실제 `Settings` 외부 주소 자동 복구(`externalUrl` · `syncUnifiedUrl` · `saveUnifiedUrlSettings` · `setExternalUrl`) · 글자 질문의 위치 전달/없으면 null) · `VoiceDiagnosticTest`(380, 앱 3.6.17-url-loc) · `WhisperSttTest`(892) · `MicLifecycleTest`(598) · `OnlineSttTest`(99) · `WakeWordGuardTest`(478) · `EndCommandTest`(298) · `ChimeTest`(601) · `Wake114Test`(1,602,827) · `QuietWakePolicyTest`(125,078) **ALL PASS(총 1,732,187 checks)** · 로컬 `kotlinc` 컴파일(MainActivity 포함 46파일 + 스텁) 오류 0 · `aapt2` 리소스 컴파일 OK · GitHub Actions `assembleDebug` · `apksigner verify`(고정 서명) · `zipalign` · dex `ToneGenerator`/`AudioTrack`/`TONE_PROP_BEEP`/`MODE_STATIC` 0건.
+- **미검증(실기기)**: 보조폰(S10+)·S23+ 실설치·덮어쓰기, 설정 화면 '외부 주소 (밖)' 칸에 복구된 DuckDNS 주소가 실제로 보이는지, 실제 집 Wi-Fi 밖에서 외부 주소가 DuckDNS 로 붙는지, '현재 위치 같이 보내기' 스위치 터치와 위치 권한 창(허용/거절), 실제 폰의 마지막 위치(대략)가 서버 `/voice` 로 전달되는지와 8095 서버가 `client_net`·`client_lat`/`client_lon` 을 활용하는지(서버는 이번에 수정하지 않음), 화면 회전·생명주기. (JVM 단위시험 11종 · 로컬 컴파일 · aapt2 · GitHub Actions 빌드 · 서명/정렬/dex 검증까지만 확인)
+
 ## v3.6.16-typing-priority 변경 (2027-01-01 · `versionCode 69`) — 글자 쓰고 전송하면 진행 중인 음성 대화·낭독·듣기를 즉시 중단하고 글자 질문 우선
 
 > v3.6.15-typing-tts(`892f038`) 전체가 그대로 들어 있습니다. 8095/8096 서버 무변경. 앱 이름 · 패키지 ID `com.jini.voice` · 고정 서명(`3cb82c26…8ae0e8`) 그대로라 **덮어쓰기 설치**됩니다. 음성 인식 · TV 대응(`NoiseSuppressor` · 저대비 다중 판정 · 높은 바닥 발화 끝) · 배터리 절약 · `MediaPlayer` `.wav` 호출음(`ToneGenerator`/`AudioTrack`/`TONE_PROP_BEEP`/`MODE_STATIC` 0건) · Whisper 힌트 보호 · 마이크 수명주기 · 타이핑 답변 TTS 설정 스위치 · 입력창(`textMultiLine`) · 기존 설정/데이터는 **무변경**입니다. 권한·서비스·매니페스트도 변경 없습니다.

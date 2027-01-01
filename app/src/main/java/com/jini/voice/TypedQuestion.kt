@@ -41,7 +41,9 @@ internal object TypedQuestion {
             thread(name = "JiniTyped") {
                 // (화면 표시 문구, 낭독 문구)
                 val outcome: Pair<String, String> = try {
-                    val reply = JiniClient.ask(cfg.baseUrl, cfg.token, q, session, cfg.detailedDiagnostics)
+                    // v3.6.17-url-loc: 설정이 켜져 있고 위치 권한이 있으면 마지막 위치를 함께(없으면 null → 생략)
+                    val loc = runCatching { ClientLocation.lastKnownIfAllowed(context) }.getOrNull()
+                    val reply = JiniClient.ask(cfg.baseUrl, cfg.token, q, session, cfg.detailedDiagnostics, loc?.first, loc?.second)
                     when {
                         reply.error.isNotEmpty() -> {
                             val spoken = reply.errorSpeech.ifBlank { "응답을 확인할 수 없어요." }

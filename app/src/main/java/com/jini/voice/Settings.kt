@@ -111,6 +111,9 @@ object Settings {
     // ── v3.6.15-typing-tts: 타이핑 답변 음성으로 읽기 — 기본 ON · OFF 면 화면에만 표시 ──
     const val DEFAULT_TYPED_TTS = true
 
+    // ── v3.6.17-url-loc: 현재 위치 같이 보내기 — 기본 OFF (켰을 때만 위치 권한 요청 · /voice 에 client_lat/lon 선택 첨부) ──
+    const val DEFAULT_SHARE_LOCATION = false
+
     private fun sp(context: Context): SharedPreferences =
         context.applicationContext.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
 
@@ -327,6 +330,7 @@ object Settings {
      * 외부 주소 (밖 DuckDNS/HTTPS 주소 · v3.5.7 기본값 https://myhome8095.duckdns.org).
      * v3.5.8-unified-url: 외부 주소가 비어 있으면 예전 '8095 주소'(base_url)를 사용자가 바꿔 둔 경우 그 값을 이어받고,
      * 아니면 기본 외부 주소를 쓴다.
+     * v3.6.17-url-loc: 저장된 외부 주소가 사설 LAN 주소(예전 버그로 내부 주소가 복사된 상태)면 여기서 바로 기본 외부 주소로 복구한다.
      */
     fun externalUrl(context: Context): String {
         val s = sp(context)
@@ -334,19 +338,20 @@ object Settings {
     }
 
     fun setExternalUrl(context: Context, value: String) {
-        val v = value.trim()
-        val resolved = AutoUrlPolicy.externalUrlOrDefault(v)
+        // v3.6.17-url-loc: 사설 LAN 주소는 외부 주소로 저장하지 않는다(기본 외부 주소로 복구)
+        val ext = AutoUrlPolicy.resolveExternalUrl(value, null)
         // v3.5.8-unified-url: 예전 '8095 주소'(base_url)도 외부 주소로 맞춘다
-        sp(context).edit().putString("external_url", v).putString("base_url", resolved).apply()
+        sp(context).edit().putString("external_url", ext).putString("base_url", ext).apply()
     }
 
     /**
      * v3.5.8-unified-url: 통합 '서버 주소' 저장 — 내부·외부(빈 값은 기본값)를 저장하고
      * 예전 '8095 주소'(base_url)를 외부 주소로 맞춘다(auto_url_enabled 도 항상 true).
+     * v3.6.17-url-loc: 외부 칸에 사설 LAN 주소가 들어오면 기본 외부 주소로 복구해 저장한다.
      */
     fun saveUnifiedUrlSettings(context: Context, internalUrl: String, externalUrl: String) {
         val internal = AutoUrlPolicy.internalUrlOrDefault(internalUrl)
-        val external = AutoUrlPolicy.externalUrlOrDefault(externalUrl)
+        val external = AutoUrlPolicy.resolveExternalUrl(externalUrl, null)
         sp(context).edit()
             .putString("internal_url", internal)
             .putString("external_url", external)
@@ -358,6 +363,8 @@ object Settings {
     /**
      * v3.5.8-unified-url: 지금 저장된 값 기준으로 기본값 채움 + base_url = external_url 동기화.
      * 업그레이드 때 예전 base_url 사용자 값은 externalUrl(context) 이 이미 이어받은 뒤 저장된다.
+     * v3.6.17-url-loc: 저장된 external_url 이 사설 LAN 주소면 externalUrl(context) 이 기본 외부 주소로 복구하므로
+     * 여기서 그 복구값이 그대로 저장된다(예전 버그 자동 치유).
      */
     fun syncUnifiedUrl(context: Context) {
         val internal = internalUrl(context)
@@ -439,6 +446,18 @@ object Settings {
 
     fun setTypedTts(context: Context, value: Boolean) {
         sp(context).edit().putBoolean("typed_tts", value).apply()
+    }
+
+    /**
+     * v3.6.17-url-loc: 현재 위치 같이 보내기 — 기본 꺼짐(false).
+     *  - true  : /voice 요청에 마지막으로 알려진 위치(client_lat·client_lon · 소수 3자리)를 함께 보낸다(권한 있을 때만).
+     *  - false : 위치를 보내지 않는다(client_net 만 항상 보냄).
+     */
+    fun shareLocation(context: Context): Boolean =
+        sp(context).getBoolean("share_location", DEFAULT_SHARE_LOCATION)
+
+    fun setShareLocation(context: Context, value: Boolean) {
+        sp(context).edit().putBoolean("share_location", value).apply()
     }
 
     fun get(context: Context): AppConfig = AppConfig(

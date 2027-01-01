@@ -1,5 +1,6 @@
 package com.jini.voice
 
+import android.Manifest
 import android.content.Context
 import android.content.Intent
 import android.media.MediaPlayer
@@ -106,6 +107,9 @@ class SettingsActivity : AppCompatActivity() {
     private lateinit var swWhisperStt: SwitchCompat
     // v3.6.15-typing-tts: 타이핑 답변 음성으로 읽기 스위치 — 기본 켜짐
     private lateinit var swTypedTts: SwitchCompat
+    // v3.6.17-url-loc: 현재 위치 같이 보내기 스위치 — 기본 꺼짐 (켤 때만 위치 권한 요청)
+    private lateinit var swShareLocation: SwitchCompat
+    private var suppressLocationToggle = false
     private var gptBusy = false
     private var gptBypassSupported = false
     private var gptCfg: JSONObject? = null
@@ -126,6 +130,15 @@ class SettingsActivity : AppCompatActivity() {
 
     private val kwsFilePicker = registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris: List<Uri> ->
         if (uris.isNotEmpty()) installKwsFilesFromUris(uris)
+    }
+
+    // v3.6.17-url-loc: '현재 위치 같이 보내기' 를 처음 켤 때만 위치 권한(대략)을 요청한다
+    private val locationPermissionLauncher = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        suppressLocationToggle = true
+        swShareLocation.isChecked = granted
+        suppressLocationToggle = false
+        Settings.setShareLocation(this, granted)
+        if (!granted) Toast.makeText(this, "위치 권한이 없으면 위치를 보내지 않아요.", Toast.LENGTH_SHORT).show()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -201,6 +214,7 @@ class SettingsActivity : AppCompatActivity() {
         swOnlineStt = findViewById(R.id.swOnlineStt)
         swWhisperStt = findViewById(R.id.swWhisperStt)
         swTypedTts = findViewById(R.id.swTypedTts)
+        swShareLocation = findViewById(R.id.swShareLocation)
 
         loadValues()
         bindListeners()
@@ -266,6 +280,8 @@ class SettingsActivity : AppCompatActivity() {
         swWhisperStt.isChecked = Settings.whisperStt(this)
         // v3.6.15-typing-tts: 타이핑 답변 음성으로 읽기 (기본 켜짐)
         swTypedTts.isChecked = Settings.typedTts(this)
+        // v3.6.17-url-loc: 현재 위치 같이 보내기 (기본 꺼짐 · 권한이 없으면 꺼진 것으로 보인다)
+        swShareLocation.isChecked = Settings.shareLocation(this) && ClientLocation.hasPermission(this)
         updateSliderLabels()
     }
 
@@ -501,6 +517,22 @@ class SettingsActivity : AppCompatActivity() {
         // v3.6.15-typing-tts: 타이핑 답변 음성으로 읽기 — 전송할 때마다 Settings 를 새로 읽으므로 바로 적용
         swTypedTts.setOnCheckedChangeListener { _, checked ->
             if (!loading) Settings.setTypedTts(this, checked)
+        }
+
+        // v3.6.17-url-loc: 현재 위치 같이 보내기 — 기본 꺼짐 · 켤 때만 위치 권한(대략)을 요청하고, 허용되면 켜짐을 저장
+        swShareLocation.setOnCheckedChangeListener { _, checked ->
+            if (loading || suppressLocationToggle) return@setOnCheckedChangeListener
+            when {
+                !checked -> Settings.setShareLocation(this, false)
+                ClientLocation.hasPermission(this) -> Settings.setShareLocation(this, true)
+                else -> {
+                    // 권한이 없으면 스위치를 잠시 되돌리고 권한 창을 띄운다 (허용 결과는 launcher 가 저장)
+                    suppressLocationToggle = true
+                    swShareLocation.isChecked = false
+                    suppressLocationToggle = false
+                    locationPermissionLauncher.launch(Manifest.permission.ACCESS_COARSE_LOCATION)
+                }
+            }
         }
     }
 

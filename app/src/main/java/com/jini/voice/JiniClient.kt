@@ -56,7 +56,8 @@ data class GptConfigResult(
  * POST {baseUrl}/voice
  *   Authorization: Bearer {token}
  *   Content-Type: application/json
- *   {"text": "...", "session_id": "..."}
+ *   {"text": "...", "session_id": "...", "client_net": "internal|external"}
+ *   (v3.6.17-url-loc: 위치 공유가 켜져 있고 권한이 있을 때만 "client_lat" · "client_lon" 도 함께)
  * 응답: {"ok": true, "reply": "..."} — reply / text / message 중 있는 값을 사용
  *
  * v1.1: 오류 메시지에 실제 걸린 시간(ms/초)과 어느 단계(connect/send/read)에서
@@ -70,7 +71,15 @@ object JiniClient {
     private const val STAGE_SEND = "요청 전송(send)"
     private const val STAGE_READ = "응답(read)"
 
-    fun ask(baseUrl: String, token: String, text: String, sessionId: String, detailedDiagnostics: Boolean = true): JiniReply {
+    fun ask(
+        baseUrl: String,
+        token: String,
+        text: String,
+        sessionId: String,
+        detailedDiagnostics: Boolean = true,
+        clientLat: Double? = null,
+        clientLon: Double? = null
+    ): JiniReply {
         val trimmedToken = token.trim()
         if (trimmedToken.isEmpty()) {
             return JiniReply(false, "", "8095 토큰이 설정되지 않았어요.", "설정에서 토큰을 입력해 주세요.")
@@ -81,7 +90,9 @@ object JiniClient {
         }
         val schedule = SchedulePanel.isSchedule(text)
         val endpoint = base.trimEnd('/') + if (schedule) "/voice/schedule" else "/voice"
-        val payload = JSONObject().put("text", text).put("session_id", sessionId).toString()
+        // v3.6.17-url-loc: client_net 은 항상(실제로 고른 주소 기준 internal/external),
+        // 위치(client_lat · client_lon)는 있을 때만 반올림해 붙인다(없으면 조용히 생략)
+        val payload = ClientInfoPolicy.buildVoicePayload(text, sessionId, base, clientLat, clientLon).toString()
         var conn: HttpURLConnection? = null
         val startedAt = SystemClock.elapsedRealtime()
         var stage = STAGE_CONNECT
