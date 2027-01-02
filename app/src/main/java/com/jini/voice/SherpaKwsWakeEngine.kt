@@ -65,6 +65,11 @@ import kotlin.math.sqrt
  *  - v3.6.31-wake-final: ① 전환을 일으킨 바로 그 프레임(100ms)도 보관 목록에 먼저 넣어 잃지 않는다(배경·발화 통계는 중복으로 넣지 않음)
  *      ② 호출어 모델 생성은 단일 1스레드 실행기(jini-kws-loader)로 직렬화 — ensureSpotter(동기)·비동기 재로드 공통, 동시 생성 최대 1개 ·
  *      요청 세대(generation)가 바뀐 옛 요청은 시작 전에 건너뛰고 늦게 끝난 모델은 즉시 해제 ③ 보관 프레임 녹음 시각·초과 폐기량·재생 소요시간 로그.
+ *  - v3.6.32-wake-final: ① 전환 첫 보관 프레임(전환을 일으킨 그 프레임)은 배경 창(rmsWindow)에만 이미 들어가 있으므로 재생할 때
+ *      배경 RMS 집계만 건너뛰고, resetUtter() 로 비워진 발화 통계(utterRms·utterPeak)에는 정확히 1회 반영한다(정상 재로드·동기 재시도 공통).
+ *      ② 호출어 모델 생성 직렬화 실행기(kwsLoaderLock·kwsLoaderExec)와 요청 세대(kwsLoadGeneration)를 엔진 인스턴스에서
+ *      companion object(프로세스 공유)로 올렸다 — 엔진 객체를 교체(release → 새 객체 → start)해도 동시에 만드는 모델은 항상 최대 1개.
+ *      release() 는 공유 실행기를 shutdown 하지 않고 세대만 올린다(진행 중 생성은 끝난 뒤 스스로 해제 · daemon 1스레드 유지).
  *  - 마이크 레벨/상태는 LiveTranscriptBus 로도 발행 (실시간 자막·음량 오버레이)
  *  - 부팅 10초 대기 · WakeLock · 서비스 생명주기는 기존 VoiceService 그대로.
  */
@@ -160,6 +165,29 @@ class SherpaKwsWakeEngine(
         /** 1.14 clean: 앞의 "네, 말씀하세요." 꼬리를 지운다 */
         fun cleanText(result: String): String =
             CLEAN_PATTERN.matcher(result.trim()).replaceFirst("").trim()
+
+        /**
+         * v3.6.32-wake-final: 호출어 모델 생성 직렬화 실행기 — 엔진 인스턴스가 아니라 프로세스가 공유한다(companion · 1스레드 jini-kws-loader · daemon).
+         *  - v3.6.31 은 이 실행기가 엔진 인스턴스마다 따로 있어서, 엔진 객체를 바꿀 때(release → 새 객체 → start) 옛 객체의 생성이 끝나기 전에
+         *    새 객체가 자기 실행기에서 곧바로 buildSpotter 를 시작할 수 있었다(동시 생성 2개).
+         *  - 이제 모든 SherpaKwsWakeEngine 인스턴스의 ensureSpotter(동기) 와 비동기 재로드가 이 한 실행기에서 차례로 돈다 — 동시에 생성 중인 모델 최대 1개.
+         *  - release() 에서 shutdown 하지 않는다(daemon 스레드 1개 · 유휴 시 비용 없음): shutdown 하면 새 객체가 새 실행기를 만드는 사이
+         *    옛 실행기의 진행 중 생성과 겹칠 수 있기 때문이다.
+         */
+        private val kwsLoaderLock = Any()
+        private var kwsLoaderExec: ExecutorService? = null
+
+        /** v3.6.32: 모델 생성 요청 세대(프로세스 공유) — 새 요청·엔진 해제(release)가 들어오면 이전 세대 요청은 시작 전에 건너뛰고, 늦게 끝난 모델은 즉시 해제한다. */
+        private val kwsLoadGeneration = AtomicLong(0L)
+
+        /** v3.6.32: 호출어 모델 생성 전용 단일 스레드 실행기 (이름 jini-kws-loader · daemon · 프로세스 공유) */
+        private fun kwsLoader(): ExecutorService = synchronized(kwsLoaderLock) {
+            val cur = kwsLoaderExec
+            if (cur != null && !cur.isShutdown) cur
+            else Executors.newSingleThreadExecutor { r ->
+                Thread(r, "jini-kws-loader").apply { isDaemon = true }
+            }.also { kwsLoaderExec = it }
+        }
     }
 
     /** v3.5.5-wake114-eco: 1.14 호출부 캡처 결과를 VoiceService 로 넘기는 다리 (VoiceService 가 설정) */
@@ -169,25 +197,6 @@ class SherpaKwsWakeEngine(
     private var spotterKey: String = ""
     @Volatile
     private var thread: Thread? = null
-
-    /**
-     * v3.6.31-wake-final: 호출어 모델 생성 직렬화 실행기 — 1스레드(jini-kws-loader).
-     *  ensureSpotter(동기) 와 비동기 재로드의 buildSpotter 를 모두 이 실행기 위에서 만든다 → 동시에 생성 중인 네이티브 모델 최대 1개.
-     */
-    private val kwsLoaderLock = Any()
-    private var kwsLoaderExec: ExecutorService? = null
-
-    /** v3.6.31: 모델 생성 요청 세대 — 새 요청이 들어오면 이전 세대 요청은 시작 전에 건너뛰고, 늦게 끝난 모델은 즉시 해제한다. */
-    private val kwsLoadGeneration = AtomicLong(0L)
-
-    /** v3.6.31: 호출어 모델 생성 전용 단일 스레드 실행기 (이름 jini-kws-loader · daemon) */
-    private fun kwsLoader(): ExecutorService = synchronized(kwsLoaderLock) {
-        val cur = kwsLoaderExec
-        if (cur != null && !cur.isShutdown) cur
-        else Executors.newSingleThreadExecutor { r ->
-            Thread(r, "jini-kws-loader").apply { isDaemon = true }
-        }.also { kwsLoaderExec = it }
-    }
 
     /** v3.6.12 (P1-4): 살아 있는 작업 스레드 추적 · 네이티브 모델 해제를 마지막 스레드 종료 뒤로 미루는 게이트 */
     private val modelGate = NativeModelGate()
@@ -1063,14 +1072,24 @@ class SherpaKwsWakeEngine(
                 var utterPos = 0
                 var utterCount = 0
 
-                fun pushFrame(r: Double, peak: Int) {
+                // v3.6.32: 배경 RMS 창(rmsWindow)과 발화 통계 창(utterRmsRing·utterPeakRing)을 따로 넣는다.
+                //  보관 오디오의 첫 프레임(전환을 일으킨 프레임)은 배경 창에만 이미 들어가 있어서 배경만 건너뛰고 발화에는 1회 넣는다.
+                fun pushAmbientFrame(r: Double) {
                     rmsWindow[rmsWindowPos] = r
                     rmsWindowPos = (rmsWindowPos + 1) % AMBIENT_WINDOW_FRAMES
                     if (rmsWindowCount < AMBIENT_WINDOW_FRAMES) rmsWindowCount++
+                }
+
+                fun pushUtterFrame(r: Double, peak: Int) {
                     utterRmsRing[utterPos] = r
                     utterPeakRing[utterPos] = peak
                     utterPos = (utterPos + 1) % UTTER_WINDOW_FRAMES
                     if (utterCount < UTTER_WINDOW_FRAMES) utterCount++
+                }
+
+                fun pushFrame(r: Double, peak: Int) {
+                    pushAmbientFrame(r)
+                    pushUtterFrame(r, peak)
                 }
 
                 fun resetUtter() {
@@ -1435,9 +1454,12 @@ class SherpaKwsWakeEngine(
                     }
                     val out = floats.copyOf(n)
                     if (framePeak > windowPeak) windowPeak = framePeak
-                    // v3.6.31: 전환을 일으킨 프레임은 배경 창에 이미 들어가 있다 — 보관분을 재생할 때 배경 RMS·발화 통계에 다시 넣지 않는다
+                    // v3.6.32: 첫 보관 프레임(전환을 일으킨 프레임)은 배경 창(rmsWindow)에 이미 들어가 있으므로 배경 RMS 집계만 다시 넣지 않는다.
+                    //  발화 통계(utterRmsRing·utterPeakRing)는 재로드 완료 때 resetUtter() 로 비워졌으므로 이 프레임을 여기서 정확히 1회 넣는다
+                    //  (v3.6.31 은 배경·발화를 함께 건너뛰어, 126번째 프레임이 2100 이어도 발화=560 으로 보였다 — 정상 재로드·동기 재시도 공통).
                     if (fromBacklog && backlogFirstFrameCounted) {
                         backlogFirstFrameCounted = false
+                        pushUtterFrame(frameRms, framePeak)
                     } else {
                         pushFrame(frameRms, framePeak)
                     }
@@ -1996,14 +2018,11 @@ class SherpaKwsWakeEngine(
     /** 서비스 종료 시 모델까지 해제 */
     override fun release() {
         stop()
-        // v3.6.31: 호출어 로더 실행기 정리 — 기다리지 않는다(메인 스레드 차단 금지).
-        //  대기 중인 생성 요청은 세대 불일치로 시작하자마자 직행하고, 진행 중인 생성은 끝날 때 스스로 해제한다.
+        // v3.6.32: 호출어 로더는 프로세스 공유 실행기(companion · 1스레드 jini-kws-loader)다 — 여기서 shutdown 하지 않는다.
+        //  shutdown 하면 새 엔진 객체가 새 실행기를 만들어 옛 실행기의 진행 중 생성과 동시에 만들 수 있다.
+        //  대신 세대만 올린다: 대기 중인 요청은 시작 전에 세대 불일치로 건너뛰고, 진행 중인 생성은 끝난 뒤 스스로 해제한다(기다리지 않음 · 메인 차단 금지).
         try {
             kwsLoadGeneration.incrementAndGet()
-            synchronized(kwsLoaderLock) {
-                kwsLoaderExec?.shutdown()
-                kwsLoaderExec = null
-            }
         } catch (t: Throwable) {
             // 무시
         }
