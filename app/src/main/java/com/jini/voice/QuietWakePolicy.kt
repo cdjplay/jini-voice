@@ -33,6 +33,13 @@ package com.jini.voice
  *    · amb ≤ 50 → 물리 바닥 그대로(280 · 900), amb 90 이상 → v3.6.29 와 완전히 동일.
  *    · 08:21:51 같은 발화 229 · 피크 790 은 amb 50~68 구간에서도 계속 차단(최소 발화가 229 아래로 내려오기 전까지).
  *    · 실제 작은 호출(43: 700·2600 / 110: 250·1100, 190·600 / 127: 220·900 / 140: 400·900)은 그대로 통과.
+ *
+ * v3.6.31-wake-final (dB 게이트 OFF 경로의 amb 90 불연속):
+ *  - v3.6.30 은 dB 게이트 OFF 분기에서 physicalMinUtterRms(amb) 를 그대로 써서, amb 89.9 → 90.0 에서 170 → 0 으로
+ *    급변했다(발화 150 · 피크 500 이 89.9 에서 차단, 90.0 에서 통과).
+ *  - dB 게이트 OFF 분기만 dbGateOffMinUtterRms(amb) 를 쓴다 — amb 50~90 에서 280 → 0 으로 완만하게 줄어 amb 90 의 0 과 이어진다.
+ *    · dB 게이트 ON 경로(decide 의 else · effectiveMinRms · physicalMinUtterRms · peakFloor)와 amb < 50 / amb ≥ 90 판정은
+ *      100% 그대로다(감도·문턱·피크 하한 한 글자도 바꾸지 않았다).
  */
 object QuietWakePolicy {
     /** 최근 5초 배경 추적 창 (0.1초 프레임 50개) */
@@ -115,6 +122,23 @@ object QuietWakePolicy {
         // 90 에서 보통 조용한 방 피크 하한(quietPeakFloor(90) = 180)과 만난다
         val endFloor = quietPeakFloor(VERY_QUIET_FLOOR_FADE_END_RMS, true).toDouble()
         return Math.round(endFloor + (VERY_QUIET_MIN_PEAK - endFloor) * w).toInt()
+    }
+
+    /**
+     * v3.6.31-wake-final: dB 게이트 OFF 판정에만 쓰는 최소 발화 RMS — amb 90 의 170 → 0 급변을 없앤다.
+     *  - v3.6.30 은 이 분기에서 physicalMinUtterRms(amb) 를 그대로 썼는데, amb 89.9 → 90.0 에서 170 → 0 으로 떨어졌다.
+     *    0 은 '하한 없음'이라 같은 발화(150 · 피크 500)가 89.9 에서 막히고 90.0 에서는 통과했다.
+     *  - 그래서 amb 50~90 구간에서 physicalMinUtterRms 값을 (90-amb)/(90-50) 가중치로 0 까지 완만하게 줄여
+     *    amb 90(하한 없음 = 0) 과 그대로 이어지게 한다(amb 50: 280 → amb 90: 0 · 연속).
+     *    · amb ≤ 50: 280 그대로(decide 는 amb<50 을 매우 조용한 방 자동 통과 분기에서 먼저 처리한다)
+     *    · amb ≥ 90: 0 그대로 — v3.6.29/3.6.30 과 100% 동일.
+     *  - dB 게이트 ON 경로(effectiveMinRms·physicalMinUtterRms)와 피크 하한은 건드리지 않는다.
+     */
+    fun dbGateOffMinUtterRms(ambient: Double): Double {
+        if (ambient >= VERY_QUIET_FLOOR_FADE_END_RMS) return 0.0
+        if (ambient <= QUIET_RMS) return VERY_QUIET_MIN_UTTER_RMS
+        val fadeToZero = (VERY_QUIET_FLOOR_FADE_END_RMS - ambient) / (VERY_QUIET_FLOOR_FADE_END_RMS - QUIET_RMS)
+        return physicalMinUtterRms(ambient) * fadeToZero
     }
 
     /**
@@ -326,6 +350,8 @@ object QuietWakePolicy {
      *    RMS 50 경계에서 기준이 900→100 으로 급변하지 않고 이어지며, 08:21:51 같은 발화 229 · 피크 790 은
      *    amb 50~68 구간에서도 계속 차단된다. amb ≥ 90 은 v3.6.29 와 완전히 동일하다.
      *  - roomLockedNoisy=true (v3.6.29 TV/큰 소음 잠금): 완화 계수 0 · 자동 통과 없음 — 순간 배경이 내려가도 완화가 열리지 않는다.
+     *  - v3.6.31: dB 게이트 OFF 분기의 최소 발화는 dbGateOffMinUtterRms(amb) — amb 50~90 에서 280 → 0 으로 완만하게 줄어
+     *    amb 90(하한 없음) 과 이어진다. ON 분기·amb<50·amb≥90 은 v3.6.30 과 100% 동일하다.
      */
     fun decide(
         utterRms: Double,
@@ -351,7 +377,7 @@ object QuietWakePolicy {
             quietAutoPass -> true
             veryQuiet -> utterRms >= VERY_QUIET_MIN_UTTER_RMS &&
                 (!roomLockedNoisy || !dbGateEnabled || deltaDb >= effectiveDelta)
-            !dbGateEnabled -> utterRms >= physicalMinUtterRms(amb)
+            !dbGateEnabled -> utterRms >= dbGateOffMinUtterRms(amb)
             else -> utterRms >= minRms.toDouble() && deltaDb >= effectiveDelta
         }
         // v3.6.30: peakFloor() 안에 물리 바닥(amb<50: 900 · 50~90: 900→180 선형)이 이미 포함된다
