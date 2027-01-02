@@ -24,6 +24,15 @@ class Speaker(private val context: Context) {
         const val REASON_EXCEPTION = "tts_exception"
         const val REASON_TIMEOUT = "tts_timeout"
         const val REASON_ERROR = "tts_error"
+
+        /**
+         * v3.6.33-tts-lead: 답변 앞 무음 깨우기(ms).
+         * 대기 중인 폰·블루투스 스피커 앰프가 깨어나는 ~0.3~0.5초 사이에 첫 음절이 잘리지 않도록
+         * 본문을 말하기 전에 이 길이의 무음을 먼저 재생한다.
+         */
+        const val LEAD_SILENCE_MS = 450L
+        /** v3.6.33-tts-lead: 앞 무음 발화 id 접두사 (본문 id "utt-N" → 앞 무음 id "silence-utt-N") */
+        private const val LEAD_SILENCE_PREFIX = "silence-"
     }
 
     private val main = Handler(Looper.getMainLooper())
@@ -80,15 +89,20 @@ class Speaker(private val context: Context) {
                     override fun onStart(utteranceId: String?) {}
 
                     override fun onDone(utteranceId: String?) {
+                        // v3.6.33-tts-lead: 앞 무음 완료는 본문 완료가 아니다 — 콜백을 조기 호출하지 않는다
+                        if (isLeadSilenceId(utteranceId)) return
                         main.post { finishUtterance(utteranceId, true, "") }
                     }
 
                     @Suppress("DEPRECATION")
                     override fun onError(utteranceId: String?) {
+                        // v3.6.33-tts-lead: 앞 무음 실패는 무시 — 본문 발화·완료를 그대로 기다린다
+                        if (isLeadSilenceId(utteranceId)) return
                         main.post { finishUtterance(utteranceId, false, REASON_ERROR) }
                     }
 
                     override fun onError(utteranceId: String?, errorCode: Int) {
+                        if (isLeadSilenceId(utteranceId)) return
                         main.post { finishUtterance(utteranceId, false, REASON_ERROR) }
                     }
                 })
@@ -146,13 +160,32 @@ class Speaker(private val context: Context) {
         delayedDoneTask = null
 
         val id = "utt-" + counter.incrementAndGet()
+        val leadId = LEAD_SILENCE_PREFIX + id
         currentUtteranceId = id
         currentOnResult = onResult
         try {
             engine.setSpeechRate(rate.coerceIn(0.5f, 1.5f))
             val params = Bundle()
             params.putInt(TextToSpeech.Engine.KEY_PARAM_STREAM, AudioManager.STREAM_MUSIC)
-            val result = engine.speak(clean, TextToSpeech.QUEUE_FLUSH, params, id)
+            // v3.6.33-tts-lead: 답변 앞에 짧은 무음을 먼저 큐에 넣어 스피커/블루투스 앰프를 깨운 뒤(QUEUE_FLUSH),
+            // 본문을 이어 붙인다(QUEUE_ADD). 앞 무음이 실패(ERROR 반환·예외)하면 즉시 본문 QUEUE_FLUSH 로
+            // 폴백해 무음 실패가 말하기 실패로 번지지 않게 한다. 앞 무음의 onDone/onError 는 본문 결과가 아니므로
+            // 리스너에서 무시한다(위 isLeadSilenceId) — 콜백은 본문 id 로만 정확히 1회.
+            val leadStarted = try {
+                engine.playSilentUtterance(LEAD_SILENCE_MS, TextToSpeech.QUEUE_FLUSH, leadId) == TextToSpeech.SUCCESS
+            } catch (t: Throwable) {
+                LogBus.add("TTS", "앞 무음 실패 — 본문 바로 재생: " + (t.message ?: t.javaClass.simpleName))
+                false
+            }
+            if (!leadStarted) {
+                LogBus.add("TTS", "앞 무음 시작 실패 — 본문 바로 재생")
+            }
+            val result = engine.speak(
+                clean,
+                if (leadStarted) TextToSpeech.QUEUE_ADD else TextToSpeech.QUEUE_FLUSH,
+                params,
+                id
+            )
             if (result != TextToSpeech.SUCCESS) {
                 finishUtterance(id, false, REASON_START_FAILED)
                 return
@@ -162,11 +195,15 @@ class Speaker(private val context: Context) {
             finishUtterance(id, false, REASON_EXCEPTION)
             return
         }
-        val timeoutMs = Math.min(90000L, 8000L + clean.length * 350L)
+        val timeoutMs = Math.min(90000L, 8000L + LEAD_SILENCE_MS + clean.length * 350L)
         val timeout = Runnable { finishUtterance(id, false, REASON_TIMEOUT) }
         currentTimeout = timeout
         main.postDelayed(timeout, timeoutMs)
     }
+
+    /** v3.6.33-tts-lead: 앞 무음 발화 id 인지 — 앞 무음의 onDone/onError 는 본문 결과가 아니므로 무시한다. */
+    private fun isLeadSilenceId(utteranceId: String?): Boolean =
+        utteranceId != null && utteranceId.startsWith(LEAD_SILENCE_PREFIX)
 
     /** TTS 를 못 쓸 때: 글자 길이만큼 기다린 뒤 다음 단계로 넘어가게 한다. */
     private fun delayedDone(text: String, onResult: (Boolean, String) -> Unit, ok: Boolean, reason: String) {
