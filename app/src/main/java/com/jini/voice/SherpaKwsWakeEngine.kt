@@ -20,6 +20,7 @@ import com.k2fsa.sherpa.onnx.OnlineRecognizer
 import com.k2fsa.sherpa.onnx.OnlineRecognizerConfig
 import com.k2fsa.sherpa.onnx.OnlineStream
 import com.k2fsa.sherpa.onnx.OnlineTransducerModelConfig
+import java.util.ArrayDeque
 import java.util.Arrays
 import java.util.Locale
 import java.util.concurrent.CountDownLatch
@@ -53,6 +54,9 @@ import kotlin.math.sqrt
  *  - v3.6.29-wake-tight: TV 수준 boost 2.4 → 2.0 통일(keywords-tv-0.125-b2.0.txt) ·
  *      TV/큰 소음 잠금(roomLockedNoisy) 중에는 순간 배경이 150 미만으로 내려가도 조용한 방 완화·자동 통과를 닫는다 ·
  *      매우 조용한 방(배경<50) 자동 통과에 물리 바닥(발화 ≥280 · 피크 ≥900) · 하강 유지 6초 · 전환 재로드 지연 로그.
+ *  - v3.6.30-wake-smooth: 방 전환 재로드를 비동기·단일 모델로 바꿨다(옛 모델을 먼저 내리고 로더 스레드가 새 KeywordSpotter 생성 ·
+ *      동시 생존 모델 항상 1개) · 그 동안 마이크는 계속 읽어 최대 5초 오디오를 보관하고 새 모델이 준비되면 보관분부터
+ *      같은 경로로 이어 듣는다(전환 중 호출어 누락 최소화) · 실패하면 동기 재시도 · 엔진 종료 시 로더 결과는 로더가 직접 해제.
  *  - 마이크 레벨/상태는 LiveTranscriptBus 로도 발행 (실시간 자막·음량 오버레이)
  *  - 부팅 10초 대기 · WakeLock · 서비스 생명주기는 기존 VoiceService 그대로.
  */
@@ -107,6 +111,8 @@ class SherpaKwsWakeEngine(
         private const val AFTER_TURN_PAUSE_MS = 400L
         /** 절전 상태 요약 로그 간격 */
         private const val GATE_REPORT_INTERVAL_MS = 60000L
+        /** v3.6.30: 비동기 재로드 동안 보관하는 오디오 백로그 상한 (0.1초 × 50 = 5초 · 160KB) */
+        private const val RELOAD_BACKLOG_MAX_FRAMES = 50
         private const val REQUEST_NONE = 0
         private const val REQUEST_NEXT_CAPTURE = 1
         private const val REQUEST_STOP = 2
@@ -224,6 +230,25 @@ class SherpaKwsWakeEngine(
         spotter = null
         spotterKey = ""
         val t0 = SystemClock.elapsedRealtime()
+        val created = buildSpotter(threshold, boost, threads, keywordsFileName)
+        spotter = created
+        spotterKey = key
+        LogBus.add(
+            "KWS",
+            "전용 호출어 모델 로드 완료 — " + KwsModelConfig.MODEL_NAME + " (int8 · " +
+                String.format(Locale.US, "%.1f", (SystemClock.elapsedRealtime() - t0) / 1000.0) +
+                "초 · 스레드 " + threads + " · boost " + String.format(Locale.US, "%.1f", boost) +
+                " · threshold " + KwsModelConfig.formatThreshold(threshold) + ")"
+        )
+        return created
+    }
+
+    /**
+     * v3.6.30-wake-smooth: KeywordSpotter 네이티브 객체 생성만 담당한다(공유 필드·로그 없음).
+     *  - 동기 ensureSpotter 와 비동기 로더 스레드가 같이 쓴다. 로더 스레드는 이 함수만 호출하고
+     *    공유 필드(spotter·spotterKey·kws·st)는 절대 건드리지 않는다.
+     */
+    private fun buildSpotter(threshold: Float, boost: Float, threads: Int, keywordsFileName: String): KeywordSpotter {
         val config = KeywordSpotterConfig(
             featConfig = FeatureConfig(sampleRate = SAMPLE_RATE, featureDim = 80, dither = 0.0f),
             modelConfig = OnlineModelConfig(
@@ -243,17 +268,45 @@ class SherpaKwsWakeEngine(
             keywordsThreshold = threshold,
             numTrailingBlanks = NUM_TRAILING_BLANKS,
         )
-        val created = KeywordSpotter(null, config)
+        return KeywordSpotter(null, config)
+    }
+
+    /**
+     * v3.6.30: 비동기 재로드 시작 전 — 지금 스포터를 공유 필드에서 내리고 안전하게 해제한다(작업 스레드 전용).
+     *  - 옛 모델을 먼저 내린 뒤 로더 스레드가 새 모델을 만든다 — 두 KeywordSpotter 가 동시에 살아 있지 않다(메모리 2배 방지).
+     *  - modelGate.retire: 다른 작업 스레드가 아직 쓰고 있으면 마지막 스레드 종료 때 해제한다(v3.6.12 규칙 그대로).
+     */
+    @Synchronized
+    private fun retireSpotterForReload(): Boolean {
+        val existing = spotter ?: return false
+        spotter = null
+        spotterKey = ""
+        return try {
+            modelGate.retire {
+                try {
+                    existing.release()
+                } catch (t: Throwable) {
+                    // 무시
+                }
+            }
+        } catch (t: Throwable) {
+            false
+        }
+    }
+
+    /** v3.6.30: 로더 스레드가 만든 스포터를 공유 필드에 등록한다(작업 스레드에서만 호출). */
+    @Synchronized
+    private fun adoptReloadedSpotter(created: KeywordSpotter, key: String) {
+        val old = spotter
         spotter = created
         spotterKey = key
-        LogBus.add(
-            "KWS",
-            "전용 호출어 모델 로드 완료 — " + KwsModelConfig.MODEL_NAME + " (int8 · " +
-                String.format(Locale.US, "%.1f", (SystemClock.elapsedRealtime() - t0) / 1000.0) +
-                "초 · 스레드 " + threads + " · boost " + String.format(Locale.US, "%.1f", boost) +
-                " · threshold " + KwsModelConfig.formatThreshold(threshold) + ")"
-        )
-        return created
+        if (old != null && old !== created) {
+            try {
+                old.release()
+            } catch (t: Throwable) {
+                // 무시
+            }
+        }
     }
 
     /** v3.5.5-wake114-eco: 1.14 명령 캡처용 한국어 인식기(약 132MB 모델) — 없거나 실패하면 null */
@@ -703,6 +756,8 @@ class SherpaKwsWakeEngine(
         val worker = Thread {
             var reported = false
             var stream: OnlineStream? = null
+            // v3.6.30: 비동기 모델 재로드 상태 — finally 에서도 포기·해제할 수 있게 try 바깥에 둔다
+            var reload: SpotterReload? = null
             // v3.6.11: 이 세대만의 녹음 객체·소유권(captured local). finally 에서 공유 필드 record 를 다시 읽지 않는다
             var myAr: AudioRecord? = null
             var myLease: MicOwnership.Lease? = null
@@ -988,6 +1043,26 @@ class SherpaKwsWakeEngine(
                 var captureDisabled = false
                 val roomTracker = WakeRoomTracker()
 
+                // ── v3.6.30-wake-smooth: 호출어 모델 비동기 재로드(단일 모델 유지) + 전환 중 오디오 백로그 재생 ──
+                //  방 전환 때 옛 스트림·모델을 먼저 내리고 로더 스레드가 새 KeywordSpotter 를 만든다.
+                //  그 동안 마이크는 계속 읽어 최대 5초 오디오를 reloadBacklog 에 보관하고, 새 모델이 준비되면
+                //  그 오디오부터 같은 처리 경로(정규화·게이트·디코드·판정)로 순서대로 이어 듣는다.
+                //  동시에 살아 있는 KeywordSpotter 는 항상 1개다(메모리 2배·OOM 위험 없음).
+                var reloadStartedAt = 0L
+                var reloadKey = ""
+                var reloadThreshold = 0f
+                var reloadBoost = 0f
+                var reloadThreads = 0
+                var reloadFile = ""
+                var reloadToLabel = ""
+                var reloadFromThreshold = 0f
+                var reloadFromBoost = 0f
+                var reloadAmbient = 0.0
+                var reloadLockedBefore = false
+                var reloadLockedAfter = false
+                val reloadBacklog = ArrayDeque<ShortArray>()
+                var replayingBacklog: Boolean
+
                 // ── [마이크] 볼륨 헬스 상태 ──
                 val startedAt = SystemClock.elapsedRealtime()
                 var nextMicCheckAt = startedAt + MIC_HEALTH_FIRST_DELAY_MS
@@ -1074,10 +1149,69 @@ class SherpaKwsWakeEngine(
                             LogBus.add("인식", "오프라인 대체 불가 — 한국어 모델 없음 · 호출어 대기로 복귀")
                         }
                     }
+                    // ── v3.6.30: 비동기 호출어 모델 재로드 완료 확인 ──
+                    val pendingReload = reload
+                    if (pendingReload != null && pendingReload.done) {
+                        reload = null
+                        val tookAll = SystemClock.elapsedRealtime() - reloadStartedAt
+                        val created = pendingReload.take()
+                        if (created != null) {
+                            adoptReloadedSpotter(created, reloadKey)
+                            kws = created
+                            st = kws.createStream()
+                            stream = st
+                            resetUtter()
+                            LogBus.add(
+                                "KWS",
+                                "전용 호출어 모델 로드 완료 — " + KwsModelConfig.MODEL_NAME + " (int8 · " +
+                                    fmt1(pendingReload.tookMs / 1000f) + "초 · 스레드 " + reloadThreads + " · boost " +
+                                    fmt1(reloadBoost) + " · threshold " + KwsModelConfig.formatThreshold(reloadThreshold) +
+                                    ") · 비동기 재로드"
+                            )
+                            LogBus.add(
+                                "KWS",
+                                reloadToLabel + " · 호출어 문턱 " +
+                                    KwsModelConfig.formatThreshold(reloadFromThreshold) + " → " +
+                                    KwsModelConfig.formatThreshold(reloadThreshold) +
+                                    " · 보정 " + fmt1(reloadFromBoost) + " → " + fmt1(reloadBoost) +
+                                    " (배경 " + fmt1(reloadAmbient.toFloat()) + " · 작은 목소리)" +
+                                    " · 모델 재로드 " + fmt1(tookAll / 1000f) + "초 · 듣기 중단 " + tookAll + "ms" +
+                                    " · 보관 오디오 " + reloadBacklog.size + "프레임(" + (reloadBacklog.size * 100) + "ms) 이어 듣기 시작" +
+                                    (if (reloadLockedAfter && !reloadLockedBefore) " · TV/큰 소음 잠금 시작(조용한 방 완화·자동 통과 닫힘)"
+                                    else if (!reloadLockedAfter && reloadLockedBefore) " · TV/큰 소음 잠금 해제"
+                                    else if (reloadLockedAfter) " · TV/큰 소음 잠금 유지" else "")
+                            )
+                        } else if (!running || session != mySession) {
+                            break@wakeLoop
+                        } else {
+                            // 로더 실패(또는 예기치 않은 취소) — 지금 바로 동기 재시도한다
+                            val err = pendingReload.error
+                            LogBus.add(
+                                "KWS",
+                                "비동기 호출어 재로드 실패 — 즉시 동기 재시도 · " +
+                                    (err?.let { it.javaClass.simpleName + (it.message?.let { m -> " " + m } ?: "") } ?: "취소")
+                            )
+                            kws = ensureSpotter(reloadKey, reloadThreshold, reloadBoost, reloadThreads, reloadFile)
+                            st = kws.createStream()
+                            stream = st
+                            resetUtter()
+                            LogBus.add(
+                                "KWS",
+                                reloadToLabel + " · 호출어 문턱 " +
+                                    KwsModelConfig.formatThreshold(reloadFromThreshold) + " → " +
+                                    KwsModelConfig.formatThreshold(reloadThreshold) +
+                                    " · 보정 " + fmt1(reloadFromBoost) + " → " + fmt1(reloadBoost) +
+                                    " · 모델 재로드(동기 재시도) " + fmt1((SystemClock.elapsedRealtime() - reloadStartedAt) / 1000f) + "초" +
+                                    (if (reloadLockedAfter && !reloadLockedBefore) " · TV/큰 소음 잠금 시작(조용한 방 완화·자동 통과 닫힘)"
+                                    else if (!reloadLockedAfter && reloadLockedBefore) " · TV/큰 소음 잠금 해제"
+                                    else if (reloadLockedAfter) " · TV/큰 소음 잠금 유지" else "")
+                            )
+                        }
+                    }
                     // ── v3.5.5-wake114-eco: 절전(eco) 상태 전환 — 1스레드/2스레드·스트림 재생성 ──
                     val wantedEco = Settings.ecoActive(ecoMode, plugged)
                     val ecoChanged = wantedEco != eco
-                    if (ecoChanged) {
+                    if (ecoChanged && reload == null) {
                         LogBus.add("KWS", "절전 상태 전환 · " + gate.report(eco))
                         try {
                             st.release()
@@ -1094,11 +1228,18 @@ class SherpaKwsWakeEngine(
                     }
 
                     // ── 읽기: 절전 잠든 동안 0.2초 묶음(3200) → 0.1초씩 반으로 나눠 처리 ──
+                    //  v3.6.30: 재로드가 끝나고 보관해 둔 오디오가 있으면 그것부터 순서대로 꺼내 같은 경로로 처리한다.
                     val n: Int
-                    if (remaining > 0) {
+                    if (reload == null && reloadBacklog.isNotEmpty()) {
+                        val raw = reloadBacklog.removeFirst()
+                        n = raw.size
+                        System.arraycopy(raw, 0, frame, 0, n)
+                        replayingBacklog = true
+                    } else if (remaining > 0) {
                         n = remaining
                         System.arraycopy(batch, FRAME_SAMPLES, frame, 0, n)
                         remaining = 0
+                        replayingBacklog = false
                     } else if (eco && gate.asleep) {
                         val got = ar.read(batch, 0, batch.size)
                         if (got <= 0) {
@@ -1120,6 +1261,7 @@ class SherpaKwsWakeEngine(
                         n = Math.min(FRAME_SAMPLES, got)
                         System.arraycopy(batch, 0, frame, 0, n)
                         remaining = got - n
+                        replayingBacklog = false
                     } else {
                         val got = ar.read(frame, 0, frame.size)
                         if (got <= 0) {
@@ -1139,6 +1281,16 @@ class SherpaKwsWakeEngine(
                             break@wakeLoop
                         }
                         n = got
+                        replayingBacklog = false
+                    }
+
+                    // ── v3.6.30: 비동기 재로드 중 — 새 모델이 준비될 때까지 마이크는 계속 읽고 오디오만 보관한다 ──
+                    //  (상한 50프레임 = 5초. 넘치면 새 프레임을 버린다 — 전환 직후의 소리를 우선 보관)
+                    if (reload != null) {
+                        if (reloadBacklog.size < RELOAD_BACKLOG_MAX_FRAMES) {
+                            reloadBacklog.addLast(frame.copyOf(n))
+                        }
+                        continue@wakeLoop
                     }
 
                     var framePeak = 0
@@ -1171,7 +1323,7 @@ class SherpaKwsWakeEngine(
                     val ambientNow = currentAmbientRms()
                     val dbNow = relativeDb(frameRms, ambientNow)
 
-                    if (!standardSens) {
+                    if (!standardSens && !replayingBacklog) {
                         val wasRoom = roomTracker.room
                         val lockedBefore = roomTracker.lockedNoisy
                         if (roomTracker.step(settled, ambientNow)) {
@@ -1181,12 +1333,26 @@ class SherpaKwsWakeEngine(
                             boost = roomTracker.room.boost
                             val lockedAfter = roomTracker.lockedNoisy
                             val threadsNow = if (eco) ECO_NUM_THREADS else NUM_THREADS
-                            val reloadAt = SystemClock.elapsedRealtime()
-                            // v3.6.29: 전환 중 3.9초 모델 재로드로 호출어 듣기가 멈추는 구간을 로그로 남긴다
+                            // v3.6.30: 전환 재로드를 비동기·단일 모델로 바꿨다.
+                            //  ① 옛 스트림·모델을 먼저 내리고(retire) ② 로더 스레드가 새 KeywordSpotter 를 만든다(동시 생존 모델 1개)
+                            //  ③ 그 동안 마이크는 계속 읽어 최대 5초를 reloadBacklog 에 보관 ④ 준비되면 보관 오디오부터 이어 듣는다.
+                            reloadStartedAt = SystemClock.elapsedRealtime()
+                            reloadKey = spotterKeyFor(threadsNow)
+                            reloadThreshold = threshold
+                            reloadBoost = boost
+                            reloadThreads = threadsNow
+                            reloadFile = wakeFileFor(threshold, boost)
+                            reloadToLabel = roomTracker.room.label
+                            reloadFromThreshold = oldThreshold
+                            reloadFromBoost = oldBoost
+                            reloadAmbient = ambientNow
+                            reloadLockedBefore = lockedBefore
+                            reloadLockedAfter = lockedAfter
                             LogBus.add(
                                 "KWS",
-                                "호출어 전환 재로드 시작 — " + wasRoom.label + " → " + roomTracker.room.label +
-                                    " · 재로드 동안 호출어 듣기 잠시 중단 (이전 문턱 " +
+                                "호출어 전환 재로드 시작(비동기 · 단일 모델) — " + wasRoom.label + " → " + roomTracker.room.label +
+                                    " · 새 모델 준비 동안 마이크는 계속 읽어 최대 " + (RELOAD_BACKLOG_MAX_FRAMES / 10f) +
+                                    "초 보관 뒤 순서대로 이어 듣기 (이전 문턱 " +
                                     KwsModelConfig.formatThreshold(oldThreshold) + " · 보정 " + fmt1(oldBoost) + ")"
                             )
                             try {
@@ -1194,24 +1360,37 @@ class SherpaKwsWakeEngine(
                             } catch (t: Throwable) {
                                 // 무시
                             }
-                            kws = ensureSpotter(spotterKeyFor(threadsNow), threshold, boost, threadsNow, wakeFileFor(threshold, boost))
-                            st = kws.createStream()
-                            stream = st
-                            val reloadMs = SystemClock.elapsedRealtime() - reloadAt
-                            resetUtter()
-                            LogBus.add(
-                                "KWS",
-                                roomTracker.room.label + " · 호출어 문턱 " +
-                                    KwsModelConfig.formatThreshold(oldThreshold) + " → " +
-                                    KwsModelConfig.formatThreshold(threshold) +
-                                    " · 보정 " + fmt1(oldBoost) + " → " + fmt1(boost) +
-                                    " (배경 " + fmt1(ambientNow.toFloat()) + " · " +
-                                    "작은 목소리)" +
-                                    " · 모델 재로드 " + fmt1(reloadMs / 1000f) + "초 · 듣기 중단 " + reloadMs + "ms" +
-                                    (if (lockedAfter && !lockedBefore) " · TV/큰 소음 잠금 시작(조용한 방 완화·자동 통과 닫힘)"
-                                    else if (!lockedAfter && lockedBefore) " · TV/큰 소음 잠금 해제"
-                                    else if (lockedAfter) " · TV/큰 소음 잠금 유지" else "")
-                            )
+                            stream = null
+                            retireSpotterForReload()
+                            reloadBacklog.clear()
+                            val rl = SpotterReload()
+                            val tThr = reloadThreshold
+                            val tBoost = reloadBoost
+                            val tThreads = reloadThreads
+                            val tFile = reloadFile
+                            val loader = Thread {
+                                val lt0 = SystemClock.elapsedRealtime()
+                                try {
+                                    val sp = buildSpotter(tThr, tBoost, tThreads, tFile)
+                                    if (!rl.offer(sp)) {
+                                        // 엔진이 먼저 끝났다 — 로더가 직접 해제한다
+                                        try {
+                                            sp.release()
+                                        } catch (t: Throwable) {
+                                            // 무시
+                                        }
+                                    }
+                                } catch (t: Throwable) {
+                                    rl.error = t
+                                }
+                                rl.tookMs = SystemClock.elapsedRealtime() - lt0
+                                rl.done = true
+                            }
+                            loader.name = "jini-kws-reload"
+                            loader.isDaemon = true
+                            reload = rl
+                            loader.start()
+                            continue@wakeLoop
                         }
                     }
 
@@ -1400,6 +1579,8 @@ class SherpaKwsWakeEngine(
 
                     // ── v3.6.11: 완전 무음(PCM 피크 0) vs 조용한 환경(피크>0) · 시스템 무음(isClientSilenced)은 재생성 금지 ──
                     val now2 = SystemClock.elapsedRealtime()
+                    // v3.6.30: 보관 오디오 재생 중에는 마이크 무음/회복 판정을 건너뛴다(압축된 시간으로 재생되므로 실제 입력 상태가 아님)
+                    if (!replayingBacklog) {
                     if (framePeak > 0) {
                         val wasZero = health.zeroSinceMs >= 0L
                         val prevAttempts = health.attempts
@@ -1503,6 +1684,7 @@ class SherpaKwsWakeEngine(
                             }
                         }
                     }
+                    }
 
                     // Check between decoder iterations on the audio worker.
                     // Only replace after a loud interval ends on a quieter frame.
@@ -1536,6 +1718,15 @@ class SherpaKwsWakeEngine(
                     onError(err.message ?: err.javaClass.simpleName)
                 }
             } finally {
+                // v3.6.30: 비동기 재로드가 진행 중이면 포기 표시 — 맡겨져 있던 모델이 있으면 여기서 해제한다
+                //  (로더가 아직 만들 중이면 offer 가 false 를 돌려줘 로더가 스스로 해제한다)
+                try {
+                    val pend = reload
+                    val made = pend?.refuse()
+                    if (made != null) made.release()
+                } catch (t: Throwable) {
+                    // 무시
+                }
                 try {
                     stream?.release()
                 } catch (t: Throwable) {
@@ -1675,4 +1866,41 @@ class SherpaKwsWakeEngine(
     }
 
     override fun isActive(): Boolean = running && thread != null
+}
+
+/**
+ * v3.6.30-wake-smooth: 비동기 호출어 모델 재로드 결과를 작업 스레드에 건네는 홀더.
+ *  - 로더 스레드는 [offer] 로만 결과를 맡기고, 작업 스레드는 [take] 로만 가져간다(서로 잠금으로 보호).
+ *  - 엔진이 먼저 끝나면 작업 스레드가 [refuse] 를 부르고, 그 뒤에 로더가 만든 모델은 offer 가 false 를 돌려줘
+ *    로더가 직접 해제한다 — 취소와 맡기기 사이의 경쟁에서도 모델이 새지 않는다.
+ */
+private class SpotterReload {
+    private val lock = Any()
+    @Volatile var done = false
+    @Volatile var error: Throwable? = null
+    @Volatile var tookMs = 0L
+    private var spotter: KeywordSpotter? = null
+    private var refused = false
+
+    /** 로더가 만든 모델을 맡긴다. 이미 취소됐으면 false(로더가 직접 해제). */
+    fun offer(sp: KeywordSpotter): Boolean = synchronized(lock) {
+        if (refused) return false
+        spotter = sp
+        return true
+    }
+
+    /** 작업 스레드가 맡겨진 모델을 가져간다(없으면 null). */
+    fun take(): KeywordSpotter? = synchronized(lock) {
+        val s = spotter
+        spotter = null
+        return s
+    }
+
+    /** 작업 스레드가 재로드를 포기(엔진 종료) — 맡겨져 있던 모델을 돌려준다(로더가 아직 만들 중이면 로더가 해제). */
+    fun refuse(): KeywordSpotter? = synchronized(lock) {
+        refused = true
+        val s = spotter
+        spotter = null
+        return s
+    }
 }

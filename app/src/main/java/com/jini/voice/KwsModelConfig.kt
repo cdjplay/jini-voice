@@ -134,16 +134,31 @@ enum class WakeRoom(val label: String, val threshold: Float, val boost: Float) {
 }
 
 /**
- * v3.6.29-wake-tight 방 전환 추적기.
+ * v3.6.29-wake-tight 방 전환 추적기 → v3.6.30-wake-smooth: 경계별 '연속 초과' 독립 계산.
  *  - 진입(상승) 경계: MID ≥130.0 · TV ≥150.0 · LOUD ≥250.0
  *  - 유지(하강) 경계 — 그 방에 머무는 동안에만 적용: MID >122.0 · TV >140.0 · LOUD >230.0
  *      · v3.6.28 은 MID 유지 조건이 `room != QUIET && rms > 125` 라서 LOUD/TV 에서 배경이 125~130 으로 내려가면
  *        먼저 MID 로 한 번 내려섰다가 다시 QUIET 으로 내려가 재로드(3.9초)를 두 번 했다(실로그 08:05:08 → 08:05:19).
- *      · 이제 하강 유지 경계는 "지금 그 방일 때"만 쓰므로 LOUD/TV → 130 미만은 곧바로 QUIET 직행(재로드 1회 절약).
+ *      · 하강 유지 경계는 "지금 그 방일 때"만 쓰므로 LOUD/TV → 130 미만은 곧바로 QUIET 직행(재로드 1회 절약).
  *      · 하강 여유를 MID 122 / TV 140 / LOUD 230 으로 넓혀 경계 근처 잡음으로 인한 왕복 전환을 줄인다.
  *  - 유지 프레임: 상승 30프레임(3초) · 하강 60프레임(6초 · v3.6.28 50프레임에서 강화) · 크게 변하면 한 번에 이동.
  *  - TV/큰 소음 잠금(lockedNoisy): TV 또는 LOUD 방에 머무는 동안에는 순간 배경이 150 미만으로 내려가도
  *    조용한 방 완화를 열지 않는다(QuietWakePolicy roomLockedNoisy).
+ *
+ * v3.6.30-wake-smooth (GPT 독립 검증 #1):
+ *  - v3.6.29 는 프레임마다 '목표 방(target)'을 하나 정하고, target 이 바뀌면 count 를 0 으로 되돌렸다.
+ *    그래서 배경이 진입 경계를 0.1초씩 오가면(149↔151 · 249↔251 · 160↔260) target 이 매 프레임 바뀌어
+ *    count 가 1을 넘지 못했고, 60초(600프레임) 내내 높은 소음이 이어져도 QUIET(0.080) 에 머물렀다.
+ *    하강도 같은 문제였다 — TV 방에서 125↔135(둘 다 TV 유지 하한 140 아래)처럼 target 이 QUIET/MID 를
+ *    오가면 60프레임을 채우지 못해 TV(0.125) 에 갇혔다.
+ *  - 이제는 경계마다 따로 잰다(서로 독립):
+ *      · 상승: rms ≥ MID_ENTER(130) · ≥ TV_ENTER(150) · ≥ LOUD_ENTER(250) 가 각각 몇 프레임 '연속' 인지
+ *      · 하강: 지금 그 방에 머무는 동안 rms ≤ MID_EXIT(122) · ≤ TV_EXIT(140) · ≤ LOUD_EXIT(230) 가 각각 몇 프레임 '연속' 인지
+ *    상승은 '진입 경계를 3초 연속 넘은 가장 높은 방'으로만 오르고(현재 방보다 높을 때만), 하강은 '지금 방의
+ *    유지 하한 아래로 6초 연속 내려갔을 때'만 내려간다. 순간 소음 1~2프레임은 그 경계의 streak 를 곧바로 0으로
+ *    되돌리므로 불필요한 상향 전환을 만들지 못한다.
+ *    경계 자체를 오가는 잡음(121↔123 · 139↔141 · 229↔231 · 200↔240)은 하강 하한 안쪽 프레임이 streak 를
+ *    되돌리므로 기존처럼 그 방을 유지한다(히스테리시스 의도).
  */
 class WakeRoomTracker {
     companion object {
@@ -163,30 +178,77 @@ class WakeRoomTracker {
 
     var room = WakeRoom.QUIET
         private set
-    private var pending = room
-    private var count = 0
+
+    // v3.6.30: 경계별 연속 초과 프레임 — 서로 독립(하나가 바뀌어도 다른 경계의 시간은 지워지지 않는다)
+    private var aboveMid = 0      // rms ≥ 130 연속
+    private var aboveTv = 0       // rms ≥ 150 연속
+    private var aboveLoud = 0     // rms ≥ 250 연속
+    private var belowMidExit = 0  // rms ≤ 122 연속 (MID 방 하강)
+    private var belowTvExit = 0   // rms ≤ 140 연속 (TV 방 하강)
+    private var belowLoudExit = 0 // rms ≤ 230 연속 (LOUD 방 하강)
 
     /** v3.6.29: 이 방에 머무는 동안 조용한 방 완화·자동 통과를 닫아야 하는가 (TV · LOUD) */
     val lockedNoisy: Boolean get() = room == WakeRoom.TV || room == WakeRoom.LOUD
 
+    private fun resetStreaks() {
+        aboveMid = 0
+        aboveTv = 0
+        aboveLoud = 0
+        belowMidExit = 0
+        belowTvExit = 0
+        belowLoudExit = 0
+    }
+
     fun step(settled: Boolean, rms: Double): Boolean {
-        val target = when {
-            !settled -> WakeRoom.QUIET
-            rms >= LOUD_ENTER_RMS -> WakeRoom.LOUD
-            room == WakeRoom.LOUD && rms > LOUD_EXIT_RMS -> WakeRoom.LOUD
-            rms >= TV_ENTER_RMS -> WakeRoom.TV
-            room == WakeRoom.TV && rms > TV_EXIT_RMS -> WakeRoom.TV
-            rms >= MID_ENTER_RMS -> WakeRoom.MID
-            room == WakeRoom.MID && rms > MID_EXIT_RMS -> WakeRoom.MID
+        if (!settled) {
+            // 배경 학습 전(5초)에는 QUIET 고정 · 쌓인 시간도 버린다 (v3.6.29 와 동작 동일)
+            resetStreaks()
+            if (room != WakeRoom.QUIET) {
+                room = WakeRoom.QUIET
+                return true
+            }
+            return false
+        }
+        // ── 경계별 연속 초과 프레임 갱신 (서로 독립) ──
+        if (rms >= MID_ENTER_RMS) aboveMid++ else aboveMid = 0
+        if (rms >= TV_ENTER_RMS) aboveTv++ else aboveTv = 0
+        if (rms >= LOUD_ENTER_RMS) aboveLoud++ else aboveLoud = 0
+        if (rms <= MID_EXIT_RMS) belowMidExit++ else belowMidExit = 0
+        if (rms <= TV_EXIT_RMS) belowTvExit++ else belowTvExit = 0
+        if (rms <= LOUD_EXIT_RMS) belowLoudExit++ else belowLoudExit = 0
+
+        // ── 상승: 진입 경계를 3초 연속 넘은 가장 높은 방 (지금 방보다 높을 때만) ──
+        val upTarget = when {
+            aboveLoud >= ASCENT_HOLD_FRAMES -> WakeRoom.LOUD
+            aboveTv >= ASCENT_HOLD_FRAMES -> WakeRoom.TV
+            aboveMid >= ASCENT_HOLD_FRAMES -> WakeRoom.MID
             else -> WakeRoom.QUIET
         }
-        if (target != pending || target == room) count = 0
-        pending = target
-        if (target == room) return false
-        val hold = if (target > room) ASCENT_HOLD_FRAMES else DESCENT_HOLD_FRAMES
-        if (settled && ++count < hold) return false
-        room = target
-        count = 0
-        return true
+        if (upTarget > room) {
+            room = upTarget
+            resetStreaks()
+            return true
+        }
+
+        // ── 하강: 지금 방의 유지 하한 아래로 6초 연속 내려갔을 때만 ──
+        val leave = when (room) {
+            WakeRoom.MID -> belowMidExit >= DESCENT_HOLD_FRAMES
+            WakeRoom.TV -> belowTvExit >= DESCENT_HOLD_FRAMES
+            WakeRoom.LOUD -> belowLoudExit >= DESCENT_HOLD_FRAMES
+            WakeRoom.QUIET -> false
+        }
+        if (leave) {
+            // 내려갈 곳: 이미 3초 연속 넘어 둔 더 낮은 진입 경계가 있으면 그 방, 없으면 QUIET.
+            //  LOUD 140 → MID · TV 140 → MID · LOUD 230 → TV · TV 125 → QUIET (v3.6.29 와 같은 결과)
+            val down = when {
+                room > WakeRoom.TV && aboveTv >= ASCENT_HOLD_FRAMES -> WakeRoom.TV
+                room > WakeRoom.MID && aboveMid >= ASCENT_HOLD_FRAMES -> WakeRoom.MID
+                else -> WakeRoom.QUIET
+            }
+            room = down
+            resetStreaks()
+            return true
+        }
+        return false
     }
 }

@@ -1,3 +1,122 @@
+지니 AI음성비서 통합 설명서 — v3.6.30-wake-smooth (versionCode 83)
+================================================================================
+이 문서 하나에 설치·업데이트 방법, 서명 주의, 이번 버전 변경, 현장 확인 체크리스트,
+단위 시험, 전체 변경 이력, 사용법·문제 해결이 모두 들어 있습니다.
+(이전에 따로 있던 00_먼저읽기.txt · README-PC.txt · README.md · UPDATE-KO.txt 를 하나로 합쳤습니다.)
+
+■ 1. 이번 버전 — 지니 3.6.30-wake-smooth (versionCode 83)
+   v3.6.29-wake-tight 전체 포함 + ChatGPT 독립 검증 결함 4건(#1·#2·#3·#5) 재검증·수정
+0) 최우선 원칙: 8095/8096 서버 무변경 · 본문(QuietCommandAudio) · 구글 온라인 STT 기본 · LocalNotifyPoller(ACK) ·
+   4단계 자동 전환(조용 0.080/2.4 · 중간 0.100/2.4 · TV 0.125/2.0 · 큰 소음 0.155/2.0) · 고정 서명 키 그대로 ·
+   매니페스트·레이아웃·리소스 무변경 · dex 내 ToneGenerator/AudioTrack 0건.
+1) [KwsModelConfig.kt] WakeRoomTracker — 경계별 '연속 초과' 독립 계산 (GPT #1)
+   - v3.6.29 는 프레임마다 '목표 방(target)'을 하나 정하고 target 이 바뀌면 count 를 0 으로 되돌렸다.
+     그래서 배경이 진입 경계를 0.1초씩 오가면(149↔151 · 249↔251 · 160↔260) count 가 1을 넘지 못해
+     600프레임(60초) 내내 QUIET(0.080) 에 머물렀다(수정 전 재현: 3건 모두 전환 0회 · QUIET 유지).
+   - 이제 경계마다 따로 센다(서로 독립):
+       · 상승: rms ≥ MID_ENTER(130) / TV_ENTER(150) / LOUD_ENTER(250) 가 각각 몇 프레임 '연속' 인지
+       · 하강: 지금 그 방에 머무는 동안 rms ≤ MID_EXIT(122) / TV_EXIT(140) / LOUD_EXIT(230) 가 각각 몇 프레임 '연속' 인지
+   - 상승은 '진입 경계를 3초 연속 넘은 가장 높은 방'으로만(지금 방보다 높을 때만) · 하강은 '지금 방의 유지 하한 아래로
+     6초 연속 내려갔을 때'만. 내려갈 곳은 이미 3초 연속 넘어 둔 더 낮은 진입 경계의 방, 없으면 QUIET.
+     (LOUD 140→MID · TV 140→MID · LOUD 230→TV · TV 125→QUIET — v3.6.29 와 같은 결과)
+   - 수정 후 재현: 149↔151 → 30프레임째 MID · 249↔251 → 30프레임째 TV · 160↔260 → 30프레임째 TV (LOUD 아님).
+     하강 결함 3건도 수정: TV 125↔135 → 60프레임째 QUIET · LOUD 110↔140 → QUIET · TV 100↔135 → QUIET
+     (수정 전에는 target 이 QUIET/MID 를 오가 60프레임을 못 채워 그 방에 갇혔다).
+   - 경계 자체를 오가는 진동(MID 121↔123 · TV 139↔141 · LOUD 229↔231 · LOUD 200↔240)은 유지 하한 안쪽 값을
+     오가므로 히스테리시스로 그 방을 유지한다(의도 · v3.6.29 와 동일 결과).
+   - 순간 소음 1프레임은 그 경계의 연속 시간을 끊어 상향 전환을 만들지 못한다.
+   - 4단계 설정값·경계값·유지 프레임(상승 30 · 하강 60)은 한 글자도 바꾸지 않았다.
+2) [QuietWakePolicy.kt] RMS 50 경계 불연속 제거 — 물리 바닥 선형 보간 (GPT #3)
+   - v3.6.29 는 amb 49.9→50 에서 피크 하한 900→100 · 최소 발화 280→130 으로 급변해, 같은 발화(229 · 피크 790)가
+     배경 43·49 에서는 막히고 50 에서는 통과했다(수정 전 재현 확인).
+   - VERY_QUIET_FLOOR_FADE_END_RMS = 90.0 · quietFloorFade(amb ≤ 50 → 1.0 · 50~90 → 1.0→0.0 선형 · ≥ 90 → 0)
+     · physicalMinUtterRms(amb<50: 280 · 50~90: 280→170 선형 · ≥90: 없음)
+     · physicalMinPeak(amb<50: 900 · 50~90: 900→180 선형 · ≥90: 없음)
+     · effectiveMinRms(적응형 최소 발화와 물리 바닥 중 큰 쪽) — peakFloor() · decide() 가 이 보간을 쓴다.
+   - amb 50~90 은 이제 dB 게이트 OFF 여도 물리 최소 발화를 함께 본다(amb<50 과 같은 규칙 · amb≥90 은 이전과 동일).
+   - 수정 후: 229/790 은 배경 40~68 차단 유지 → 68.4 부터 통과(그 위는 v3.6.29 보통 조용한 방 규칙 그대로, 130대에 다시 막힘).
+     피크 하한 49.9→50.0→50.1 = 900→900→898 · 최소 발화 280→280→280.
+     배경 40~150 을 0.1 간격 1101점 전수: 피크 하한 최대 변동 2 · 최소 발화 최대 변동 3
+     (수정 전에는 49.9→50.0 한 번에 피크 900→100 · 발화 280→130).
+   - 실제 작은 호출은 그대로 통과: 43·700·2600 · 50·700·2600 · 50·280·900 · 60·300·1000 · 80·250·900 · 89·200·700 ·
+     110·250·1100 · 110·190·600 · 127·220·900 · 140·400·900 / 차단 유지: 140·250·380 · 50·279.9·900 · 50·280·899.
+   - amb < 50 과 amb ≥ 90 의 판정은 v3.6.29 와 100% 동일(144,000건 대조 일치 · 90 이상은 필드도 동일).
+3) [SherpaKwsWakeEngine.kt] 전환 재로드 — 비동기 · 단일 모델 + 보관 오디오 이어 듣기 (GPT #2)
+   - 번들된 sherpa-onnx 2.0.4 AAR(classes.jar · libsherpa-onnx-jni.so)를 직접 점검: KeywordSpotter 공개 메서드는
+     newFromFile/newFromAsset/createStream/decode/reset/isReady/getResult/delete 8개뿐이고 문턱값·가산점을 바꾸는
+     setter 가 없다. 문턱·가산점은 keywords 파일 각 줄의 `:boost #threshold` 와 생성 시 설정값으로 굳어 있어
+     '모델을 유지한 채 문턱만 변경'은 이 라이브러리로 불가능하다.
+   - 두 KeywordSpotter 를 동시에 살리는 선행 로드는 하지 않았다(네이티브 ONNX 세션 2배 · OOM 시 앱 크래시 ·
+     네이티브 동시성 실기기 검증 불가).
+   - 대신 옛 스트림·모델을 먼저 내리고(retireSpotterForReload) 로더 스레드(jini-kws-reload)가 새 KeywordSpotter 를
+     만든다 — 동시에 살아 있는 모델은 항상 1개다. 그 동안 마이크는 계속 읽어 준비될 때까지 최대 5초(50프레임 · 약 160KB)를
+     보관하고, 준비되면 그 오디오부터 같은 처리 경로(정규화·게이트·디코드·판정)로 순서대로 이어 듣는다(재생 중에는 방 전환 추적을 멈춤).
+   - 로더 실패 시 즉시 동기 재시도. 엔진이 먼저 끝나면 작업 스레드가 refuse() 로 포기 표시하고, 로더가 만든 모델은
+     offer() 가 false 를 돌려줘 로더가 직접 해제한다(경쟁 시에도 누수 없음).
+   - 로그: "호출어 전환 재로드 시작(비동기 · 단일 모델) — 이전 → 새 방 · 새 모델 준비 동안 마이크는 계속 읽어 최대 5.0초 보관 뒤
+     순서대로 이어 듣기" → "전용 호출어 모델 로드 완료 — … · 비동기 재로드" →
+     "새 방 · 호출어 문턱 … · 모델 재로드 X초 · 듣기 중단 Nms · 보관 오디오 K프레임(K00ms) 이어 듣기 시작 · TV/큰 소음 잠금 …".
+   - 정직 보고: 모델 재로드 자체(실로그 기준 약 3.9초)는 단일 모델 제약상 그대로다. 달라진 것은 ① 그 시간 동안 마이크가
+     계속 돌고 ② 전환 직후 부른 호출어가 보관 오디오 재생으로 뒤늦게라도 잡히며 ③ 재생 중 실시간 입력은 AudioRecord
+     버퍼(약 0.4초)만큼만 밀린다는 점이다. 실기기에서의 실제 재로드·재생 시간은 미검증이다.
+4) [BUILD.cmd] 잘못된 debug.keystore 고정 제거 · 서명 검증 실패 시 APK 출력 금지 (GPT #5)
+   - 3.6.29 17행의 D:\Jini-Signing-Backup\debug.keystore · androiddebugkey · android 비밀번호 고정 지정을 완전히 지웠다.
+   - 원본 키 경로: 환경변수 JINI_KEYSTORE_FILE 우선, 없으면 흔한 폴더(압축 푼 폴더 · Jini-Signing-Backup · .android ·
+     바탕화면 · 다운로드 · 문서)에서 *.jks / *.keystore 자동 탐색(debug.keystore 제외). 비밀번호는 실행 중에 묻거나
+     JINI_KEYSTORE_PASS 환경변수. 키·비밀번호는 이 파일에도 소스 ZIP 에도 없다.
+   - 빌드 뒤 apksigner verify 로 인증서 전체 SHA-256 3cb82c26…ae0e8 과 v2·v3 서명을 확인해 일치할 때만
+     APK\Jini-3.6.30-wake-smooth.apk 를 만든다. 키를 못 찾거나 불일치·빌드 실패면 APK 폴더에 최종 APK 를 남기지 않는다
+     (이전 실행 잔여물도 지움).
+5) [시험] JVM 14종 ALL PASS
+   - run_room_test.sh 12,651프레임(v3.6.29 3,921) — 15부 추가: 149↔151/249↔251/160↔260 · 하강 TV 125↔135 · LOUD 110↔140 ·
+     TV 100↔135 · MID 100↔120 · 유지 하한 안쪽 진동 4건 · 순간 소음 1프레임.
+   - run_quiet_wake_check.sh 292,219 검사(v3.6.29 125,354) — 9부 추가: RMS 40~150 0.1 간격 1101점 연속성/단조 ·
+     229/790 차단 구간 · 보간 28,800건 참조식 대조 · v3.6.29 동일성 144,000건.
+   - 나머지 12종 동일 PASS. checks/VoiceDiagnostic.kt 사본을 3.6.30 으로 동기화.
+6) [문서] 소스 설명파일을 이 00_설명서.txt 하나로 통합(00_먼저읽기.txt · README-PC.txt · README.md · UPDATE-KO.txt 제거).
+7) [설치] AI음성비서-v3.6.30-wake-smooth.apk · versionCode 83 · versionName 3.6.30-wake-smooth · 기존 앱 삭제 없이 덮어쓰기.
+
+■ 2. 업데이트 방법 · 서명 주의
+1. 기존 앱은 삭제하지 말고 그대로 둡니다(설정·모델·토큰 유지 · 덮어쓰기 설치).
+2. 이 ZIP을 새 폴더에 풀고 BUILD.cmd를 실행합니다. JDK 17 · Android SDK Build Tools 34.0.0 · 원본 고정 서명 키가 필요합니다.
+   - 원본 키 파일 경로는 환경변수 JINI_KEYSTORE_FILE 로 지정하거나(예: set JINI_KEYSTORE_FILE=C:\...\jini-release.jks),
+     지정하지 않으면 BUILD.cmd 가 흔한 폴더에서 자동으로 찾습니다.
+   - 비밀번호는 실행 중에 묻습니다(또는 JINI_KEYSTORE_PASS 환경변수). 키와 비밀번호는 공유·게시·ZIP 저장 금지.
+3. SIGNATURE MATCH 가 나오면 APK\Jini-3.6.30-wake-smooth.apk 를 설치합니다.
+   키를 못 찾거나 인증서가 다르면 "NO APK PRODUCED / NO APK OUTPUT" 이 나오며 APK 폴더에 최종 APK 가 생기지 않습니다.
+4. 원본 인증서: CN=Jini Voice Assistant · SHA-256 3cb82c26dc424bcad29943066271e3d5e29355143b5ccd745b8913b28c8ae0e8 · v2·v3 서명.
+5. GitHub Actions 로도 빌드됩니다(cdjplay/jini-voice → Actions → APK 자동 빌드 → Artifacts).
+
+■ 3. 현장 확인 체크리스트 (실기기)
+1. 설정에서 전용 호출어 모델 사용 · 호출 감도 '작은 목소리(기본)' 선택 후 호출 대기 재시작.
+2. KWS 첫 줄이 "4단계 자동 시작 · 조용한 환경 0.080 / 중간 소음 0.100 / TV 수준 0.125(보정 2.0) / 큰 소음 0.155(보정 2.0) ·
+   전환 유지 상승 3.0초/하강 6.0초 · TV·큰 소음 잠금" 인지 확인.
+3. TV 켜고 15초 이상 뒤 전환 로그에 "호출어 전환 재로드 시작(비동기 · 단일 모델) — 조용한 환경 → TV 수준 …" 이 찍히고,
+   곧바로 "전용 호출어 모델 로드 완료 — … · 비동기 재로드" → "TV 수준 · 호출어 문턱 0.080 → 0.125 · 보정 2.4 → 2.0 (배경 …) ·
+   모델 재로드 __초 · 듣기 중단 ____ms · 보관 오디오 __프레임(____ms) 이어 듣기 시작 · TV/큰 소음 잠금 시작…" 이 이어지는지 확인.
+4. 전환이 일어나는 순간에 "지니야" 를 말해 보고, 로드 완료 뒤 보관 오디오 재생으로 호출이 잡히는지(또는 다음 호출이 정상인지) 확인.
+   재로드 중에도 [마이크] 정상 로그가 끊기지 않고 이어지는지 확인(마이크가 계속 읽히는지).
+5. TV 를 끄고 6초 이상 조용해지면 "TV/큰 소음 잠금 해제" 와 함께 조용한 환경(0.080 · 2.4)으로 돌아가는지 확인.
+6. 조용한 방(배경 40~70)에서 말하지 않고 1분간 오호출이 없는지, 실제 "지니야" 호출은 그대로 되는지 확인.
+   후보 보류 로그가 "발화 부족 (발화=… < 2xx)" 로 찍히면 보간 구간의 물리 바닥이 동작한 것.
+7. TV·음악·광고처럼 배경이 경계를 오가는 상황에서 60초 안에 단계가 올라가는지(전환 로그) 확인.
+8. PC 빌드·서명·실제 음성 인식률·배터리·OOM·재로드 실측 시간은 실기기에서 별도 확인 필요.
+
+■ 4. 단위 시험
+checks\run_all.sh (JDK 17 · sh) — 14종 ALL PASS.
+방 전환 전수: checks\run_room_test.sh (12,651프레임) · 조용한 방 판정: checks\run_quiet_wake_check.sh (292,219 검사).
+결과 파일: checks\*-test-output.txt · 각 스크립트는 같은 폴더에서 jar 를 만들어 실행합니다.
+
+■ 5. 이력
+Jini 3.6.30-wake-smooth (versionCode 83) — 3.6.29-wake-tight 전체 포함 + WakeRoomTracker 경계별 연속 초과 독립 계산(149↔151→MID · 249↔251→TV · 160↔260→TV · 하강 갇힘 3건 수정) · QuietWakePolicy RMS 50 경계 물리 바닥 선형 보간(280→170 · 900→180, 229/790 차단 40~68 유지) · SherpaKwsWakeEngine 비동기 단일 모델 재로드 + 보관 오디오 이어 듣기(최대 5초) · BUILD.cmd debug.keystore 고정 제거·서명 불일치 시 APK 출력 금지 · 설명 파일 1개 통합.
+Jini 3.6.29-wake-tight (versionCode 82) — 3.6.28-wake-loud 전체 포함 + 매우 조용한 방 물리 바닥(280·900) · TV 수준 boost 2.0 통일 · TV/큰 소음 잠금(roomLockedNoisy) · 하강 6초/자기 방 유지 히스테리시스 · 재로드 지연 로그.
+Jini 3.6.28-wake-loud (versionCode 81) — 3.6.27-wake-mid 전체 포함 + 4단계 자동 호출 전환(큰 소음 0.155 · 보정 2.0).
+Jini 3.6.27-wake-mid (versionCode 80) — 3.6.26 전체 포함 + 3단계 자동 전환(0.080/0.100/0.125) · 4단계의 기초.
+Jini 3.6.26-notify-ack (versionCode 79) — 3.6.25 전체 포함 + 8095 HOTFIX9.6 알림 읽음 확인(ACK) · attempt 재전송 대응 · 구서버(HOTFIX9.5) 404 하위 호환.
+(아래는 이전 버전의 전체 변경 이력과 사용 설명입니다.)
+
+================================================================================
+
 지니 3.6.29-wake-tight (versionCode 82) — v3.6.28-wake-loud 전체 포함 + 실사용 로그의 호출 오탐 3가지 정밀 수정
 0) 최우선 원칙: 8095/8096 서버 무변경 · 본문(QuietCommandAudio) · 구글 온라인 STT 기본 · LocalNotifyPoller(ACK) · v3.6.28 4단계 자동 전환 유지 · 고정 서명 키 그대로 · 매니페스트·레이아웃·리소스 무변경 · dex 내 ToneGenerator/AudioTrack 0건.
 1) [목적] 2027-01-02 오전 v3.6.28-wake-loud 실사용 로그에서 확인된 3가지 결함을 고친다.
@@ -983,14 +1102,16 @@ Windows 실서명과 설치는 미검증입니다.
 ## ZIP 안에 들어 있는 것
 
 ```
-jini-voice/
-├── README.md                  ← 지금 보는 문서
-├── .github/workflows/build-apk.yml   ← GitHub Actions APK 자동 빌드
-└── app/
-    ├── libs/sherpa-onnx-static-link-onnxruntime-2.0.4.aar   ← sherpa-onnx Android AAR (Apache 2.0 · OnlineRecognizer + KeywordSpotter 포함)
-    ├── build.gradle.kts (versionCode 19 / versionName "3.1-kws")
-    └── src/main/assets/bpe.model   ← 호출어 BPE 토크나이저용 SentencePiece 모델 (27,393 B · kairess/ko-kws-zipformer-tiny)
-    └── src/main/… (Kotlin 소스, 화면, 내장 종료음 lamp_end.mp3)
+Jini-3.6.30-Wake-Smooth-PC-BUILD-FULL.zip/
+├── 00_설명서.txt              ← 이 문서 하나가 전부입니다 (설치·서명·변경 이력·현장 확인·단위 시험·사용법)
+├── BUILD.cmd                  ← Windows 빌드·서명·인증서 검증 (원본 키 필요 · 불일치 시 APK 미출력)
+├── checks/                    ← JVM 단위 시험 14종 (run_all.sh)
+└── jini-voice-main/           ← 앱 전체 소스 (jini-voice 저장소와 같은 내용 · 설명 파일은 이 문서 하나로 통합)
+    ├── .github/workflows/build-apk.yml   ← GitHub Actions APK 자동 빌드
+    └── app/
+        ├── libs/sherpa-onnx-static-link-onnxruntime-2.0.4.aar   ← sherpa-onnx Android AAR (Apache 2.0 · OnlineRecognizer + KeywordSpotter 포함)
+        ├── build.gradle.kts (versionCode 83 / versionName "3.6.30-wake-smooth")
+        └── src/main/… (Kotlin 소스, 화면, 내장 종료음 lamp_end.mp3)
 ```
 
 ---

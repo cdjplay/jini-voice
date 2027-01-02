@@ -24,6 +24,15 @@ package com.jini.voice
  *  2) TV/큰 소음 잠금(roomLockedNoisy) — 현재 방이 TV 또는 LOUD 이면 순간 배경이 150 미만(또는 50 미만)으로
  *     내려가도 조용한 방 완화(dB −2.0dB · 게인 ≤4배 · 정규화 바닥 낮춤)와 자동 통과를 절대 열지 않는다.
  *     실로그 08:20:28 TV 수준 전환 3초 뒤 08:20:31 배경=124 로 내려가자 +4.5dB 완화가 열린 것을 막는다.
+ *
+ * v3.6.30-wake-smooth (GPT 독립 검증 #3 — RMS 49→50 불연속):
+ *  - v3.6.29 는 amb 49.9 → 50 에서 피크 하한이 900 → 100, 최소 발화가 280 → 130 으로 급변했다.
+ *    같은 발화(229 · 피크 790)가 배경 43·49 에서는 막히고 50 에서는 통과했다.
+ *  - 물리 바닥(발화 280 · 피크 900)을 amb 50~90 구간에서 보통 조용한 방 기준(발화 170 · 피크 180)으로
+ *    선형으로 풀어(quietFloorFade · physicalMinUtterRms · physicalMinPeak · effectiveMinRms) 경계를 이었다.
+ *    · amb ≤ 50 → 물리 바닥 그대로(280 · 900), amb 90 이상 → v3.6.29 와 완전히 동일.
+ *    · 08:21:51 같은 발화 229 · 피크 790 은 amb 50~68 구간에서도 계속 차단(최소 발화가 229 아래로 내려오기 전까지).
+ *    · 실제 작은 호출(43: 700·2600 / 110: 250·1100, 190·600 / 127: 220·900 / 140: 400·900)은 그대로 통과.
  */
 object QuietWakePolicy {
     /** 최근 5초 배경 추적 창 (0.1초 프레임 50개) */
@@ -70,6 +79,53 @@ object QuietWakePolicy {
     const val VERY_QUIET_MIN_UTTER_RMS = 280.0
     /** 매우 조용한 방 자동 통과에도 요구하는 최소 피크 (08:21:51 실로그 피크=790 차단) */
     const val VERY_QUIET_MIN_PEAK = 900
+
+    // ── v3.6.30-wake-smooth (GPT 독립 검증 #3): RMS 50 경계 불연속 제거 ──
+    /**
+     * 물리 바닥(발화 280 · 피크 900)이 보통 조용한 방 기준(배경 90: 발화 170 · 피크 180)으로 완만하게 풀리는 상한 배경 RMS.
+     *  - v3.6.29 는 amb 49.9 → 50 에서 피크 하한이 900 → 100 으로, 최소 발화가 280 → 130 으로 제 값 없이 떨어졌다
+     *    (배경 50 · 발화 229 · 피크 790 이 08:21:51 과 똑같은 낮은 신호인데도 통과).
+     *  - 이제 amb 50~90 구간에서는 물리 바닥이 280→170 · 900→180 으로 선형으로 풀려 경계가 이어진다.
+     */
+    const val VERY_QUIET_FLOOR_FADE_END_RMS = 90.0
+
+    /**
+     * v3.6.30: 배경 50~90 구간에서 물리 바닥이 풀리는 가중치.
+     *  amb ≤ 50 → 1.0 (물리 바닥 그대로) · 50 < amb < 90 → 1.0→0.0 선형 · amb ≥ 90 → 0.0 (적용 안 함).
+     */
+    fun quietFloorFade(ambient: Double): Double = when {
+        ambient <= QUIET_RMS -> 1.0
+        ambient >= VERY_QUIET_FLOOR_FADE_END_RMS -> 0.0
+        else -> (VERY_QUIET_FLOOR_FADE_END_RMS - ambient) / (VERY_QUIET_FLOOR_FADE_END_RMS - QUIET_RMS)
+    }
+
+    /** v3.6.30: 배경에 따른 물리 최소 발화 RMS — amb < 50: 280 · 50~90: 280→170 선형 · ≥ 90: 0 (적용 안 함) */
+    fun physicalMinUtterRms(ambient: Double): Double {
+        if (ambient >= VERY_QUIET_FLOOR_FADE_END_RMS) return 0.0
+        val w = quietFloorFade(ambient)
+        // 90 에서 보통 조용한 방 최소 발화(quietMinRms(90) = 170)와 만난다
+        val endFloor = quietMinRms(VERY_QUIET_FLOOR_FADE_END_RMS).toDouble()
+        return endFloor + (VERY_QUIET_MIN_UTTER_RMS - endFloor) * w
+    }
+
+    /** v3.6.30: 배경에 따른 물리 최소 피크 — amb < 50: 900 · 50~90: 900→180 선형 · ≥ 90: 0 (적용 안 함) */
+    fun physicalMinPeak(ambient: Double): Int {
+        if (ambient >= VERY_QUIET_FLOOR_FADE_END_RMS) return 0
+        val w = quietFloorFade(ambient)
+        // 90 에서 보통 조용한 방 피크 하한(quietPeakFloor(90) = 180)과 만난다
+        val endFloor = quietPeakFloor(VERY_QUIET_FLOOR_FADE_END_RMS, true).toDouble()
+        return Math.round(endFloor + (VERY_QUIET_MIN_PEAK - endFloor) * w).toInt()
+    }
+
+    /**
+     * v3.6.30: 실제 최소 발화 RMS — 적응형 최소 발화(adaptiveMinRms)와 물리 바닥(보간) 중 큰 쪽.
+     *  amb 43 → 280 · amb 50 → 280 · amb 60 → 253 · amb 70 → 225 · amb 80 → 198 · amb 90 → 170 (= 보통 조용한 방).
+     */
+    fun effectiveMinRms(ambient: Double, settled: Boolean = true, roomLockedNoisy: Boolean = false): Int {
+        val base = adaptiveMinRms(ambient, settled, roomLockedNoisy)
+        val floor = Math.round(physicalMinUtterRms(ambient)).toInt()
+        return Math.max(base, floor)
+    }
 
     /** 배경 RMS 가 조용한 방 구간(정책 완화 적용)인가 */
     fun isQuietZone(ambient: Double): Boolean = ambient < QUIET_ROOM_RMS
@@ -183,13 +239,18 @@ object QuietWakePolicy {
         if (!settled) 180
         else Math.max(60, (ambient * 2.0).toInt()).coerceAtMost(MIN_PEAK)
 
-    /** 배경 RMS 에 따른 최소 피크 하한 — 완화 계수만큼 보간 (v3.6.29: 잠금이면 완화 없음) */
+    /**
+     * 배경 RMS 에 따른 최소 피크 하한 — 완화 계수만큼 보간 (v3.6.29: 잠금이면 완화 없음).
+     * v3.6.30: 물리 바닥(amb<50: 900 · 50~90: 900→180 선형 · ≥90: 없음)과 비교해 큰 쪽을 쓴다.
+     */
     fun peakFloor(ambient: Double, settled: Boolean, roomLockedNoisy: Boolean = false): Int {
         val base = basePeakFloor(ambient, settled)
         val f = effectiveQuietFactor(ambient, settled, roomLockedNoisy)
-        if (f <= 0.0) return base
-        val quiet = quietPeakFloor(ambient, settled)
-        return Math.round(base + (quiet - base) * f).toInt()
+        val relaxed = if (f <= 0.0) base else {
+            val quiet = quietPeakFloor(ambient, settled)
+            Math.round(base + (quiet - base) * f).toInt()
+        }
+        return Math.max(relaxed, physicalMinPeak(ambient))
     }
 
     /**
@@ -238,6 +299,7 @@ object QuietWakePolicy {
         /** 매우 조용한 방(amb < 50)인가 — 물리 바닥(발화 ≥280 · 피크 ≥900) 적용 대상 */
         val veryQuiet: Boolean,
         val factor: Double,
+        /** 최소 발화 RMS (v3.6.30: 물리 바닥 보간을 포함한 실제 최소 발화 · amb<50 은 280) */
         val minRms: Int,
         val effectiveDeltaDb: Float,
         /** 최종 피크 하한 — veryQuiet 이면 900 이상 */
@@ -260,6 +322,9 @@ object QuietWakePolicy {
      *  - 시끄러운 방(amb ≥ 150)은 v3.5.0 과 동일: dB 게이트 설정값 그대로 · adaptiveMinRms=100+2amb · MIN_PEAK=400
      *  - 조용한 방(amb < 150): 완화 계수만큼 dB 게이트·최소 발화 RMS·피크 하한을 낮춘다.
      *  - 매우 조용한 방(amb < 50): dB 게이트 없이 자동 통과하되 v3.6.29 물리 바닥(발화 ≥280 · 피크 ≥900)을 요구한다.
+     *  - v3.6.30: 그 물리 바닥은 amb 50~90 에서 보통 조용한 방 기준(170 · 180)으로 선형으로 풀린다 —
+     *    RMS 50 경계에서 기준이 900→100 으로 급변하지 않고 이어지며, 08:21:51 같은 발화 229 · 피크 790 은
+     *    amb 50~68 구간에서도 계속 차단된다. amb ≥ 90 은 v3.6.29 와 완전히 동일하다.
      *  - roomLockedNoisy=true (v3.6.29 TV/큰 소음 잠금): 완화 계수 0 · 자동 통과 없음 — 순간 배경이 내려가도 완화가 열리지 않는다.
      */
     fun decide(
@@ -276,7 +341,7 @@ object QuietWakePolicy {
         val rawQuietZone = isQuietZone(amb)
         val veryQuiet = isVeryQuiet(amb)
         val f = effectiveQuietFactor(amb, settled, roomLockedNoisy)
-        val minRms = adaptiveMinRms(amb, settled, roomLockedNoisy)
+        val minRms = effectiveMinRms(amb, settled, roomLockedNoisy)
         val effectiveDelta = if (f > 0.0) quietDbGateDelta(userDeltaDb, minDeltaDb, f) else userDeltaDb
         val deltaDb = relativeDb(utterRms, amb)
         // v3.6.29: 매우 조용한 방 물리 바닥 — amb < 50 이면 자동 통과라도 발화 ≥280 · 피크 ≥900 이어야 한다
@@ -286,11 +351,11 @@ object QuietWakePolicy {
             quietAutoPass -> true
             veryQuiet -> utterRms >= VERY_QUIET_MIN_UTTER_RMS &&
                 (!roomLockedNoisy || !dbGateEnabled || deltaDb >= effectiveDelta)
-            !dbGateEnabled -> true
+            !dbGateEnabled -> utterRms >= physicalMinUtterRms(amb)
             else -> utterRms >= minRms.toDouble() && deltaDb >= effectiveDelta
         }
-        val baseFloor = peakFloor(amb, settled, roomLockedNoisy)
-        val pFloor = if (veryQuiet) maxOf(baseFloor, VERY_QUIET_MIN_PEAK) else baseFloor
+        // v3.6.30: peakFloor() 안에 물리 바닥(amb<50: 900 · 50~90: 900→180 선형)이 이미 포함된다
+        val pFloor = peakFloor(amb, settled, roomLockedNoisy)
         val peakOk = peak >= pFloor
         return GateDecision(
             quietZone = f > 0.0,
